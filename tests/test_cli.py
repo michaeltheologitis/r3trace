@@ -392,8 +392,8 @@ def test_a_config_pinning_a_stage_r3trace_does_not_have_exits_2_in_one_line(
     assert capsys.readouterr().err == (
         "r3trace: config 'old': `prompts.relevance`: Input should be "
         "'relevance/first-round', 'relevance/later-rounds', 'structuring/schema', "
-        "'structuring/parsing', 'reasoning/direct', 'reasoning/coding', 'claims' "
-        "or 'linking'.\n"
+        "'structuring/parsing', 'reasoning/direct', 'reasoning/coding', 'claims', "
+        "'linking' or 'answerable'.\n"
     )
     assert scripted.requests == []
 

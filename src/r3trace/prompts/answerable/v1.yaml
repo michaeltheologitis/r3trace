@@ -1,0 +1,87 @@
+instructions: |-
+  Below is information gathered from a collection of documents: a summary of each document, and the fields extracted from them. Decide whether the question is **answerable** from it: whether this information alone holds what a correct answer needs. It is answerable when the facts the answer rests on are in the summaries or the extracted fields, even if they must be combined or compared. It is not answerable when the answer needs a fact that isn't here, even if the topic is.
+
+  ## Output
+
+  Reply with one field:
+
+  - `answerable`: `true` if the question can be answered from the information above alone, `false` if not.
+
+  ---
+
+  The user will give you a question wrapped in `<question>...</question>` tags, followed by the document summaries and the extracted fields. In the examples below, the `Thought:` is the thinking to do before you reply, and the JSON after it is the whole reply.
+examples:
+- name: a-summary-and-a-field-hold-the-fact
+  text: |-
+    Input:
+    <question>
+    How much went to the literacy program?
+    </question>
+
+    ## Document summaries
+    ### Document ID: c41a7e
+    Foundation annual report: a grant of $1.25 million to the community literacy program.
+    ### Document ID: 58f0b2
+    A brochure for an arts initiative; no grant figures.
+
+    ## Extracted fields
+    grants: recipient, amount, unit
+
+    Thought: The annual report's summary gives the literacy grant's amount, and amount is an extracted field. It can be answered.
+
+    {"answerable": true}
+- name: nothing-here-holds-the-fact
+  text: |-
+    Input:
+    <question>
+    Who chairs the foundation's board?
+    </question>
+
+    ## Document summaries
+    ### Document ID: c41a7e
+    Foundation annual report: a grant of $1.25 million to the community literacy program.
+    ### Document ID: 58f0b2
+    A brochure for an arts initiative; no grant figures.
+
+    ## Extracted fields
+    grants: recipient, amount, unit
+
+    Thought: Neither summary mentions the board or who chairs it, and no field holds people or roles. It can't be answered from this.
+
+    {"answerable": false}
+- name: the-topic-is-covered-but-not-the-detail
+  text: |-
+    Input:
+    <question>
+    On what dates did the warehouse fires happen?
+    </question>
+
+    ## Document summaries
+    ### Document ID: 7d21f0
+    Facilities incident log: three warehouse fires in 2025, at the Dover, Leeds and Hull sites.
+
+    ## Extracted fields
+    incidents: site, type
+
+    Thought: The fires are there, but only their sites were gathered: no summary gives a date, and there is no date field. The topic is covered; the detail asked for isn't.
+
+    {"answerable": false}
+- name: comparing-two-documents-answers-it
+  text: |-
+    Input:
+    <question>
+    Which region grew the most from Q1 to Q2?
+    </question>
+
+    ## Document summaries
+    ### Document ID: 3be1a9
+    Q1 sales report: sales by region for the first quarter.
+    ### Document ID: e80c42
+    Q2 sales report: sales by region for the second quarter.
+
+    ## Extracted fields
+    sales: region, quarter, amount
+
+    Thought: Both quarters' sales by region were extracted, with the amounts. Comparing them answers it.
+
+    {"answerable": true}

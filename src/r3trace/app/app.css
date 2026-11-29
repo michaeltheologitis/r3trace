@@ -356,7 +356,7 @@ p { margin: 0; }
   color: var(--dim);
 }
 
-.inspector, .settings, .save-note, .claim-note, .ask-note, .cap-note {
+.inspector, .settings, .save-note, .claim-note, .cap-note {
   overflow: auto;
   padding: 0.9em 2ch 1em;
   background: var(--bg);
@@ -376,7 +376,7 @@ p { margin: 0; }
   cursor: auto;
   touch-action: pan-x pan-y;
 }
-.settings, .save-note, .claim-note, .ask-note, .cap-note { inset: auto; margin: 0; color: var(--fg); }
+.settings, .save-note, .claim-note, .cap-note { inset: auto; margin: 0; color: var(--fg); }
 .settings {
   --settings-width: min(60ch, calc(100vw - 2 * var(--gutter)));
   width: var(--settings-width);
@@ -387,8 +387,7 @@ p { margin: 0; }
   width: min(46ch, calc(100vw - 2 * var(--gutter)));
   max-height: calc(100vh - 2 * var(--gutter));
 }
-.ask-note p + p { margin-top: 0.6em; }
-.ask-note strong, .cap-note strong { font-weight: 600; }
+.cap-note strong { font-weight: 600; }
 .save-actions { display: flex; justify-content: flex-end; gap: 2ch; margin-top: 0.7em; }
 .save-actions .btn { min-height: 24px; }
 .keys {
@@ -576,8 +575,6 @@ mark[title] { cursor: help; }
   border-radius: 4px;
 }
 .line.user .g { color: var(--dim); }
-.line.user.follow-up .g { color: var(--accent); }
-.log-head .follow-up { color: var(--accent-ink); }
 .line.answer .g { color: var(--accent); }
 .line.answer .t { font-weight: 600; }
 .sentences, .skips { margin: 0.3em 0 0 2ch; }
@@ -600,7 +597,7 @@ mark[title] { cursor: help; }
 .log-head { grid-template-columns: 2ch 2ch minmax(0, 1fr); }
 /* A 24px target, centred on the glyph column, that doesn't grow its line: a log's chevron, the mark that opens an
    answer's node, or ⓘ. */
-.log-toggle, .answer-mark, #ask-note-btn, #cap-note-btn {
+.log-toggle, .answer-mark, #cap-note-btn {
   display: grid;
   place-items: center;
   width: 24px;
@@ -664,8 +661,8 @@ mark[title] { cursor: help; }
 .ask-actions { display: flex; gap: 2ch; margin-left: auto; }
 .run-btn { font-weight: 600; }
 /* In the row, its target keeps the glyph's own width of the gap on either side. */
-#ask-note-btn, #cap-note-btn { margin: calc((1lh - 24px) / 2) calc((1ch - 24px) / 2); }
-#ask-note-btn[aria-expanded="true"], #cap-note-btn[aria-expanded="true"] { color: var(--fg); }
+#cap-note-btn { margin: calc((1lh - 24px) / 2) calc((1ch - 24px) / 2); }
+#cap-note-btn[aria-expanded="true"] { color: var(--fg); }
 .note { padding: 0 2ch 0.7em; color: var(--dim); }
 
 .files {

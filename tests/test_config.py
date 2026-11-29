@@ -18,7 +18,10 @@ V1_PIPELINE = "prompts=(rel1=v1,rel2=v1,schema=v1,parse=v1,direct=v1,coding=v1"
 V1_PROMPTS = f"{V1_PIPELINE},claims=v1,linking=v1)"
 # The stages a config reads only when claims are on.
 CLAIMS_STAGES = ("claims", "linking")
-PIPELINE_STAGES = tuple(s for s in PROMPT_STAGES if s not in CLAIMS_STAGES)
+# The stage only an ask's check reads, never a run.
+ANSWERABLE = "answerable"
+RUN_STAGES = tuple(s for s in PROMPT_STAGES if s != ANSWERABLE)
+PIPELINE_STAGES = tuple(s for s in RUN_STAGES if s not in CLAIMS_STAGES)
 # The pins of every stage but claims', as a config from before claims has them.
 BEFORE_CLAIMS = {stage: PROMPTS[stage] for stage in PIPELINE_STAGES}
 DEFAULT_PROMPTS = {
@@ -227,7 +230,7 @@ def test_only_a_sentence_level_config_needs_the_linking_prompt(configs):
         "config 'sentence' is missing prompt versions for stage(s): ['linking']"
     )
     document = load_config("document")
-    assert document.prompt_stages == tuple(s for s in PROMPT_STAGES if s != "linking")
+    assert document.prompt_stages == tuple(s for s in RUN_STAGES if s != "linking")
     assert "linking" not in document.label()
 
 
@@ -278,6 +281,18 @@ def test_a_config_missing_what_a_run_needs_is_refused(configs, fields, message):
     assert str(refused.value) == message
 
 
+def test_no_run_needs_the_answerable_prompt_nor_names_it_in_its_identity(configs):
+    unpinned = {s: v for s, v in PROMPTS.items() if s != ANSWERABLE}
+    configs(run={**FULL, "prompts": unpinned})
+    plain = load_config("run")
+    configs(run=FULL)
+    pinned = load_config("run")
+    assert ANSWERABLE not in plain.prompt_stages
+    assert pinned.prompts[ANSWERABLE] == "v1"
+    identity = f"run[model=gpt-6-luna,rounds=3,reasoning=direct,{V1_PROMPTS}]"
+    assert plain.label() == pinned.label() == identity
+
+
 def test_a_config_without_a_model_loads_when_the_model_is_overridden(configs):
     configs(any_model={"prompts": PROMPTS})
     config = load_config("any_model", model="openai/m")
@@ -287,7 +302,7 @@ def test_a_config_without_a_model_loads_when_the_model_is_overridden(configs):
 THE_STAGES = (
     "Input should be 'relevance/first-round', 'relevance/later-rounds', "
     "'structuring/schema', 'structuring/parsing', 'reasoning/direct', "
-    "'reasoning/coding', 'claims' or 'linking'"
+    "'reasoning/coding', 'claims', 'linking' or 'answerable'"
 )
 
 

@@ -36,7 +36,8 @@ stage that fails leaves the calls it completed and its traceback (see
 :mod:`r3trace.runs`). No coordinator class; the routing is plain control flow here.
 
 :func:`ask_pipeline` reruns only reasoning over a finished run (:func:`r3trace.ask`),
-and :func:`resume_pipeline` carries on one that failed or was stopped
+:func:`ask_if_answerable` does so once a check finds the run can answer the question,
+as the app asks, and :func:`resume_pipeline` carries on one that failed or was stopped
 (:func:`r3trace.resume`).
 
 Both report their progress as it happens, as events (:class:`r3trace.runs.EventRecorder`)
@@ -59,15 +60,19 @@ from typing import Any, NamedTuple, TypeVar
 from pydantic import BaseModel, StrictInt, ValidationError
 
 from r3trace.config import (
+    ANSWERABLE,
+    DEFAULT_CONFIG,
     PromptStage,
     ReasoningPath,
     RunConfig,
     check_prompts,
     configure,
+    load_config,
     normalize_model_name,
 )
 from r3trace.logging_setup import get_logger
 from r3trace.masking import MASK, masked, masked_values, one_line
+from r3trace.prompts import require_prompt_path
 from r3trace.provenance import (
     AnswerProvenance,
     Citations,
@@ -98,6 +103,7 @@ from r3trace.runtime.llm import raise_if_cancelled, register_credentials
 from r3trace.settings import settings_snapshot
 from r3trace.splitting import Splits, call_kind
 from r3trace.stages import reasoning
+from r3trace.stages.answerable import is_answerable
 from r3trace.stages.claims import find_claims
 from r3trace.stages.relevance import (
     RelevantContext,
@@ -1864,27 +1870,32 @@ def ask_config(
     )
 
 
-def ask_pipeline(
+class _Ask(NamedTuple):
+    """An ask under way: its settings, what each request is sent with, its folder, its
+    events, and the model's window."""
+
+    caps: dict[str, int]
+    llm_kwargs: dict[str, Any]
+    task_logger: TaskLogger
+    emit: Emit
+    splits: Splits
+
+
+def _start_ask(
     built: Representation,
     config: RunConfig,
     *,
     task: str,
-    task_logger: TaskLogger | None = None,
-    api_base: str | None = None,
-    api_key: str | None = None,
-    completion: Callable[..., Any] | None = None,
-    on_event: Callable[[dict[str, Any]], None] | None = None,
-    cancel: threading.Event | None = None,
-) -> Answer:
-    """Rerun only reasoning over ``built`` for ``task`` under ``config``
-    (:func:`ask_config`), as :func:`r3trace.ask` says.
-
-    It reports its progress as :func:`run_pipeline` does, to ``on_event`` and the ask
-    folder's own ``events.jsonl``: ``ask_started`` (``question``, ``model``,
-    ``ask_dir``), ``reasoning_started`` and ``reasoning_finished``, ``claims_started``
-    and ``claims_finished`` unless the config turns claims off, then ``ask_finished``
-    (``ask_dir``, ``tokens``, ``usd``) or ``ask_failed`` (``stage``, ``error``).
-    ``cancel`` stops it as it stops :func:`run_pipeline`."""
+    task_logger: TaskLogger | None,
+    api_base: str | None,
+    api_key: str | None,
+    completion: Callable[..., Any] | None,
+    on_event: Callable[[dict[str, Any]], None] | None,
+    cancel: threading.Event | None,
+) -> _Ask:
+    """An ask of ``task`` over ``built`` under ``config``, begun: its manifest written
+    in its folder, a new one in the run's ``asks/`` unless ``task_logger`` gives it,
+    and ``ask_started`` emitted."""
     caps = settings_snapshot()
     refuse_masked(config.params, api_base=api_base, api_key=api_key)
     llm_kwargs = _llm_kwargs(
@@ -1906,13 +1917,134 @@ def ask_pipeline(
     )
     _log.info("asking over %s · artifacts: %s", built.run_dir, task_logger.dir)
     emit = EventRecorder(on_event, task_logger)
-    ask_dir = str(task_logger.dir)
-    emit("ask_started", question=task, model=config.model, ask_dir=ask_dir)
-    emit("reasoning_started", question=task, model=config.model)
-    document_ids = list(built.names)
+    emit("ask_started", question=task, model=config.model, ask_dir=str(task_logger.dir))
     splits = Splits(
         [], model=config.model, margin_percent=caps["window_margin_percent"]
     )
+    return _Ask(caps, llm_kwargs, task_logger, emit, splits)
+
+
+def ask_pipeline(
+    built: Representation,
+    config: RunConfig,
+    *,
+    task: str,
+    task_logger: TaskLogger | None = None,
+    api_base: str | None = None,
+    api_key: str | None = None,
+    completion: Callable[..., Any] | None = None,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+    cancel: threading.Event | None = None,
+) -> Answer:
+    """Rerun only reasoning over ``built`` for ``task`` under ``config``
+    (:func:`ask_config`), as :func:`r3trace.ask` says.
+
+    It reports its progress as :func:`run_pipeline` does, to ``on_event`` and the ask
+    folder's own ``events.jsonl``: ``ask_started`` (``question``, ``model``,
+    ``ask_dir``), ``reasoning_started`` and ``reasoning_finished``, ``claims_started``
+    and ``claims_finished`` unless the config turns claims off, then ``ask_finished``
+    (``ask_dir``, ``tokens``, ``usd``) or ``ask_failed`` (``stage``, ``error``).
+    ``cancel`` stops it as it stops :func:`run_pipeline`."""
+    asking = _start_ask(
+        built,
+        config,
+        task=task,
+        task_logger=task_logger,
+        api_base=api_base,
+        api_key=api_key,
+        completion=completion,
+        on_event=on_event,
+        cancel=cancel,
+    )
+    return _answer_ask(built, config, asking, task=task, cancel=cancel)
+
+
+def ask_if_answerable(
+    built: Representation,
+    config: RunConfig,
+    *,
+    task: str,
+    api_base: str | None = None,
+    api_key: str | None = None,
+    completion: Callable[..., Any] | None = None,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+    cancel: threading.Event | None = None,
+) -> Answer | None:
+    """Ask ``task`` over ``built`` under ``config`` as :func:`ask_pipeline` does, once a
+    check by the ask's model, with its params, finds it answerable from the run's
+    summaries and extracted fields (:mod:`r3trace.stages.answerable`); else ``None``.
+
+    The check is the ask's first stage, recorded in its folder's ``answerable/``
+    (``calls.json``, and ``result.json`` with ``answerable``), its prompt the run's pin
+    or, for a run that pins none, the default config's, which the ask's manifest then
+    pins. After ``ask_started`` it emits ``answerable_started`` and
+    ``answerable_finished`` (``answerable``). A question it finds not answerable ends
+    there, with ``ask_finished``: its folder holds its manifest, its events and the
+    check. ``ask_finished`` totals the check with the rest."""
+    if ANSWERABLE not in config.prompts:
+        pin = load_config(DEFAULT_CONFIG).prompts[ANSWERABLE]
+        config = config.model_copy(
+            update={"prompts": {**config.prompts, ANSWERABLE: pin}}
+        )
+    require_prompt_path(ANSWERABLE, config.prompts[ANSWERABLE])
+    asking = _start_ask(
+        built,
+        config,
+        task=task,
+        task_logger=None,
+        api_base=api_base,
+        api_key=api_key,
+        completion=completion,
+        on_event=on_event,
+        cancel=cancel,
+    )
+    asking.emit("answerable_started", question=task, model=config.model)
+    with _recorded_stage(
+        asking.task_logger,
+        ANSWERABLE,
+        config.model,
+        transcript=False,
+        emit=asking.emit,
+        cancel=cancel,
+        failed="ask_failed",
+    ) as record:
+        answerable = is_answerable(
+            task,
+            relevance_snippets=built.relevance.snippets,
+            document_ids=list(built.names),
+            parsed=built.parsed,
+            model=config.model,
+            version=config.prompts[ANSWERABLE],
+            max_attempts=asking.caps["reasoning_max_attempts"],
+            run=record.run,
+            **asking.llm_kwargs,
+        )
+        record.result = {"answerable": answerable}
+    asking.emit("answerable_finished", answerable=answerable)
+    if answerable:
+        return _answer_ask(
+            built, config, asking, task=task, cancel=cancel, checked=record.run
+        )
+    asking.emit(
+        "ask_finished", ask_dir=str(asking.task_logger.dir), **_spent([record.run])
+    )
+    return None
+
+
+def _answer_ask(
+    built: Representation,
+    config: RunConfig,
+    asking: _Ask,
+    *,
+    task: str,
+    cancel: threading.Event | None,
+    checked: StageRun | None = None,
+) -> Answer:
+    """The answer to the ask ``asking`` began: its reasoning, then its claims, as
+    :func:`ask_pipeline` says, totalled with its check, ``checked``, if any."""
+    caps, llm_kwargs, task_logger, emit, splits = asking
+    emit("reasoning_started", question=task, model=config.model)
+    document_ids = list(built.names)
     with _recorded_stage(
         task_logger,
         "reasoning",
@@ -1956,7 +2088,8 @@ def ask_pipeline(
         task_logger=task_logger,
         emit=emit,
     )
-    emit("ask_finished", ask_dir=ask_dir, **_spent([record.run, claims_run]))
+    spent = _spent([checked, record.run, claims_run])
+    emit("ask_finished", ask_dir=str(task_logger.dir), **spent)
     return _answer(
         result,
         provenance=answered,

@@ -36,6 +36,7 @@ Config file shape (``configs/<name>.yaml``)::
       reasoning/coding: v3
       claims: v3                 # read only when claims are on
       linking: v1                # read only when claims are on, at the sentence level
+      answerable: v1             # read by the app's ask over the run, never by the run
     params:                      # optional; passed straight to litellm.completion
       temperature: 0.7
 """
@@ -54,7 +55,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from r3trace import settings
 from r3trace.prompts import prompt_variables, require_prompt_path
 
-# The pipeline stages that carry a versioned prompt — a config must pin all of them.
+# The stages that carry a versioned prompt — a config must pin each one a run reads.
 PromptStage = Literal[
     "relevance/first-round",
     "relevance/later-rounds",
@@ -64,8 +65,11 @@ PromptStage = Literal[
     "reasoning/coding",
     "claims",
     "linking",
+    "answerable",
 ]
 PROMPT_STAGES: tuple[PromptStage, ...] = get_args(PromptStage)
+# The app's check of an ask over a finished run reads it (r3trace.stages.answerable).
+ANSWERABLE: PromptStage = "answerable"
 
 DEFAULT_CONFIG = "default"
 
@@ -161,10 +165,11 @@ class RunConfig(BaseModel):
 
     @property
     def prompt_stages(self) -> tuple[PromptStage, ...]:
-        """The stages whose prompt this config reads: every one but claims and linking
-        when claims are off, and but linking at the document level, which links no
-        claim to quotes."""
-        unread = set() if self.claims else {"claims", "linking"}
+        """The stages whose prompt a run under this config reads: every one but
+        answerable, which only an ask's check reads, but claims and linking when claims
+        are off, and but linking at the document level, which links no claim to
+        quotes."""
+        unread = {ANSWERABLE} if self.claims else {ANSWERABLE, "claims", "linking"}
         if self.evidence_level == "document":
             unread.add("linking")
         return tuple(s for s in PROMPT_STAGES if s not in unread)
