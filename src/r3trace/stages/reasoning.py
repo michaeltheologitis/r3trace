@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import functools
 import json
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Annotated, Any, cast
@@ -80,6 +81,8 @@ from r3trace.stages.structuring.parsing import DOCUMENT_KEY
 _log = get_logger("reasoning")
 
 _REWRITE = "Answer the same task again"
+# The coding path's first turn, as its log lines name it.
+_FIRST_TURN = "reasoning's first turn"
 # The answer's two views, as its provenance names them.
 _VIEWS = ("summary_ids", "parse_ids")
 
@@ -234,25 +237,31 @@ def tag_source_documents(
     """Stamp each list-field record with the id of the document it was parsed from
     (``"document": "<id>"``), from the parsing step's ``source_docs``, so the model can
     say which document a fact came from and match it against that document's summary,
-    headed by the same id. No-op without ``source_docs`` or for a non-dict parse.
-    Mutates and returns ``parse_dict`` (``document`` first, so it reads first).
-    A record's own ``document`` value is kept; ``check_schema`` warns of such schemas."""
+    headed by the same id. ``parse_dict`` as it is without ``source_docs`` or for a
+    non-dict parse; else a copy, ``parse_dict`` left as it was (``document`` first in
+    each record, so it reads first). A record's own ``document`` value is kept;
+    ``check_schema`` warns of such schemas."""
     if not source_docs or not isinstance(parse_dict, dict):
         return parse_dict
+    stamped = dict(parse_dict)
     for name, idxs in source_docs.items():
         recs = parse_dict.get(name)
         if not isinstance(recs, list):
             continue
-        for k in range(min(len(recs), len(idxs))):
-            if isinstance(recs[k], dict) and DOCUMENT_KEY not in recs[k]:
-                recs[k] = {DOCUMENT_KEY: document_ids[idxs[k]], **recs[k]}
-    return parse_dict
+        stamped[name] = [
+            {DOCUMENT_KEY: document_ids[idxs[k]], **rec}
+            if k < len(idxs) and isinstance(rec, dict) and DOCUMENT_KEY not in rec
+            else rec
+            for k, rec in enumerate(recs)
+        ]
+    return stamped
 
 
 def _sample_view(parse_dict: Any) -> str:
     """The parse view shown instead of the whole parse: a prominent "this is only a
-    sample" note, then one sample record per field. The full parse is bound as the
-    ``parse`` variable either way, so the sample view costs reach, not access."""
+    sample" note, then one sample record per field. On the coding path the full parse
+    is bound as the ``parse`` variable either way, so the sample view costs reach, not
+    access."""
     n = (
         sum(len(v) for v in parse_dict.values() if isinstance(v, list))
         if isinstance(parse_dict, dict)
@@ -265,6 +274,79 @@ def _sample_view(parse_dict: Any) -> str:
         "assume these samples are all the records; read the rest with `print(...)` before answering."
     )
     return note + "\n\n" + _sample_record_per_field(parse_dict)
+
+
+def shown_parse(
+    parsed: BaseModel | dict[str, Any],
+    source_docs: dict[str, list[int]] | None,
+    document_ids: Sequence[str],
+) -> tuple[Any, str]:
+    """``parsed`` as reasoning shows it: as a dict, each record stamped with its
+    document's id (:func:`tag_source_documents`), and that dict as JSON; ``parsed`` is
+    left as it was."""
+    parse_dict = (
+        parsed.model_dump(mode="json") if isinstance(parsed, BaseModel) else parsed
+    )
+    parse_dict = tag_source_documents(parse_dict, source_docs, document_ids)
+    return parse_dict, json.dumps(
+        parse_dict, indent=2, ensure_ascii=False, default=repr
+    )
+
+
+def first_parse_block(
+    parse_json: str,
+    samples: str,
+    texts: Callable[[str], Sequence[str]],
+    splits: Splits,
+    what: str,
+    log: logging.Logger,
+) -> str:
+    """The view of the parse a request first shows: the whole parse, ``parse_json``,
+    when it is no more than ``settings.REASONING_PARSE_MAX_TOKS`` tokens and ``splits``
+    estimates the request with it, whose texts ``texts(parse_json)`` gives, within its
+    line; else ``samples``, the request's own view of a sample, the line said on
+    ``log``, naming the request ``what``."""
+    parse_tokens = count_tokens(parse_json)
+    if parse_tokens > settings.REASONING_PARSE_MAX_TOKS:
+        return samples
+    estimate = splits.over_line(*texts(parse_json))
+    if not estimate:
+        return parse_json
+    log.info(
+        "the whole parse (about %s tokens) would put %s at about %s tokens, over the "
+        "%s-token line; showing one sample record per field",
+        f"{parse_tokens:,}",
+        what,
+        f"{estimate:,}",
+        f"{splits.line:,}",
+    )
+    return samples
+
+
+def samples_after_refusal(
+    block: str,
+    parse_json: str,
+    samples: str,
+    refusal: ContextWindowExceededError,
+    what: str,
+    log: logging.Logger,
+) -> str:
+    """The view to send the request ``what`` with again after ``refusal`` refused it as
+    too long showing ``block``: ``samples``, the request's own view of a sample, once,
+    after the whole parse, ``parse_json``, said on ``log``.
+
+    Raises:
+        ContextWindowExceededError: ``refusal``, when ``block`` was already the samples.
+    """
+    if block != parse_json:
+        raise refusal
+    log.warning(
+        "%s was refused as too long with the whole parse (about %s tokens); sending "
+        "it again with one sample record per field",
+        what,
+        f"{count_tokens(parse_json):,}",
+    )
+    return samples
 
 
 @dataclass
@@ -357,44 +439,36 @@ def _reason_with_code(
     With ``whole``, the view of the parse is the whole parse when its first turn fits,
     else one sample record per top-level field: when the parse is over
     ``settings.REASONING_PARSE_MAX_TOKS``, when ``splits`` estimates the first turn with
-    it over the line, or when the provider refuses that turn as too long, which sends it
-    once more with the samples. Without ``whole``, it is the samples from the start.
+    it over the line (:func:`first_parse_block`), or when the provider refuses that turn
+    as too long, which sends it once more with the samples
+    (:func:`samples_after_refusal`). Without ``whole``, it is the samples from the start.
     """
-    parse_tokens = count_tokens(parse_json) if whole else None
-    whole = parse_tokens is not None and (
-        parse_tokens <= settings.REASONING_PARSE_MAX_TOKS
-    )
-    system_prompt = render(
-        parse_block=parse_json if whole else _sample_view(parse_dict)
-    )
-    if whole and (estimate := splits.over_line(system_prompt, user_message)):
-        _log.info(
-            "the whole parse (about %s tokens) would put reasoning's first turn at "
-            "about %s tokens, over the %s-token line; showing one sample record per "
-            "field",
-            f"{parse_tokens:,}",
-            f"{estimate:,}",
-            f"{splits.line:,}",
+    prompt = functools.cache(lambda block: render(parse_block=block))
+    samples = _sample_view(parse_dict)
+    block = (
+        first_parse_block(
+            parse_json,
+            samples,
+            lambda block: (prompt(block), user_message),
+            splits,
+            _FIRST_TURN,
+            _log,
         )
-        whole = False
-        system_prompt = render(parse_block=_sample_view(parse_dict))
+        if whole
+        else samples
+    )
 
     def with_samples(refusal: ContextWindowExceededError) -> str:
         """The first turn's prompt with samples, once, after a refusal of it with
         the whole parse."""
-        nonlocal whole
-        if not whole:
-            raise refusal
-        _log.warning(
-            "reasoning's first turn was refused as too long with the whole parse "
-            "(about %s tokens); sending it again with one sample record per field",
-            f"{parse_tokens:,}",
+        nonlocal block
+        block = samples_after_refusal(
+            block, parse_json, samples, refusal, _FIRST_TURN, _log
         )
-        whole = False
-        return render(parse_block=_sample_view(parse_dict))
+        return prompt(block)
 
     result = run_codeact(
-        system_prompt=system_prompt,
+        system_prompt=prompt(block),
         user_message=user_message,
         model=model,
         variables={"parse": parse_dict},
@@ -522,11 +596,7 @@ def reason(
         settings.REASONING_MAX_ATTEMPTS if max_attempts is None else max_attempts,
         name="max_attempts",
     )
-    parse_dict = (
-        parsed.model_dump(mode="json") if isinstance(parsed, BaseModel) else parsed
-    )
-    parse_dict = tag_source_documents(parse_dict, source_docs, document_ids)
-    parse_json = json.dumps(parse_dict, indent=2, ensure_ascii=False, default=repr)
+    parse_dict, parse_json = shown_parse(parsed, source_docs, document_ids)
     citable: dict[str, list[str]] = dict(
         zip(
             _VIEWS,

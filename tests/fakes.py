@@ -23,7 +23,9 @@ from r3trace.provenance import Trail
 
 _completion = litellm.completion
 
-Stage = Literal["relevance", "schema", "parsing", "reasoning", "claims", "linking"]
+Stage = Literal[
+    "relevance", "schema", "parsing", "reasoning", "claims", "linking", "answerable"
+]
 Request = dict[str, Any]
 
 
@@ -117,6 +119,7 @@ def stage_of(request: Request) -> Stage:
             "ReasoningAnswer": "reasoning",
             "Claims": "claims",
             "Linking": "linking",
+            "Answerable": "answerable",
         }
         return by_schema.get(schema, "parsing")
     messages = request["messages"]
@@ -338,11 +341,12 @@ ANSWERING: dict[str, Content | Callable[[Request], Content]] = {
     "reasoning": joined_rows,
     "claims": claiming_the_answer,
     "linking": linking_to_all,
+    "answerable": {"answerable": True},
 }
 """What ``answering_llm`` answers each stage with, so that any run completes: each
 document's first line is its note and its one parsed row, the answer joins the rows,
 on either reasoning path, and its one claim is the whole answer, supported by all the
-evidence shown."""
+evidence shown; and an ask's check finds the run can answer it."""
 
 
 def failing_once(

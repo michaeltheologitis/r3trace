@@ -96,11 +96,15 @@ a reload reads.
   sent to r3trace as the param of that name beside its config's params; with none, a run
   sends what its config does.
 - ``POST /api/runs/{run_id}/asks`` (``{question, model, endpoint?, max_tokens?}``)
-  starts ``r3trace.ask`` over a run that has ended and answers ``{ask_id}``;
+  starts an ask over a run that has ended and answers ``{ask_id}``;
   ``GET /api/asks/{ask_id}/events`` streams its events until ``ask_finished`` or
-  ``ask_failed``. Its ``max_tokens`` caps its calls as a run's does, whatever cap its
-  run had: with none, it has none, and its other params are those ``r3trace.ask`` sends
-  by default, the run's on the run's model.
+  ``ask_failed``. The ask first checks, with its model, whether the run can answer the
+  question, and answers it as ``r3trace.ask`` does only if so
+  (``r3trace.pipeline.ask_if_answerable``): its ``answerable_finished`` says which,
+  and one the run can't answer ends there, with ``ask_finished``. Its ``max_tokens``
+  caps its calls, the check's too, as a run's does, whatever cap its run had: with
+  none, it has none, and its other params are those ``r3trace.ask`` sends by default,
+  the run's on the run's model.
 - ``POST /api/runs/{run_id}/continue`` (``{documents, names?}``, the run's documents
   again, as ``POST /api/runs`` took them) carries on, in its folder (``r3trace.resume``),
   the run of ``run_id``, a run or a continue this server started that failed or was
@@ -258,6 +262,7 @@ from r3trace.pipeline import (
     Resumable,
     RunFinished,
     ask_config,
+    ask_if_answerable,
     read_representation,
     read_resume,
     resumable_folder,
@@ -1013,14 +1018,18 @@ def _capped_run(
 def _capped_ask(
     run_dir: Path, question: str, *, model: str, max_tokens: int | None, **options: Any
 ) -> Any:
-    """``r3trace.ask``, its calls capped at ``max_tokens`` output tokens, or at none if not
-    given, whatever its run's cap; its other params those it sends by default."""
-    params = ask_config(read_representation(run_dir), model=model).params
+    """An ask over ``run_dir``'s run that checks first whether it can answer
+    (``r3trace.pipeline.ask_if_answerable``), its calls capped at ``max_tokens`` output
+    tokens, or at none if not given, whatever its run's cap; its other params those
+    ``r3trace.ask`` sends by default."""
+    built = read_representation(run_dir)
+    params = ask_config(built, model=model).params
     capped = {name: value for name, value in params.items() if name != TOKEN_CAP_PARAM}
     if max_tokens is not None:
         capped[TOKEN_CAP_PARAM] = max_tokens
     sent = None if capped == params else capped
-    return r3trace.ask(run_dir, question, model=model, params=sent, **options)
+    config = ask_config(built, model=model, params=sent)
+    return ask_if_answerable(built, config, task=question, **options)
 
 
 async def start_run(request: Request) -> Response:

@@ -8,6 +8,7 @@ are), quoting that line, and each parse its first line as a memo's title, its ot
 lines nested under it, or nothing for a document holding ``UNPARSED``; each round
 after the first cites the first summary it is shown, each parse its own document's
 note, and the answer, two sentences, the first two documents' summaries and parses.
+An ask's check finds its run can answer it, unless its question holds ``UNANSWERABLE``.
 Of the answer's claims, its first sentence rests on the first two pieces of evidence the
 claims call is shown, or at the sentence level its linking call, and its second on none.
 A document holding ``FADES`` gets no summary from its ``FADES_FROM_READ``-th read on,
@@ -18,8 +19,7 @@ the part it sends again.
 A question holding ``FAILS`` makes every call raise, and one holding ``HANGS`` makes
 every call wait until the server is killed. One holding ``STALLS`` makes every call
 wait until ``check.mjs`` writes ``RELEASE`` into LOGS_DIR, one holding a marker of
-``BROKEN_STAGES`` makes every call of its stage raise until then, and one holding
-``OFF_SCHEMA`` makes every reply with a schema miss it, so r3trace sends again.
+``BROKEN_STAGES`` makes every call of its stage raise until then.
 A document holding ``RUNS_OUT`` has every relevance reply after round 1's cut off at
 the output limit, and one holding ``MISFITS`` every parse reply miss its schema, so
 that r3trace skips that note or parse; neither marker may be a document's first line,
@@ -77,9 +77,9 @@ BROKEN_STAGES = {
     REASONING_BREAKS: "reasoning",
     CLAIMS_BREAK: "claims",
 }
+UNANSWERABLE = "(the run can't answer this)"
 RELEASE = "release"
 RELEASE_POLL_SECONDS = 0.05
-OFF_SCHEMA = "(the model answers off schema)"
 EMPTY_REPLY = "{}"
 RUNS_OUT = "(its note runs out after round 1)"
 CUT_OFF_REPLY = '{"summary": "This note runs on and on and'
@@ -147,6 +147,8 @@ def content(request: dict[str, Any], stage: str) -> str:
     if "response_format" not in request:
         raise unscripted(request)
     schema = request["response_format"]["json_schema"]["schema"]
+    if stage == "answerable":
+        return json.dumps({"answerable": UNANSWERABLE not in user})
     if stage == "claims":
         supported = shown_evidence(request)[:CITED_PER_VIEW]
         return json.dumps(claims_reply((LINKED, supported), (UNLINKED, []))(request))
@@ -197,8 +199,6 @@ def scripted_model(**request: Any) -> Any:
             model=request["model"],
             llm_provider="openai",
         )
-    if OFF_SCHEMA in sent and request.get("response_format"):
-        return mock_completion(request, EMPTY_REPLY)
     if RUNS_OUT in part and stage == "relevance" and is_later_round(request):
         return mock_completion(request, CUT_OFF_REPLY, "length")
     if MISFITS in part and stage == "parsing":
