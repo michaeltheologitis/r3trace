@@ -1069,6 +1069,33 @@ function answersRead() {
 }
 
 // Holds back each event stream from its `type` frame on, until the page sets window.release.
+// In-page, before the page's own script: an ask's event stream, read in full, closes only once window.release is set,
+// window.askEnded set meanwhile, so that its last event has landed while it is still open.
+function holdAskEnd() {
+  const realFetch = window.fetch;
+  const wait = () => new Promise((resolve) => setTimeout(resolve, 50));
+  window.fetch = async (...args) => {
+    const response = await realFetch(...args);
+    if (!response.headers.get('content-type')?.startsWith('text/event-stream') || !String(args[0]).startsWith('/api/asks/')) return response;
+    const reader = response.body.getReader();
+    const body = new ReadableStream({
+      async pull(controller) {
+        const { value, done } = await reader.read();
+        if (!done) return controller.enqueue(value);
+        window.askEnded = true;
+        while (!window.release) await wait();
+        controller.close();
+      },
+    });
+    return new Response(body, { status: response.status, headers: response.headers });
+  };
+}
+
+// In-page: whether the shown tab's last turn's folded log line reads `text`.
+function lastHeadIs(text) {
+  return document.querySelector('.transcript:not([hidden]) .turn:last-child .log-head .t')?.textContent === text;
+}
+
 function holdFrom(type) {
   const realFetch = window.fetch;
   const wait = () => new Promise((resolve) => setTimeout(resolve, 50));
@@ -5796,6 +5823,15 @@ async function asksArea() {
     const renumberName = 'closing a tab numbers those after it again by their place';
     check('asks', renumberName, isDeepStrictEqual(renumbered, [['1', false], ['2', true]]), JSON.stringify(renumbered));
   });
+
+  // A recording of a question the stand-in check would find the run can't answer.
+  const offRun = { ...recorded, question: OFF_RUN_QUESTION };
+  await withPage('asks', { before: serving((script) => withAsks(script, [offRun])) }, async (page) => {
+    await page.getByRole('button', { name: offerLabel(offRun), exact: true }).click();
+    const shown = { answers: await answerIds(page), first: (await page.evaluate(chatShown))[0], said: (await page.evaluate(lastTurnLines)).includes(recorded.text) };
+    const name = 'a recorded ask is answered as recorded, in place, before the stand-in check, which would have run it afresh';
+    check('asks', name, isDeepStrictEqual(shown, { answers: ['answer-0', 'answer-1'], first: loadedLine(SAMPLE_DOCS), said: true }), JSON.stringify(shown));
+  });
 }
 
 // ---------- tabs: one per run ----------
@@ -6964,6 +7000,8 @@ async function liveServers(url) {
     check('live', "a run and an ask each send their saved model's server, which runs them", routed, `${await page.textContent('#run-status')}; ${JSON.stringify(sent())}`);
 
     await addModel(page, onProvider);
+    // The page picks a model it adds once r3trace app has placed it.
+    await becomes(page, (model) => document.getElementById('model-pick').selectedOptions[0]?.textContent === model, onProvider);
     await askOverRun(page, 'Which memo mentions the storm?');
     const providerAsked = await becomes(page, (count) => document.querySelectorAll('.transcript:not([hidden]) .turn').length === count, 3, LIVE_RUN_MS);
     const answered = providerAsked && (await becomes(page, lastTurnSays, [SCRIPTED_ANSWER], LIVE_RUN_MS));
@@ -8285,9 +8323,12 @@ async function liveAskChecked(url) {
   });
 }
 
-// While an ask's check stalls, another tab is shown and the settings change there: the tab still runs the question
-// afresh, in the background, with what was picked when it was asked.
+// While an ask's check stalls, another tab runs and its settings change there, the model too, to one on a server: the
+// asking tab still runs the question afresh, in the background, with what was picked when it was asked, and the
+// sentence popup open in the tab shown stays open.
 async function liveRerunSettings(url, server) {
+  const headers = { Authorization: `Bearer ${tokenOf(url)}`, 'Content-Type': 'application/json' };
+  await fetch(new URL('/api/keys', url), { method: 'POST', headers, body: JSON.stringify({ provider: 'other', endpoint: TEST_ENDPOINT }) });
   await withPage('live', { url, sample: false, memos: true }, async (page) => {
     await pickRounds(page, MORE_ROUNDS);
     await page.click('#run-btn');
@@ -8295,21 +8336,29 @@ async function liveRerunSettings(url, server) {
     const question = `Which memo is longest? ${UNANSWERABLE} ${STALLS}`;
     await send(page, question);
     const checking = await becomes(page, lastTurnSays, [`checking · ${DEFAULT_MODEL}`]);
-    await page.click('#new-tab-btn');
+    await askInNewTab(page, 'Which memo is the registry?');
+    await becomes(page, newRunDone, LIVE_DONE.source, LIVE_RUN_MS);
+    await addModel(page, OTHER_MODEL);
     await pickRounds(page, FEWER_ROUNDS);
     await page.click('#settings-btn');
     await page.selectOption('#evidence', 'document');
     await page.fill('#token-cap', String(CAP));
     await page.keyboard.press('Escape');
+    const picked = await page.inputValue('#model-pick');
+    await page.click(`${CHAT} .claim`);
     const rerun = page.waitForRequest((request) => request.method() === 'POST' && new URL(request.url()).pathname === '/api/runs', { timeout: LIVE_RUN_MS });
     server.release();
     const body = (await rerun).postDataJSON();
-    const sent = { question: body.question, rounds: body.summary_rounds, evidence: body.evidence_level, capped: 'max_tokens' in body };
+    // The first tab's chat, hidden, opens with the note once its rerun has begun.
+    await becomes(page, (note) => document.querySelector('.transcript .line .t')?.textContent === note, RERUN_NOTE);
+    const popupOpen = (await page.evaluate(claimNote)) !== null;
+    const sent = { question: body.question, model: body.model, endpoint: body.endpoint ?? null, rounds: body.summary_rounds, evidence: body.evidence_level, capped: 'max_tokens' in body };
     await page.locator('.run-tab').first().click();
     const noted = (await page.evaluate(chatShown))[0];
-    const name = "settings changed in another tab while an ask is checked leave its rerun as it was asked: the rounds and evidence level then, and no token cap";
-    const asAsked = { question, rounds: MORE_ROUNDS, evidence: 'sentence', capped: false };
-    check('live', name, checking && isDeepStrictEqual(sent, asAsked) && noted === RERUN_NOTE, JSON.stringify({ sent, noted }));
+    const name = "settings changed in another tab while an ask is checked leave its rerun as it was asked: the model and no server, the rounds and evidence level then, and no token cap";
+    const asAsked = { question, model: DEFAULT_MODEL, endpoint: null, rounds: MORE_ROUNDS, evidence: 'sentence', capped: false };
+    check('live', name, checking && picked.includes(OTHER_MODEL) && isDeepStrictEqual(sent, asAsked) && noted === RERUN_NOTE, JSON.stringify({ sent, picked, noted }));
+    check('live', "a tab run afresh while another is shown leaves the sentence popup open there", popupOpen);
   });
 }
 
@@ -8444,8 +8493,7 @@ async function liveAskAfterFailed(url) {
     await page.click('#run-btn');
     await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
     await askOverRun(page, `Which memo is the registry? ${FAILS}`);
-    const headSays = (text) => document.querySelector('.transcript:not([hidden]) .turn:last-child .log-head .t')?.textContent === text;
-    await becomes(page, headSays, 'failed while checking', LIVE_RUN_MS);
+    await becomes(page, lastHeadIs, 'failed while checking', LIVE_RUN_MS);
     const checkFailed = { log: await page.evaluate(logOf), answers: await answerIds(page) };
     const checkName = 'an ask whose check fails ends its log on failed while checking, its error below it, and adds no answer node';
     const saysWhy = checkFailed.log.mark === 'err' && isDeepStrictEqual(checkFailed.log.after, [LIVE_ERROR]);
@@ -9695,8 +9743,7 @@ async function liveStopAsk(url, server) {
     await page.fill('#question', '');
 
     server.release();
-    const headSays = (text) => document.querySelector('.transcript:not([hidden]) .turn:last-child .log-head .t')?.textContent === text;
-    const ended = await becomes(page, headSays, STOPPED_ASK_LINE, LIVE_RUN_MS);
+    const ended = await becomes(page, lastHeadIs, STOPPED_ASK_LINE, LIVE_RUN_MS);
     const askLog = await page.evaluate(logOf);
     const status = await page.textContent('#run-status');
     const answers = await answerIds(page);
@@ -9710,6 +9757,49 @@ async function liveStopAsk(url, server) {
     await page.locator('.run-tab').first().click();
     const back = await page.textContent('#run-status');
     check('live', "after a stopped ask, the tab's own run line is back once the tab is shown again", LIVE_DONE.test(back), back);
+  });
+}
+
+// Stop is pressed while the check's call is out, but its cancel never reaches r3trace app, answered 202 by the page's own
+// stand-in: the ask goes on to answer, with no node to land on, and ends stopped.
+async function liveStopUnsent(url, server) {
+  const before = (page) => page.addInitScript(recordEvents);
+  await withPage('live', { url, sample: false, memos: true, before }, async (page) => {
+    await page.click('#run-btn');
+    await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
+    await page.route('**/api/asks/*/cancel', (route) => route.fulfill({ status: 202, body: '' }));
+    const started = startedJob(page, '/asks');
+    await askOverRun(page, `Which site is quietest? ${STALLS}`);
+    await started;
+    await becomes(page, () => window.events.some((event) => event.type === 'answerable_started'), null, LIVE_RUN_MS);
+    await pressStop(page);
+    server.release();
+    const ended = await becomes(page, lastHeadIs, 'stopped', LIVE_RUN_MS);
+    const answered = await page.evaluate(() => ['reasoning_finished', 'ask_finished'].every((type) => window.events.some((e) => e.type === type)));
+    const log = await page.evaluate(logOf);
+    const shown = { answers: await answerIds(page), status: await page.textContent('#run-status'), after: log.after, mark: log.mark };
+    const name = "stop pressed before the check comes back adds no node, and an answer that comes anyway, its cancel too late, ends the ask stopped, not failed";
+    check('live', name, ended && answered && isDeepStrictEqual(shown, { answers: ['answer-0'], status: '● ask stopped', after: [], mark: 'err' }), JSON.stringify(shown));
+  });
+}
+
+// Stop is pressed once the ask's last event, its check finding the run can't answer, has landed and before its stream
+// closes: the stop wins, and the tab is not run afresh.
+async function liveStopAfterUnanswered(url) {
+  const before = (page) => page.addInitScript(holdAskEnd);
+  await withPage('live', { url, sample: false, memos: true, before }, async (page) => {
+    const posts = postsOf(page);
+    await page.click('#run-btn');
+    await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
+    const chatBefore = await page.evaluate(chatShown);
+    await send(page, `Which memo is longest? ${UNANSWERABLE}`);
+    const held = await becomes(page, () => window.askEnded === true, null, LIVE_RUN_MS);
+    await pressStop(page);
+    await page.evaluate(() => (window.release = true));
+    const ended = await becomes(page, lastHeadIs, 'stopped', LIVE_RUN_MS);
+    const kept = { runs: posts.filter((path) => path === '/api/runs').length, chat: (await page.evaluate(chatShown)).slice(0, chatBefore.length), status: await page.textContent('#run-status') };
+    const name = "a stop pressed after the check finds the run can't answer, before the ask's stream closes, wins: the tab keeps its run, and no run starts";
+    check('live', name, held && ended && isDeepStrictEqual(kept, { runs: 1, chat: chatBefore, status: '● ask stopped' }), JSON.stringify(kept));
   });
 }
 
@@ -10408,6 +10498,7 @@ async function live() {
     await liveStaleToken(url);
     await liveStopRefused(url);
     await liveStopLate(url);
+    await liveStopAfterUnanswered(url);
     await liveRemoveKeepsProblem(url);
     await liveTabFiles(url);
     await liveNames(url);
@@ -10421,7 +10512,7 @@ async function live() {
     await liveRefusalsThenFailure(url);
     await liveTitleBar(url);
   });
-  const stateful = [livePruned, liveFromRound1, liveSaved, liveImport, liveSession, liveKeySaves, liveLoadProblem, liveAskGoing, liveRerunSettings, liveGoingThenLost, liveStop, liveStopEarly, liveStopAsk, liveContinueFailed, liveContinueStopped, liveContinueRefused, liveContinueFixable, liveContinueRedrawn, liveContinueStopEarly, liveContinueLost, liveFolds, liveFoldsStopped, liveFoldsJoined, liveSkips, liveContinueOlderEvents];
+  const stateful = [livePruned, liveFromRound1, liveSaved, liveImport, liveSession, liveKeySaves, liveLoadProblem, liveAskGoing, liveRerunSettings, liveGoingThenLost, liveStop, liveStopEarly, liveStopAsk, liveStopUnsent, liveContinueFailed, liveContinueStopped, liveContinueRefused, liveContinueFixable, liveContinueRedrawn, liveContinueStopEarly, liveContinueLost, liveFolds, liveFoldsStopped, liveFoldsJoined, liveSkips, liveContinueOlderEvents];
   for (const body of stateful) await withFakeServer(body);
   await withFakeServer(liveKeyStates, { GEMINI_API_KEY: ENVIRONMENT_KEY });
   await withFakeServer(liveServers);

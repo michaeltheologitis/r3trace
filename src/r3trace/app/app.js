@@ -2449,8 +2449,6 @@
   const ASK_WHEN_DONE = 'this tab is still answering; ask once it has finished';
   // A tab's note, over the chat of a question its previous run couldn't answer, run again in its place.
   const RERUN_NOTE = 'The new question is re-running the pipeline as the information is not available!';
-  // An ask's folded line once its check has found the run can't answer it, before the tab runs it afresh.
-  const CANT_ANSWER = "this run can't answer it";
   // The prototype can't ask a model whether its run can answer: it judges a question answerable when a word of it, of
   // four letters or more, is in a summary or a record the check would be shown.
   const CHECKED_WORD = /[\p{L}\p{N}]{4,}/gu;
@@ -6504,7 +6502,7 @@
 
   // An ask first has r3trace check whether the run can answer it. If it can, the ask runs only reasoning, over what the
   // run built, its node waiting in the answer column until it lands; if not, the tab runs the question afresh, with what
-  // was picked when it was asked, once the ask has ended.
+  // was picked when it was asked, once the ask has ended. A stop pressed by then wins: no node lands, and no run starts.
   /** @param {RunTab} tab @param {string} question @param {Picks} picked */
   async function askOver(tab, question, picked) {
     const { run } = tab;
@@ -6533,27 +6531,27 @@
         id = addAsk(tab, ask);
         narr.log('main', `asking · ${model}`);
       }
-      if (event.type === 'reasoning_finished') {
+      // A stop pressed before the check came back adds no node, so nothing lands on one.
+      if (event.type === 'reasoning_finished' && id) {
         Object.assign(ask, { text: event.answer, provenance: provenanceOf(run, event.provenance) });
         showAnswer(tab, narr, id);
         lightLanded(tab, id);
       }
-      if (event.type === 'claims_started') startLinking(tab, id);
-      if (event.type === 'claims_finished') {
+      if (event.type === 'claims_started' && id) startLinking(tab, id);
+      if (event.type === 'claims_finished' && id) {
         ask.claims = event.claims;
         showLinks(tab, id);
       }
       if (event.type === 'ask_finished') {
         ask.totals = totalsOf(event);
-        if (!unanswerable) {
+        if (unanswerable) {
+          rerunning = true;
+        } else if (id) {
           sayReady(narr, model, false, ask.totals);
           rerenderIfOpen(tab, id);
-        } else if (stream.stopping) {
+        } else {
           failed({ outcome: 'stopped', error: '' });
           stopped = 'ask stopped';
-        } else {
-          rerunning = true;
-          narr.finish([CANT_ANSWER, ...spent(ask.totals)].join(' · '), 'flag');
         }
       }
       if (event.type === 'ask_failed') {
@@ -6573,9 +6571,13 @@
     } finally {
       closeStream(stream);
       if (id) stopLinking(tab, id);
+      if (rerunning && stream.stopping) {
+        rerunning = false;
+        failed({ outcome: 'stopped', error: '' });
+        stopped = 'ask stopped';
+      }
       if (stopped && tab === state.shown && !stopping(tab)) errorStatus(stopped);
     }
-    // Once its check has found the run can't answer, a stop pressed before the stream closes has nothing left to stop.
     if (rerunning) rerun(tab, question, picked, ask.totals ?? undefined);
   }
 

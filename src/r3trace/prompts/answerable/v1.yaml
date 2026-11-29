@@ -127,3 +127,25 @@ examples:
     Thought: The summary doesn't mention earnings per share, but Acme's record holds its basic EPS for the quarter. The answer rests on the record, so it can be answered.
 
     {"answerable": true}
+- name: a-sample-of-the-records-holds-the-fields-needed
+  text: |-
+    Input:
+    <question>
+    Which region had the highest sales in Q2?
+    </question>
+
+    ## Document summaries
+    ### Document ID: 3be1a9
+    Q1 sales report: sales by region for the first quarter.
+    ### Document ID: e80c42
+    Q2 sales report: sales by region for the second quarter.
+
+    `parse`:
+    Only a sample of the parse's 3,000 records is shown. Judge from the fields and the sample whether the full records would hold what the question needs.
+
+    sales: region, quarter, amount
+    {"document": "e80c42", "region": "North", "quarter": "Q2", "amount": 131}
+
+    Thought: Only a sample of the records is shown, but they hold sales by region and quarter, which is what the question needs. The full records would answer it.
+
+    {"answerable": true}

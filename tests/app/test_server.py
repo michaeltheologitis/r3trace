@@ -1469,7 +1469,8 @@ def test_an_asks_check_refused_as_too_long_is_sent_again_with_samples_and_answer
     events = ask_events(client, run_id)
     checks = [r for r in llm.requests[sent:] if stage_of(r) == "answerable"]
     assert [event["type"] for event in events] == ASK_EVENTS
-    assert ["only a SAMPLE" in r["messages"][1]["content"] for r in checks] == [
+    sampled = "Only a sample of the parse's"
+    assert [sampled in r["messages"][1]["content"] for r in checks] == [
         False,
         True,
     ]

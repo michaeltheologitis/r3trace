@@ -97,6 +97,8 @@ READ_IN_PARTS = "Some documents were too long to read whole and were read in par
 REGISTRY_IN_4_PARTS = ["1", "2", "3", "4.1", "4.2", "4.3", "4.4", "5"]
 ROUTINE = "The site logged its routine checks and found nothing out of the ordinary. "
 SAMPLE = "only a SAMPLE"
+# The note over the check's own sample view of a parse.
+CHECK_SAMPLE = "Only a sample of the parse's"
 LINE_8192 = 6_963
 SUMMARY_ID_LINE = re.compile(r"^### Summary ID: \S+$", re.MULTILINE)
 DOCUMENT_ID_LINE = re.compile(r"^(### )?Document ID: \S+$", re.MULTILINE)
@@ -2108,8 +2110,9 @@ def test_a_check_refused_as_too_long_is_sent_again_with_samples_both_calls_recor
     asked, _ = checked_ask(llm, built)
     assert asked is not None
     whole, samples = llm.requests_for("answerable")
-    assert SAMPLE not in whole["messages"][1]["content"]
-    assert SAMPLE in samples["messages"][1]["content"]
+    assert CHECK_SAMPLE not in whole["messages"][1]["content"]
+    assert CHECK_SAMPLE in samples["messages"][1]["content"]
+    assert SAMPLE not in samples["messages"][1]["content"]
     calls = json.loads((asked.run_dir / "answerable" / "calls.json").read_text())
     assert [call["error"] is not None for call in calls] == [True, False]
 
@@ -2159,10 +2162,9 @@ def test_a_run_that_pins_its_own_answerable_version_is_checked_with_it(
     assert "MARKER-v9\n\nExamples:" in request["messages"][0]["content"]
 
 
-def ask_events_of(llm, built, **options) -> list:
-    """The events of an ask over ``built`` that checks first, ``llm`` answering, which
-    raises what the ask raises."""
-    events = []
+def ask_with_events(llm, built, events: list, **options) -> None:
+    """An ask over ``built`` that checks first, ``llm`` answering, its events put in
+    ``events`` as they come; it raises what the ask raises."""
     ask_if_answerable(
         built,
         ask_config(built),
@@ -2171,7 +2173,6 @@ def ask_events_of(llm, built, **options) -> list:
         on_event=events.append,
         **options,
     )
-    return events
 
 
 def test_a_check_that_fails_fails_the_ask_in_the_check_and_sends_no_reasoning(
@@ -2181,13 +2182,21 @@ def test_a_check_that_fails_fails_the_ask_in_the_check_and_sends_no_reasoning(
     ran = len(answering_llm.requests)
     events = []
     with pytest.raises(litellm.APIConnectionError):
-        events = ask_events_of(answering_llm.answers(answerable=provider_down()), built)
+        ask_with_events(
+            answering_llm.answers(answerable=provider_down()), built, events
+        )
     [folder] = (built.run_dir / "asks").iterdir()
-    failed = json.loads((folder / "events.jsonl").read_text().splitlines()[-1])
-    assert (failed["type"], failed["stage"]) == ("ask_failed", "answerable")
+    assert [e["type"] for e in events] == [
+        "ask_started",
+        "answerable_started",
+        "ask_failed",
+    ]
+    assert (events[-1]["stage"], events[-1]["error"]) == (
+        "answerable",
+        PROVIDER_DOWN_LINE,
+    )
     assert (folder / "answerable" / "error.txt").is_file()
     assert [stage_of(r) for r in answering_llm.requests[ran:]] == ["answerable"]
-    assert events == []
 
 
 def test_a_check_cancelled_while_its_call_is_out_ends_the_ask_in_the_check(
@@ -2202,16 +2211,17 @@ def test_a_check_cancelled_while_its_call_is_out_ends_the_ask_in_the_check(
         return {"answerable": True}
 
     llm = answering_llm.answers(answerable=answered_once_cancelled)
+    events = []
     with pytest.raises(Cancelled):
-        ask_events_of(llm, built, cancel=cancel)
+        ask_with_events(llm, built, events, cancel=cancel)
     [folder] = (built.run_dir / "asks").iterdir()
-    types = [json.loads(line)["type"] for line in (folder / "events.jsonl").open()]
-    failed = json.loads((folder / "events.jsonl").read_text().splitlines()[-1])
-    assert (failed["stage"], failed["error"].split(":")[0]) == (
-        "answerable",
-        "Cancelled",
-    )
-    assert "answerable_finished" not in types
+    assert [e["type"] for e in events] == [
+        "ask_started",
+        "answerable_started",
+        "ask_failed",
+    ]
+    assert events[-1]["stage"] == "answerable"
+    assert events[-1]["error"].startswith("Cancelled: ")
     assert (folder / "answerable" / "error.txt").is_file()
     assert [stage_of(r) for r in llm.requests[ran:]] == ["answerable"]
 
