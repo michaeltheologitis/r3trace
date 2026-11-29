@@ -15,14 +15,23 @@ import litellm
 import pytest
 import yaml
 
-from r3trace import read_documents, settings
+from r3trace import Cancelled, read_documents, settings
 from r3trace.config import (
     PROMPT_STAGES,
     REASONING_PATHS,
     RunConfig,
     load_config,
 )
-from r3trace.pipeline import Skip, read_answer, run_pipeline
+from r3trace.pipeline import (
+    Representation,
+    Skip,
+    ask_config,
+    ask_if_answerable,
+    read_answer,
+    read_representation,
+    run_pipeline,
+)
+from r3trace.prompts import load_prompt
 from r3trace.provenance import ANSWER, CITES, DEFAULT_RULE
 from r3trace.runs import TaskLogger
 from r3trace.stages.structuring.parsing import SchemaError
@@ -46,6 +55,8 @@ from tests.fakes import (
     reading_in_round,
     replying_when,
     silent_when,
+    stage_of,
+    too_long,
     without_trail,
 )
 
@@ -86,6 +97,8 @@ READ_IN_PARTS = "Some documents were too long to read whole and were read in par
 REGISTRY_IN_4_PARTS = ["1", "2", "3", "4.1", "4.2", "4.3", "4.4", "5"]
 ROUTINE = "The site logged its routine checks and found nothing out of the ordinary. "
 SAMPLE = "only a SAMPLE"
+# The note over the check's own sample view of a parse.
+CHECK_SAMPLE = "Only a sample of the parse's"
 LINE_8192 = 6_963
 SUMMARY_ID_LINE = re.compile(r"^### Summary ID: \S+$", re.MULTILINE)
 DOCUMENT_ID_LINE = re.compile(r"^(### )?Document ID: \S+$", re.MULTILINE)
@@ -1138,7 +1151,7 @@ def test_no_request_carries_a_seed_unless_params_sets_one(answering_llm):
 def test_each_stage_renders_the_prompt_version_its_config_pins(
     answering_llm, shown_ids, tmp_path, reasoning
 ):
-    versions = dict(zip(PROMPT_STAGES, [f"v{c}" for c in "ABCDEFGH"], strict=True))
+    versions = dict(zip(PROMPT_STAGES, [f"v{c}" for c in "ABCDEFGHI"], strict=True))
     for stage, version in versions.items():
         prompt = yaml.safe_load((settings.PROMPTS_DIR / stage / "v1.yaml").read_text())
         prompt["instructions"] += f"\nMARKER-{version}"
@@ -1965,3 +1978,288 @@ def test_a_failing_stage_reports_run_failed_with_its_name_and_no_finish(
     }
     assert "run_finished" not in [event["type"] for event in events]
     assert events_in(logger.dir) == events
+
+
+# ---------- an ask that checks first whether its run can answer ----------
+
+CHECKED_ASK_FILES = {
+    "manifest.json",
+    "events.jsonl",
+    "answerable/calls.json",
+    "answerable/result.json",
+}
+ANSWERED_ASK_FILES = {
+    *CHECKED_ASK_FILES,
+    "reasoning/calls.json",
+    "reasoning/result.json",
+    "reasoning/transcript.yaml",
+    "claims/calls.json",
+    "claims/result.json",
+    "claims/transcript.yaml",
+}
+
+
+def built_run(llm, tmp_path, **fields) -> Representation:
+    """What a run of "Who?" over DOCS built, ``llm`` answering, its folder in
+    ``tmp_path``."""
+    logger = TaskLogger("run", root=tmp_path)
+    answer(llm, logger, **fields)
+    return read_representation(logger.dir)
+
+
+def checked_ask(llm, built, question="Who else?", **overrides):
+    """An ask of ``question`` over ``built`` that checks first, ``llm`` answering; its
+    answer, if any, and its events."""
+    events = []
+    asked = ask_if_answerable(
+        built,
+        ask_config(built, **overrides),
+        task=question,
+        completion=llm,
+        on_event=events.append,
+    )
+    return asked, events
+
+
+def files_in(folder: Path) -> set[str]:
+    return {str(path.relative_to(folder)) for path in folder.rglob("*.*")}
+
+
+def test_an_answerable_ask_is_answered_with_its_check_in_its_own_folder(
+    answering_llm, tmp_path
+):
+    built = built_run(answering_llm, tmp_path)
+    asked, events = checked_ask(answering_llm, built)
+    assert asked is not None
+    assert asked.answer == "Halloran memo; Merrow memo"
+    [folder] = (built.run_dir / "asks").iterdir()
+    assert asked.run_dir == folder
+    assert files_in(folder) == ANSWERED_ASK_FILES
+    result = json.loads((folder / "answerable" / "result.json").read_text())
+    [call] = json.loads((folder / "answerable" / "calls.json").read_text())
+    assert result["answerable"] is True
+    assert call["kind"] == "answerable"
+    assert [event["type"] for event in events] == [
+        "ask_started",
+        "answerable_started",
+        "answerable_finished",
+        "reasoning_started",
+        "reasoning_finished",
+        "claims_started",
+        "claims_finished",
+        "ask_finished",
+    ]
+    assert events[2]["answerable"] is True
+
+
+def test_an_unanswerable_ask_ends_with_its_check_leaving_a_folder_of_it_alone(
+    answering_llm, events_in, tmp_path
+):
+    built = built_run(answering_llm, tmp_path)
+    ran = len(answering_llm.requests)
+    asked, events = checked_ask(
+        answering_llm.answers(answerable={"answerable": False}), built
+    )
+    assert asked is None
+    [folder] = (built.run_dir / "asks").iterdir()
+    assert files_in(folder) == CHECKED_ASK_FILES
+    result = json.loads((folder / "answerable" / "result.json").read_text())
+    manifest = json.loads((folder / "manifest.json").read_text())
+    assert result["answerable"] is False
+    assert (manifest["task"], manifest["ask_of"]) == ("Who else?", "run")
+    assert [event["type"] for event in events] == [
+        "ask_started",
+        "answerable_started",
+        "answerable_finished",
+        "ask_finished",
+    ]
+    assert (events[2]["answerable"], events[-1]["ask_dir"]) == (False, str(folder))
+    assert events[-1]["tokens"] == result["totals"]["tokens"]
+    assert events_in(folder) == events
+    assert [stage_of(r) for r in answering_llm.requests[ran:]] == ["answerable"]
+
+
+def test_the_check_is_shown_the_runs_summaries_and_parse_but_not_its_question(
+    answering_llm, tmp_path
+):
+    built = built_run(answering_llm, tmp_path)
+    checked_ask(answering_llm, built, "Which memo came first?")
+    [request] = answering_llm.requests_for("answerable")
+    system, user = (message["content"] for message in request["messages"])
+    assert system == load_prompt("answerable", version="v1")
+    first, second = built.names
+    assert user == (
+        "Input:\n<question>\nWhich memo came first?\n</question>\n\n"
+        "## Document summaries\n"
+        f"### Document ID: {first}\nNotes on Halloran memo.\n\n"
+        f"### Document ID: {second}\nNotes on Merrow memo.\n\n"
+        "`parse`:\n"
+        '{\n  "rows": [\n'
+        f'    {{\n      "document": "{first}",\n      "who": "Halloran memo"\n    }},\n'
+        f'    {{\n      "document": "{second}",\n      "who": "Merrow memo"\n    }}\n'
+        "  ]\n}"
+    )
+
+
+def test_a_check_refused_as_too_long_is_sent_again_with_samples_both_calls_recorded(
+    answering_llm, tmp_path
+):
+    built = built_run(answering_llm, tmp_path)
+    refused = too_long(4_000, 5_000, MODEL)
+    llm = answering_llm.answers(answerable=[refused, {"answerable": True}])
+    asked, _ = checked_ask(llm, built)
+    assert asked is not None
+    whole, samples = llm.requests_for("answerable")
+    assert CHECK_SAMPLE not in whole["messages"][1]["content"]
+    assert CHECK_SAMPLE in samples["messages"][1]["content"]
+    assert SAMPLE not in samples["messages"][1]["content"]
+    calls = json.loads((asked.run_dir / "answerable" / "calls.json").read_text())
+    assert [call["error"] is not None for call in calls] == [True, False]
+
+
+def test_the_check_is_sent_the_model_and_params_of_the_ask(answering_llm, tmp_path):
+    built = built_run(answering_llm, tmp_path, params={"seed": 7})
+    ran = len(answering_llm.requests)
+    checked_ask(answering_llm, built, model=QWEN, params={"max_tokens": 64})
+    asked = answering_llm.requests[ran:]
+    assert stage_of(asked[0]) == "answerable"
+    assert {request["model"] for request in asked} == {QWEN}
+    assert [(r["max_tokens"], r.get("seed")) for r in asked] == [(64, None)] * len(
+        asked
+    )
+
+
+def test_a_run_that_pins_no_answerable_prompt_is_checked_with_the_packaged_pin(
+    answering_llm, tmp_path, configs
+):
+    prompts = {s: v for s, v in CONFIG["prompts"].items() if s != "answerable"}
+    # A user's overlay of the default config from before the check, pinning none.
+    configs(default={**load_config("default").model_dump(), "prompts": prompts})
+    built = built_run(answering_llm, tmp_path, prompts=prompts)
+    asked, _ = checked_ask(answering_llm, built)
+    assert asked is not None
+    manifest = json.loads((asked.run_dir / "manifest.json").read_text())
+    assert manifest["config"]["prompts"]["answerable"] == "v1"
+    assert manifest["sources"]["prompts"]["answerable"].endswith("answerable/v1.yaml")
+
+
+def test_a_run_that_pins_its_own_answerable_version_is_checked_with_it(
+    answering_llm, tmp_path, monkeypatch
+):
+    overlay = tmp_path / "overlay"
+    prompt = yaml.safe_load(
+        (settings.PROMPTS_DIR / "answerable" / "v1.yaml").read_text()
+    )
+    prompt["instructions"] += "\nMARKER-v9"
+    (overlay / "answerable").mkdir(parents=True)
+    (overlay / "answerable" / "v9.yaml").write_text(yaml.safe_dump(prompt))
+    monkeypatch.setenv("R3TRACE_PROMPTS_DIR", str(overlay))
+    built = built_run(
+        answering_llm, tmp_path, prompts={**CONFIG["prompts"], "answerable": "v9"}
+    )
+    checked_ask(answering_llm, built)
+    [request] = answering_llm.requests_for("answerable")
+    assert "MARKER-v9\n\nExamples:" in request["messages"][0]["content"]
+
+
+def ask_with_events(llm, built, events: list, **options) -> None:
+    """An ask over ``built`` that checks first, ``llm`` answering, its events put in
+    ``events`` as they come; it raises what the ask raises."""
+    ask_if_answerable(
+        built,
+        ask_config(built),
+        task="Who else?",
+        completion=llm,
+        on_event=events.append,
+        **options,
+    )
+
+
+def test_a_check_that_fails_fails_the_ask_in_the_check_and_sends_no_reasoning(
+    answering_llm, tmp_path
+):
+    built = built_run(answering_llm, tmp_path)
+    ran = len(answering_llm.requests)
+    events = []
+    with pytest.raises(litellm.APIConnectionError):
+        ask_with_events(
+            answering_llm.answers(answerable=provider_down()), built, events
+        )
+    [folder] = (built.run_dir / "asks").iterdir()
+    assert [e["type"] for e in events] == [
+        "ask_started",
+        "answerable_started",
+        "ask_failed",
+    ]
+    assert (events[-1]["stage"], events[-1]["error"]) == (
+        "answerable",
+        PROVIDER_DOWN_LINE,
+    )
+    assert (folder / "answerable" / "error.txt").is_file()
+    assert [stage_of(r) for r in answering_llm.requests[ran:]] == ["answerable"]
+
+
+def test_a_check_cancelled_while_its_call_is_out_ends_the_ask_in_the_check(
+    answering_llm, tmp_path
+):
+    built = built_run(answering_llm, tmp_path)
+    ran = len(answering_llm.requests)
+    cancel = threading.Event()
+
+    def answered_once_cancelled(request) -> dict:
+        cancel.set()
+        return {"answerable": True}
+
+    llm = answering_llm.answers(answerable=answered_once_cancelled)
+    events = []
+    with pytest.raises(Cancelled):
+        ask_with_events(llm, built, events, cancel=cancel)
+    [folder] = (built.run_dir / "asks").iterdir()
+    assert [e["type"] for e in events] == [
+        "ask_started",
+        "answerable_started",
+        "ask_failed",
+    ]
+    assert events[-1]["stage"] == "answerable"
+    assert events[-1]["error"].startswith("Cancelled: ")
+    assert (folder / "answerable" / "error.txt").is_file()
+    assert [stage_of(r) for r in llm.requests[ran:]] == ["answerable"]
+
+
+def test_an_unusable_check_reply_is_recorded_with_why_and_counts_as_no(
+    answering_llm, tmp_path
+):
+    built = built_run(answering_llm, tmp_path)
+    llm = answering_llm.answers(answerable={"answerable": "maybe"})
+    asked, events = checked_ask(llm, built)
+    assert asked is None
+    [folder] = (built.run_dir / "asks").iterdir()
+    result = json.loads((folder / "answerable" / "result.json").read_text())
+    calls = json.loads((folder / "answerable" / "calls.json").read_text())
+    finished = next(e for e in events if e["type"] == "answerable_finished")
+    assert (result["answerable"], result["unusable"]) == (False, "schema error")
+    assert (finished["answerable"], finished["unusable"]) == (False, "schema error")
+    assert len(calls) == settings.REASONING_MAX_ATTEMPTS
+
+
+def test_a_run_of_three_rounds_that_pruned_a_memo_is_checked_over_what_reasoning_sees(
+    answering_llm, tmp_path
+):
+    halloran_late = reading_in_round("Halloran memo", 2, or_later=True)
+    llm = answering_llm.answers(relevance=silent_when(halloran_late))
+    built = built_run(llm, tmp_path, documents=THREE, summary_rounds=3)
+    assert set(built.relevance.pruned_after.values()) == {2}
+    asked, _ = checked_ask(llm, built)
+    assert asked is not None
+    [checked] = llm.requests_for("answerable")
+    reasoned = llm.requests_for("reasoning")[-1]
+    shown = checked["messages"][1]["content"]
+    summaries = shown.split("## Document summaries\n", 1)[1].split("\n\n`parse`:", 1)[0]
+    parse = shown.split("`parse`:\n", 1)[1]
+    halloran, *_ = built.names
+    assert (
+        f"### Document ID: {halloran}\n(no relevant summary for this task)" in summaries
+    )
+    assert "Halloran" not in parse
+    assert summaries in reasoned["messages"][0]["content"]
+    assert parse in reasoned["messages"][0]["content"]

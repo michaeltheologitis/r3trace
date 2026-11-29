@@ -136,6 +136,8 @@
    * @property {string | null} [lit]
    * @property {EvidenceLevel} [evidence] a live run's, as sent
    * @property {number | null} [cap] a live run's token cap, as sent, null for none
+   * @property {boolean} [rerun] whether it runs a question its tab's previous run couldn't answer, in that run's place
+   * @property {Totals} [checked] for a rerun, what the check over the run before it spent, which its totals include
    */
   /**
    * @typedef {object} RecordedRun
@@ -228,7 +230,7 @@
    * @property {{ name: string, size: number, folder?: string }[]} files
    * @property {string} texts the files' texts, a JSON list in their order, gzipped, in base64
    * @property {[string, boolean][]} folders
-   * @property {Pick<Run, 'totals'> & { answers: SavedAnswer[] }} run
+   * @property {Pick<Run, 'totals' | 'rerun'> & { answers: SavedAnswer[] }} run
    * @property {Representation} representation
    */
   /** @typedef {{ id: string, summary: string, quotes: Quote[], provenance: string[], skipped?: string | null }} Snippet A relevance summary as r3trace writes it. */
@@ -262,7 +264,8 @@
    *   | { type: 'relevance_finished', round: number, doc_id: string, part: number | null, summary: string, quotes: Quote[],
    *       provenance: string[], skipped?: string | null }
    *   | { type: 'documents_pruned', round: number, doc_ids: string[] }
-   *   | { type: 'schema_started' | 'reasoning_started' | 'ask_started' }
+   *   | { type: 'schema_started' | 'reasoning_started' | 'ask_started' | 'answerable_started' }
+   *   | { type: 'answerable_finished', answerable: boolean, unusable: string | null }
    *   | { type: 'schema_finished', schema_code: string, thought: string }
    *   | { type: 'parsing_started', doc_id: string }
    *   | { type: 'parsing_finished', doc_id: string, parse: Record<string, unknown[]>, provenance: string[], skipped?: Skip[] }
@@ -283,7 +286,11 @@
    * @typedef {Record<string, KeyState | Server[] | null>} KeyStatus
    */
   /** @typedef {{ model: string, endpoint?: string }} SavedModel A model saved to the menu, and its server, if any. */
-  /** @typedef {{ node?: string | null, glyph?: string | null, dim?: boolean, name?: string }} LineOptions A line's node is its link; an answer's names its mark. */
+  /** @typedef {{ node?: string | null, dim?: boolean, name?: string }} LineOptions A line's node is its link; an answer's names its mark. */
+  /**
+   * What a run or an ask is sent with, as the composer and the settings had it when it was asked.
+   * @typedef {{ model: string, endpoint: string | null, rounds: number, evidence: EvidenceLevel, cap: number | null }} Picks
+   */
   /** @typedef {{ outcome: string, error: string }} Ending How a run or an ask stopped or failed, and the error if it failed. */
   /** @typedef {Node | string | null | undefined | false | Child[]} Child */
   /** @typedef {Record<string, string | number | boolean | null | undefined | EventListener>} Props */
@@ -296,11 +303,11 @@
    * @property {(files: LoadedFile[]) => string | null} refuseFiles
    * @property {(file: File) => Promise<FileRead>} extract
    * @property {(file: File) => Promise<Unpacked>} unzip
-   * @property {(question: string, files: LoadedFile[]) => Run} newRun
+   * @property {(question: string, files: LoadedFile[], picked: Picks) => Run} newRun
    * @property {(tab: RunTab, narr: Narrator) => void} play
    * @property {(tab: Tab) => boolean} runGoing
    * @property {(tab: Tab) => void} stop
-   * @property {(tab: RunTab, question: string) => void} ask
+   * @property {(tab: RunTab, question: string, picked: Picks) => void} ask
    * @property {(provider: string, key: string) => Promise<KeyStatus>} saveKey
    * @property {(endpoint: string, key: string) => Promise<KeyStatus>} saveServer
    * @property {(provider: string) => Promise<KeyStatus>} forgetKey
@@ -2439,13 +2446,12 @@
   const LOST_CONNECTION = 'lost the connection to r3trace app';
   const NOT_TEXT = 'R3Trace reads text, PDF, Word (.docx) and HTML files: save as one of those, then add again.';
   const OLD_WORD = "R3Trace reads Word's .docx, not the older .doc: save as .docx, PDF or text, then add again.";
-  const FOLLOW_UP_WHEN_DONE = 'this run is still going; follow up once it has finished';
-  const FOLLOW_UP = 'follow-up';
-  const FOLLOW_UP_CLASS = 'follow-up';
-  const FOLLOW_UP_MARK = '↳';
-  // Each system's name for the key that sends a follow-up with Enter: the Mac's ⌘, elsewhere Ctrl.
-  const ON_MAC = /^(Mac|iPhone|iPad)/.test(navigator.platform);
-  const FOLLOW_UP_KEYS = ON_MAC ? { hint: '⌘⏎', aria: 'Meta+Enter' } : { hint: 'Ctrl⏎', aria: 'Control+Enter' };
+  const ASK_WHEN_DONE = 'this tab is still answering; ask once it has finished';
+  // A tab's note, over the chat of a question its previous run couldn't answer, run again in its place.
+  const RERUN_NOTE = 'The new question is re-running the pipeline as the information is not available!';
+  // The prototype can't ask a model whether its run can answer: it judges a question answerable when a word of it, of
+  // four letters or more, is in a summary or a record the check would be shown.
+  const CHECKED_WORD = /[\p{L}\p{N}]{4,}/gu;
   /** @param {Tab} tab */
   const tabStillGoing = (tab) => `tab ${tabNumber(tab)} is still going; close it once it has finished`;
   const ENDINGS = new Set(['run_finished', 'run_failed', 'ask_finished', 'ask_failed']);
@@ -2458,6 +2464,8 @@
   // The r3trace stage, as its events name it, that each kind of node but a round's is drawn in; a replay reads first.
   const STAGE_OF = { schema: 'schema', parsed: 'parsing', answer: 'reasoning' };
   const READING = 'reading';
+  // The stage of an ask's check, as its events name it.
+  const CHECK_STAGE = 'answerable';
   // Where r3trace app keeps a key: in the system's credential store, or, where it can't, in its memory alone.
   const REMEMBERED = 'remembered';
   const UNTIL_CLOSED = 'until the app closes';
@@ -2587,9 +2595,6 @@
   const world = $('world');
   const inspector = $('inspector');
   const claimNote = $('claim-note');
-  const askNote = $('ask-note');
-  const followUpButton = $('follow-up-btn', HTMLButtonElement);
-  const askNoteButton = $('ask-note-btn', HTMLButtonElement);
   const questionEl = $('question', HTMLTextAreaElement);
   const modelPick = $('model-pick', HTMLSelectElement);
   const modelAdd = $('model-add', HTMLInputElement);
@@ -3096,6 +3101,14 @@
 
   /** @param {{ tokens: { total: number } | null, usd: number | null }} event */
   const totalsOf = (event) => ({ tokens: event.tokens?.total, usd: event.usd });
+  // A rerun's totals with what the check before it spent; a part either leaves unknown is unknown.
+  /** @param {Totals} totals @param {Totals} [checked] @returns {Totals} */
+  function withChecked(totals, checked) {
+    if (!checked) return totals;
+    /** @param {number | null | undefined} a @param {number | null | undefined} b */
+    const sum = (a, b) => (a == null || b == null ? null : a + b);
+    return { tokens: sum(totals.tokens, checked.tokens), usd: sum(totals.usd, checked.usd) };
+  }
   /** @param {KeyStatus} status */
   const keyedProviders = (status) => Object.keys(PROVIDERS).filter((provider) => status[provider]);
   /** @param {KeyStatus} status */
@@ -3265,7 +3278,7 @@
   // a live one also has the server's `id` for it.
   /** @param {Answer} ask */
   function askSummary({ source, model, totals }) {
-    return [`${source} ${FOLLOW_UP} over this run`, model, ...spendOf(source === 'simulated', totals)].join(' · ');
+    return [`${source} ask over this run`, model, ...spendOf(source === 'simulated', totals)].join(' · ');
   }
 
   // Answer k in run.answers is node `answer-k`; the run's own answer is the first.
@@ -5315,7 +5328,7 @@
     const tab = runTab(state.shown);
     const { run } = tab;
     if (node.el.classList.contains('working')) return [h('p', { class: 'k' }, 'working…')];
-    if (node.el.classList.contains('failed')) return [h('p', { class: 'k' }, kind === 'answer' && d > 0 ? 'the follow-up stopped before it answered' : 'the run stopped before this finished')];
+    if (node.el.classList.contains('failed')) return [h('p', { class: 'k' }, kind === 'answer' && d > 0 ? 'the ask stopped before it answered' : 'the run stopped before this finished')];
     if (skipsAt(run, id).length && isVoid(run, id)) return skippedBody(run, id);
     if (isRound(kind)) return snippetBody(tab, kind, d);
     if (kind === 'schema') {
@@ -5464,8 +5477,8 @@
   // ---------- chat ----------
 
   /** @param {string} kind @param {Child} text @param {LineOptions} [options] */
-  function line(kind, text, { node = null, glyph = null, dim = false, name = '' } = {}) {
-    const g = glyph ?? { sub: '⎿', user: '›' }[kind] ?? '●';
+  function line(kind, text, { node = null, dim = false, name = '' } = {}) {
+    const g = { sub: '⎿', user: '›' }[kind] ?? '●';
     const classes = `line ${kind}${node ? ' link' : ''}${dim ? ' dim' : ''}`;
     // An answer's sentences may link to their evidence, so its line is no button but its mark is; a click anywhere on
     // it but on a linked sentence opens its node all the same.
@@ -5527,7 +5540,7 @@
     if (!link) return;
     const { node, offer } = link.dataset;
     if (node) jumpTo(node);
-    if (offer) followUpWith(RECORDED_ASKS[Number(offer)]);
+    if (offer) askWith(RECORDED_ASKS[Number(offer)]);
   }
 
   // Whether a click on an answer's line, off its mark, is the end of selecting some of its text.
@@ -5541,8 +5554,8 @@
 
   let nextLog = 0;
 
-  /** @param {Tab} tab @param {HTMLElement} body @param {string} [first] @param {boolean} [followUp] */
-  function narrator(tab, body, first = '', followUp = false) {
+  /** @param {Tab} tab @param {HTMLElement} body @param {string} [first] */
+  function narrator(tab, body, first = '') {
     const id = `log-${nextLog++}`;
     const lines = h('div', { class: 'log-lines', id, hidden: true, 'aria-live': 'off' });
     const latest = h('span', { class: 't', id: `${id}-latest` }, first);
@@ -5593,7 +5606,6 @@
       // The line under the log that says why it failed, until a continue takes it back.
       /** @type {HTMLElement | null} */
       error: null,
-      followUp,
       /** @param {StageKind} kind */
       begins(kind) {
         if (begun === kind) return false;
@@ -5624,12 +5636,10 @@
     };
   }
 
-  /** @param {Tab} tab @param {string} question @param {boolean} [followUp] */
-  function addTurn(tab, question, followUp = false) {
+  /** @param {Tab} tab @param {string} question */
+  function addTurn(tab, question) {
     const body = h('div', { class: 'turn-body' });
-    const asked = line('user', question, { glyph: followUp ? FOLLOW_UP_MARK : null });
-    asked.classList.toggle(FOLLOW_UP_CLASS, followUp);
-    tab.chat.append(h('div', { class: 'turn' }, asked, body));
+    tab.chat.append(h('div', { class: 'turn' }, line('user', question), body));
     scrollChat(tab);
     return body;
   }
@@ -5649,8 +5659,7 @@
   function sayReady(narr, model, simulated, totals) {
     // The cost alone, or the tokens where it is unknown, keeps the line short.
     const spend = spendOf(simulated, totals).slice(-1);
-    const tag = narr.followUp && [' · ', h('span', { class: FOLLOW_UP_CLASS }, FOLLOW_UP)];
-    narr.finish([['ready', model, ...spend].join(' · '), tag], simulated ? 'flag' : 'ok');
+    narr.finish(['ready', model, ...spend].join(' · '), simulated ? 'flag' : 'ok');
   }
   /** @param {Narrator} narr @param {Ending} ending */
   function sayEnding(narr, { outcome, error }) {
@@ -5678,7 +5687,8 @@
   /** @param {string} verb @param {string | null} stage */
   function inStage(verb, stage) {
     if (!stage) return verb;
-    return stage === READING ? `${verb} while reading` : `${verb} in ${stage}`;
+    if (stage === READING) return `${verb} while reading`;
+    return stage === CHECK_STAGE ? `${verb} while checking` : `${verb} in ${stage}`;
   }
 
   // A job the page asked to stop ends as stopped; any other failure gives its error.
@@ -5710,10 +5720,6 @@
     offer($('stop-btn', HTMLButtonElement), tabBusy(state.shown), toStop(state.shown).length > 0 || !stopping(state.shown));
     $('replay-btn').hidden = mode !== prototypeMode || !state.shown.run;
     const answered = landed(state.shown, RUN_ANSWER);
-    const followable = canFollowUp(state.shown);
-    offer(followUpButton, followable, !mode.runGoing(state.shown));
-    offer(askNoteButton, followable);
-    if (!followable && askNote.matches(':popover-open')) askNote.hidePopover();
     offer($('save-btn', HTMLButtonElement), live && answered, !tabBusy(state.shown));
   }
 
@@ -5733,21 +5739,21 @@
     }
   }
 
-  // A follow-up reuses the run's representation once its answer is in; Enter or the ask button starts a new run.
-  function submitQuestion(followUp = false) {
+  // On a tab whose run has finished, an ask is answered over that run when it can be, and else runs afresh there; on
+  // any other tab it starts a new run, as each ask did before the check.
+  function submitQuestion() {
     const question = questionEl.value.trim();
     if (!question) {
       questionEl.focus();
       return;
     }
-    const overRun = followUp && canFollowUp(state.shown);
-    const refused = refusal(followUp, overRun);
+    const refused = refusal();
     if (refused) {
       setStatus(refused);
       return;
     }
-    if (overRun) {
-      mode.ask(runTab(state.shown), question);
+    if (finished(state.shown)) {
+      mode.ask(runTab(state.shown), question, picks());
     } else if (!state.shown.files.length) {
       addTurn(state.shown, question).append(line('main', 'Drop files or folders first, then ask again.', { dim: true }));
     } else {
@@ -5757,15 +5763,15 @@
     updateComposer();
   }
 
-  // Follow-up keys wait while the run goes rather than start a full run; a refused question stays in the box.
-  /** @param {boolean} followUp @param {boolean} overRun */
-  function refusal(followUp, overRun) {
-    if (followUp && mode.runGoing(state.shown)) return FOLLOW_UP_WHEN_DONE;
-    return overRun || !state.shown.files.length ? null : mode.refuseFiles(state.shown.files);
+  // An ask waits for the one its tab is answering, which may yet run the tab afresh; a refused question stays in the box.
+  function refusal() {
+    if (!finished(state.shown)) return state.shown.files.length ? mode.refuseFiles(state.shown.files) : null;
+    return streaming('ask', state.shown) ? ASK_WHEN_DONE : null;
   }
 
+  // A tab whose run has answered and ended, which an ask goes over.
   /** @param {Tab} tab */
-  const canFollowUp = (tab) => landed(tab, RUN_ANSWER);
+  const finished = (tab) => landed(tab, RUN_ANSWER) && !mode.runGoing(tab);
 
   // ---------- replay ----------
 
@@ -6356,7 +6362,7 @@
         showLinks(tab, RUN_ANSWER);
         break;
       case 'run_finished':
-        run.totals = totalsOf(event);
+        run.totals = withChecked(totalsOf(event), run.checked);
         finishRun(tab, narr);
         break;
       case 'run_failed':
@@ -6494,45 +6500,65 @@
     await playLive(tab, narr, `/api/runs/${tab.run.id}/continue`, documentsOf(tab.run), NOT_CONTINUED);
   }
 
-  // An ask runs only reasoning, over what the run built; its node waits in the answer column until it lands.
-  /** @param {RunTab} tab @param {string} question @param {string} model @param {string | null} endpoint @param {number | null} cap */
-  async function askOver(tab, question, model, endpoint, cap) {
+  // An ask first has r3trace check whether the run can answer it. If it can, the ask runs only reasoning, over what the
+  // run built, its node waiting in the answer column until it lands; if not, the tab runs the question afresh, with what
+  // was picked when it was asked, once the ask has ended. A stop pressed by then wins: no node lands, and no run starts.
+  /** @param {RunTab} tab @param {string} question @param {Picks} picked */
+  async function askOver(tab, question, picked) {
     const { run } = tab;
+    const { model, endpoint, cap } = picked;
     /** @type {Answer} */
     const ask = { question, model, source: 'live', text: null, provenance: null, totals: null };
-    const id = addAsk(tab, ask);
-    const narr = askTurn(tab, question, model);
+    const narr = askTurn(tab, question, `checking · ${model}`);
     const stream = openStream('ask', tab, ask);
+    // Its node, once the check has found the run can answer it.
+    let id = '';
+    let unanswerable = false;
+    let rerunning = false;
     // An ask leaves the status alone, but its stop was asked for there: once that has ended, the status
     // says so until it next changes, and the tab keeps its run's own line.
     /** @type {string | null} */
     let stopped = null;
     /** @param {Ending} ending */
     const failed = (ending) => {
-      if (!landed(tab, id)) settleNode(tab, id, { failed: true });
+      if (id && !landed(tab, id)) settleNode(tab, id, { failed: true });
       sayEnding(narr, ending);
     };
     /** @param {ServerEvent} event */
     const onEvent = (event) => {
-      if (event.type === 'reasoning_finished') {
+      if (event.type === 'answerable_finished') unanswerable = !event.answerable;
+      if (event.type === 'answerable_finished' && event.answerable && !stream.stopping) {
+        id = addAsk(tab, ask);
+        narr.log('main', `asking · ${model}`);
+      }
+      // A stop pressed before the check came back adds no node, so nothing lands on one.
+      if (event.type === 'reasoning_finished' && id) {
         Object.assign(ask, { text: event.answer, provenance: provenanceOf(run, event.provenance) });
         showAnswer(tab, narr, id);
         lightLanded(tab, id);
       }
-      if (event.type === 'claims_started') startLinking(tab, id);
-      if (event.type === 'claims_finished') {
+      if (event.type === 'claims_started' && id) startLinking(tab, id);
+      if (event.type === 'claims_finished' && id) {
         ask.claims = event.claims;
         showLinks(tab, id);
       }
       if (event.type === 'ask_finished') {
         ask.totals = totalsOf(event);
-        sayReady(narr, model, false, ask.totals);
-        rerenderIfOpen(tab, id);
+        if (unanswerable) {
+          rerunning = true;
+        } else if (id) {
+          sayReady(narr, model, false, ask.totals);
+          rerenderIfOpen(tab, id);
+        } else {
+          failed({ outcome: 'stopped', error: '' });
+          stopped = 'ask stopped';
+        }
       }
       if (event.type === 'ask_failed') {
+        unanswerable = false;
         const ending = endingOf(stream.stopping, event);
         failed(ending);
-        if (stream.stopping) stopped = `${FOLLOW_UP} ${ending.outcome}`;
+        if (stream.stopping) stopped = `ask ${ending.outcome}`;
       }
     };
     try {
@@ -6540,12 +6566,19 @@
       jobStarted(stream, (await asked.json()).ask_id);
       await follow(`/api/asks/${ask.id}/events`, onEvent);
     } catch (error) {
-      failed({ outcome: 'failed', error: explain(error, /** @type {Error} */ (error).message, 'the follow-up stopped') });
+      rerunning = false;
+      failed({ outcome: 'failed', error: explain(error, /** @type {Error} */ (error).message, 'the ask stopped') });
     } finally {
       closeStream(stream);
-      stopLinking(tab, id);
+      if (id) stopLinking(tab, id);
+      if (rerunning && stream.stopping) {
+        rerunning = false;
+        failed({ outcome: 'stopped', error: '' });
+        stopped = 'ask stopped';
+      }
       if (stopped && tab === state.shown && !stopping(tab)) errorStatus(stopped);
     }
+    if (rerunning) rerun(tab, question, picked, ask.totals ?? undefined);
   }
 
   /** @param {Tab} tab */
@@ -6564,7 +6597,7 @@
     cancelTimers(tab);
     clearPanel(tab);
     fadeFaint(tab, tab.run.docs.length);
-    closeClaim();
+    if (litClaims.open?.tab === tab) closeClaim();
     tab.turn.replaceChildren();
     tab.userMoved = false;
     const narr = (tab.narr = narrator(tab, tab.turn, 'starting'));
@@ -6582,20 +6615,36 @@
     const from = state.shown;
     const at = docPositions(from);
     const opened = from.run ? Object.assign(copyTab(from, lastOpenedFrom(from)), { openedFrom: from }) : from;
-    const tab = Object.assign(opened, { run: { ...mode.newRun(question, opened.files), lit: null }, turn: addTurn(opened, question) });
+    const tab = Object.assign(opened, { run: { ...mode.newRun(question, opened.files, picks()), lit: null }, turn: addTurn(opened, question) });
     if (tab === from) renderFiles();
     else showTabContents(tab);
     playRun(tab, at);
     revealTab(tab);
   }
 
+  // A question its tab's run can't answer runs afresh in that tab, over its files, with what was picked when it was
+  // asked, as if asked in a fresh tab: the old run, its answers and its chat give way to the new run, under a note that
+  // says why, and the new run's totals include what the check spent. The old run's folder stays.
+  /** @param {RunTab} tab @param {string} question @param {Picks} picked @param {Totals} [checked] */
+  function rerun(tab, question, picked, checked) {
+    const at = docPositions(tab);
+    tab.chat.replaceChildren();
+    tab.chatAnswer = null;
+    tellChat(tab, RERUN_NOTE);
+    tellChat(tab, `Loaded ${fileCount(tab.files)}.`);
+    const run = { ...mode.newRun(question, tab.files, picked), lit: null, rerun: true, checked };
+    Object.assign(tab, { run, turn: addTurn(tab, question) });
+    if (tab === state.shown) renderFiles();
+    playRun(tab, at);
+  }
+
   // ---------- asks ----------
   // An ask answers again over the run's representation; its answer node joins the run's in the answer column.
 
-  /** @param {Tab} tab @param {string} question @param {string} model */
-  function askTurn(tab, question, model) {
-    const narr = narrator(tab, addTurn(tab, question, true), '', true);
-    narr.log('main', `asking · ${model}`);
+  /** @param {Tab} tab @param {string} question @param {string} first its log's first line */
+  function askTurn(tab, question, first) {
+    const narr = narrator(tab, addTurn(tab, question));
+    narr.log('main', first);
     return narr;
   }
 
@@ -6621,43 +6670,59 @@
     return { question, model, source: 'simulated', ...madeUpAnswer(run, question, run.answers.length), totals: null };
   }
 
-  // A recorded answer when one has this question and model over the recorded run, else a simulated one.
-  /** @param {RunTab} tab @param {string} question @param {string} model */
-  function prototypeAsk(tab, question, model) {
+  // A recorded answer when one has this question and model over the recorded run; else, for a question the stand-in
+  // check finds the run can't answer, a run afresh in the tab, or a simulated answer.
+  /** @param {RunTab} tab @param {string} question @param {Picks} picked */
+  function prototypeAsk(tab, question, picked) {
     const { run } = tab;
+    const { model } = picked;
     const recorded = !run.simulated && RECORDED_ASKS.find((entry) => entry.question === question && entry.model === model);
-    landAsk(tab, recorded ? { ...recorded, provenance: provenanceOf(run, recorded.provenance), claims: recorded.provenance.claims, source: 'recorded' } : simulatedAsk(run, question, model));
+    if (recorded) return landAsk(tab, { ...recorded, provenance: provenanceOf(run, recorded.provenance), claims: recorded.provenance.claims, source: 'recorded' });
+    if (!answerableHere(run, question)) return rerun(tab, question, picked);
+    landAsk(tab, simulatedAsk(run, question, model));
   }
+
+  // The prototype's stand-in for r3trace's check: whether a word of the question is in what the check would be shown,
+  // the summaries of the run's context round and its parse.
+  /** @param {Run} run @param {string} question */
+  function answerableHere(run, question) {
+    const records = JSON.stringify(run.parsed.map((p) => p?.parse));
+    const shown = wordsOf([...summariesIn(run, contextRound(run)).map((s) => s?.summary ?? ''), records].join(' '));
+    return [...wordsOf(question)].some((word) => shown.has(word));
+  }
+
+  /** @param {string} text */
+  const wordsOf = (text) => new Set(text.toLowerCase().match(CHECKED_WORD));
 
   /** @param {RunTab} tab @param {Answer} ask */
   function landAsk(tab, ask) {
     const id = addAsk(tab, ask);
-    const narr = askTurn(tab, ask.question, ask.model);
+    const narr = askTurn(tab, ask.question, `asking · ${ask.model}`);
     showAnswer(tab, narr, id);
     if (ask.claims) showLinks(tab, id);
     sayReady(narr, ask.model, ask.source === 'simulated', ask.totals);
     lightLanded(tab, id);
   }
 
-  // After the recorded replay, each recorded follow-up is a click away: it picks its model and sends its question.
+  // After the recorded replay, each recorded ask is a click away: it picks its model and sends its question.
   /** @param {Narrator} narr */
   function offerRecordedAsks(narr) {
     if (!RECORDED_ASKS.length) return;
     /** @param {RecordedAsk} ask @param {number} i */
     const offer = (ask, i) => h('button', { class: 'ref', type: 'button', 'data-offer': i }, `${ask.question} · ${bareModel(ask.model)}`);
-    narr.say('main', 'recorded follow-ups over this run · any other question or model is simulated', { dim: true });
+    narr.say('main', 'recorded asks over this run · any other question or model is simulated', { dim: true });
     RECORDED_ASKS.forEach((ask, i) => narr.say('sub', offer(ask, i)));
   }
 
   /** @param {{ question: string, model: string }} ask */
-  function followUpWith({ question, model }) {
+  function askWith({ question, model }) {
     // Remembered first, so a model the menu doesn't list joins it as the remembered one does.
     rememberModel(model);
     renderModels();
     modelPick.value = modelId(model);
     questionEl.value = question;
     questionEl.focus();
-    $('ask-form', HTMLFormElement).requestSubmit(followUpButton);
+    $('ask-form', HTMLFormElement).requestSubmit();
   }
 
   // ---------- tabs ----------
@@ -7501,6 +7566,8 @@
   /** @type {number | null} */
   let tokenCap = null;
   const pickedCap = () => tokenCap;
+  /** @returns {Picks} */
+  const picks = () => ({ model: pickedModel(), endpoint: pickedEndpoint(), rounds: pickedRounds(), evidence: pickedEvidence(), cap: pickedCap() });
 
   function showCap() {
     capField.value = String(tokenCap ?? '');
@@ -8012,7 +8079,7 @@
 
     $('ask-form').addEventListener('submit', (e) => {
       e.preventDefault();
-      submitQuestion(/** @type {SubmitEvent} */ (e).submitter === followUpButton);
+      submitQuestion();
     });
     $('stop-btn').addEventListener('click', () => {
       mode.stop(state.shown);
@@ -8021,12 +8088,10 @@
     questionEl.addEventListener('keydown', (e) => {
       if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
       e.preventDefault();
-      $('ask-form', HTMLFormElement).requestSubmit(e.metaKey || e.ctrlKey ? followUpButton : null);
+      $('ask-form', HTMLFormElement).requestSubmit();
     });
-    const askForm = $('ask-form');
-    noteOver(askNote, askNoteButton, askForm, /** @type {Element} */ (askForm.querySelector('.ask-foot')));
     const [capNote, capNoteButton] = [$('cap-note'), $('cap-note-btn', HTMLButtonElement)];
-    noteOver(capNote, capNoteButton, $('cap-row'), $('cap-row'));
+    noteOver(capNote, capNoteButton, $('cap-row'));
     modelPick.addEventListener('change', onPick);
     modelAdd.addEventListener('input', placeModel);
     modelAdd.addEventListener('keydown', (e) => e.key === 'Enter' && !e.isComposing && addModel());
@@ -8149,7 +8214,7 @@
       files: files.map(({ name, size, folder }) => ({ name, size, folder })),
       texts: await gzipped(JSON.stringify(files.map((f) => f.text))),
       folders: [...tab.folders],
-      run: { totals: run.totals, answers },
+      run: { totals: run.totals, answers, rerun: run.rerun },
       representation,
     };
   }
@@ -8203,14 +8268,14 @@
     }
   }
 
-  // An ⓘ note opens over `row`, as wide as `box`, and its button says whether it is open.
-  /** @param {HTMLElement} note @param {HTMLButtonElement} button @param {Element} box @param {Element} row */
-  function noteOver(note, button, box, row) {
+  // An ⓘ note opens over `row`, as wide as it, and its button says whether it is open.
+  /** @param {HTMLElement} note @param {HTMLButtonElement} button @param {Element} row */
+  function noteOver(note, button, row) {
     const place = () => {
-      const { left, width } = box.getBoundingClientRect();
+      const { left, width, top } = row.getBoundingClientRect();
       note.style.left = `${left}px`;
       note.style.width = `${width}px`;
-      note.style.bottom = `${root.clientHeight - row.getBoundingClientRect().top + POPOVER_GAP}px`;
+      note.style.bottom = `${root.clientHeight - top + POPOVER_GAP}px`;
     };
     note.addEventListener('beforetoggle', (e) => {
       button.ariaExpanded = String(e.newState === 'open');
@@ -8281,7 +8346,7 @@
     texts: 'string',
     folders: [(pair) => Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string' && typeof pair[1] === 'boolean'],
     // A file saved before the run was drawn from its representation also holds the run as drawn, which isn't read.
-    run: { [OTHER_KEYS]: anything, totals: orNull(TOTALS), answers: [answer] },
+    run: { [OTHER_KEYS]: anything, totals: orNull(TOTALS), answers: [answer], 'rerun?': 'boolean' },
     representation: {
       'manifest.json': isObject,
       'ids.json': recordOf(isCount),
@@ -8405,7 +8470,7 @@
     return {
       files: docs,
       folders: new Map(folders),
-      run: runOf(representation, docs, own, run.totals),
+      run: { ...runOf(representation, docs, own, run.totals), rerun: run.rerun },
       asks: asks.map((ask) => ({ ...ask, source: 'live' })),
       representation,
     };
@@ -8414,6 +8479,7 @@
   /** @param {Tab} tab @param {OpenedTab} opened */
   function fillTab(tab, { files, folders, run, asks }) {
     Object.assign(tab, { files, folders });
+    if (run.rerun) tellChat(tab, RERUN_NOTE);
     tellChat(tab, `Loaded ${fileCount(files)}.`);
     const filled = runTab(Object.assign(tab, { run, turn: addTurn(tab, run.answers[0].question) }));
     if (tab === state.shown) renderFiles();
@@ -8470,7 +8536,7 @@
     refuseFiles: () => null,
     extract: async () => ({ why: NEEDS_APP }),
     unzip: async (file) => oneDocument(file, { why: NEEDS_APP }),
-    newRun: (question, files) => (replaysRecording(question, files) ? sampleRun() : simulatedRun(files, question, pickedModel(), pickedRounds())),
+    newRun: (question, files, picked) => (replaysRecording(question, files) ? sampleRun() : simulatedRun(files, question, picked.model, picked.rounds)),
     play: playTimeline,
     // A replay is going once it was started with motion, and not cancelled, until its answer lands.
     runGoing: (tab) => tab.timers.length > 0 && !landed(tab, RUN_ANSWER),
@@ -8480,7 +8546,7 @@
       const narr = /** @type {Narrator} */ (tab.narr);
       failRun(tab, narr, { outcome: inStage('stopped', narr.stage), error: '' });
     },
-    ask: (tab, question) => prototypeAsk(tab, question, pickedModel()),
+    ask: prototypeAsk,
     // It keeps a key no longer than the page.
     async saveKey(provider, key) {
       keyed.set(provider, { source: 'here', hint: hintOf(key), remembered: false });
@@ -8549,11 +8615,11 @@
         return oneDocument(file, { why: `Couldn't unzip it: ${explain(error, /** @type {Error} */ (error).message, "couldn't unzip a file")}.` });
       }
     },
-    newRun: (question, files) => liveRun(question, pickedModel(), pickedEndpoint(), files, pickedRounds(), pickedEvidence(), pickedCap()),
+    newRun: (question, files, { model, endpoint, rounds, evidence, cap }) => liveRun(question, model, endpoint, files, rounds, evidence, cap),
     play: streamRun,
     runGoing: (tab) => streaming('run', tab),
     stop: (tab) => toStop(tab).forEach(stopJob),
-    ask: (tab, question) => askOver(tab, question, pickedModel(), pickedEndpoint(), pickedCap()),
+    ask: askOver,
     saveKey: async (provider, key) => (await api('/api/keys', { method: 'POST', body: { provider, key } })).json(),
     saveServer: async (endpoint, key) => (await api('/api/keys', { method: 'POST', body: { provider: 'other', endpoint, key: key || undefined } })).json(),
     forgetKey: async (provider) => (await api('/api/keys', { method: 'DELETE', body: { provider } })).json(),
@@ -8600,8 +8666,6 @@
     refreshKeys().catch((error) => errorStatus(explain(error, "couldn't read which providers have keys")));
     $('files-locked').textContent = FILES_LOCKED;
     $('mode-note').textContent = mode.note;
-    $('follow-up-key').textContent = FOLLOW_UP_KEYS.hint;
-    followUpButton.ariaKeyShortcuts = FOLLOW_UP_KEYS.aria;
     $('mode-note').hidden = !mode.note;
     wire();
     if (!savedBlock) return;

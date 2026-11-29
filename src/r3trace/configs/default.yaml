@@ -36,6 +36,8 @@ prompts:
   reasoning/coding: v5
   claims: v3
   linking: v1
+  # Read by the app's ask over a finished run, never by the run: whether the run can answer it.
+  answerable: v1
 
 # Passed straight to litellm.completion — temperature, top_p, seed, extra_body, anything
 # it accepts. Empty means provider defaults.

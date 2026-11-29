@@ -82,6 +82,7 @@ from tests.fakes import (
     silent_when,
     stage_of,
     the_runs_own_files,
+    too_long,
 )
 
 litellm.suppress_debug_info = True
@@ -160,6 +161,8 @@ RUN_EVENTS = [
 ]
 ASK_EVENTS = [
     "ask_started",
+    "answerable_started",
+    "answerable_finished",
     "reasoning_started",
     "reasoning_finished",
     "claims_started",
@@ -194,6 +197,15 @@ ANSWER = {
     "provenance_ids": {"summary_ids": [], "parse_ids": []},
 }
 PARSE = {"memos": [{"title": "Northgate", "lines": []}]}
+ANSWERABLE = {"answerable": True}
+UNANSWERABLE = {"answerable": False}
+# What an ask the run can't answer streams: its check, and nothing after it.
+UNANSWERED_EVENTS = [
+    "ask_started",
+    "answerable_started",
+    "answerable_finished",
+    "ask_finished",
+]
 # What a continue's stream holds that a run's doesn't; and the events a run that failed
 # in parsing reports once continued: a run's, but the relevance and schema it reuses
 # are replayed, never started again.
@@ -306,6 +318,7 @@ def llm() -> FakeLLM:
         schema=SCHEMA_REPLY,
         parsing=PARSE,
         reasoning=ANSWER,
+        answerable=ANSWERABLE,
     )
 
 
@@ -581,6 +594,15 @@ def test_the_pages_stylesheet_and_script_are_served_without_the_token(
 @pytest.mark.parametrize("name", ["app.css", "app.js"])
 def test_the_page_links_its_stylesheet_and_script(client: TestClient, name: str):
     assert f'"{name}"' in client.get("/").text
+
+
+@pytest.mark.parametrize("path", ["/", "/app.css", "/app.js"])
+def test_the_page_offers_one_ask_and_nothing_of_follow_up(
+    client: TestClient, path: str
+):
+    served = client.get(path).text
+    assert "follow-up" not in served
+    assert "ask-note" not in served
 
 
 @pytest.mark.parametrize("path", ["/", "/app.css", "/app.js"])
@@ -1295,7 +1317,10 @@ def test_every_call_of_every_stage_of_a_run_is_sent_its_cap_and_no_other(
     events = run_events(client, start_run(client, **sent))
     requests = claiming_llm.requests
     assert events[-1]["type"] == "run_finished"
-    assert {stage_of(request) for request in requests} == set(get_args(Stage))
+    # Only an ask checks whether its run can answer.
+    assert {stage_of(request) for request in requests} == set(get_args(Stage)) - {
+        "answerable"
+    }
     assert [capped(request) for request in requests] == [params] * len(requests)
     assert manifest_of(events[0]["run_dir"])["config"]["params"] == params
 
@@ -1327,7 +1352,7 @@ def test_a_runs_cap_is_sent_beside_the_params_of_the_config_it_runs_under(
     ],
     ids=["neither", "run-only", "ask-only", "both"],
 )
-def test_a_follow_up_is_sent_its_own_cap_whatever_its_runs(
+def test_an_ask_is_sent_its_own_cap_whatever_its_runs(
     client: TestClient,
     claiming_llm: FakeLLM,
     run_cap: dict[str, Any],
@@ -1342,6 +1367,7 @@ def test_a_follow_up_is_sent_its_own_cap_whatever_its_runs(
     asked = claiming_llm.requests[sent:]
     assert [event["type"] for event in events] == ASK_EVENTS
     assert {stage_of(request) for request in asked} == {
+        "answerable",
         "reasoning",
         "claims",
         "linking",
@@ -1360,7 +1386,7 @@ def test_a_follow_up_is_sent_its_own_cap_whatever_its_runs(
     ],
     ids=["the-runs-model", "another-model"],
 )
-def test_a_follow_ups_cap_is_sent_beside_the_params_r3trace_asks_with(
+def test_an_asks_cap_is_sent_beside_the_params_r3trace_asks_with(
     client: TestClient, llm: FakeLLM, model: str, params: dict[str, Any]
 ):
     """r3trace asks with its run's params on the run's model, and with none on another."""
@@ -1421,6 +1447,52 @@ def test_an_ask_over_a_finished_run_streams_its_own_events(client: TestClient):
     assert [event["type"] for event in events] == ASK_EVENTS
     assert events[0]["question"] == ASK["question"]
     assert Path(events[-1]["ask_dir"]).parent == run_dir / "asks"
+
+
+def test_an_asks_check_is_recorded_in_its_folder_beside_its_answer(client: TestClient):
+    run_id = finished_run(client)
+    events = ask_events(client, run_id)
+    folder = Path(events[-1]["ask_dir"])
+    checked = json.loads((folder / "answerable" / "result.json").read_text())
+    [call] = json.loads((folder / "answerable" / "calls.json").read_text())
+    assert events[2] == {**events[2], "type": "answerable_finished", "answerable": True}
+    assert (checked["answerable"], call["kind"]) == (True, "answerable")
+    assert (folder / "reasoning" / "result.json").is_file()
+
+
+def test_an_asks_check_refused_as_too_long_is_sent_again_with_samples_and_answered(
+    client: TestClient, llm: FakeLLM
+):
+    run_id = finished_run(client)
+    sent = len(llm.requests)
+    llm.answers(answerable=[too_long(4_000, 5_000, MODEL), ANSWERABLE])
+    events = ask_events(client, run_id)
+    checks = [r for r in llm.requests[sent:] if stage_of(r) == "answerable"]
+    assert [event["type"] for event in events] == ASK_EVENTS
+    sampled = "Only a sample of the parse's"
+    assert [sampled in r["messages"][1]["content"] for r in checks] == [
+        False,
+        True,
+    ]
+
+
+def test_an_ask_its_run_cannot_answer_ends_with_its_check_and_sends_nothing_more(
+    client: TestClient, llm: FakeLLM
+):
+    run_id = finished_run(client)
+    sent = len(llm.requests)
+    llm.answers(answerable=UNANSWERABLE)
+    events = ask_events(client, run_id)
+    folder = Path(events[-1]["ask_dir"])
+    assert [event["type"] for event in events] == UNANSWERED_EVENTS
+    assert events[2]["answerable"] is False
+    assert [stage_of(request) for request in llm.requests[sent:]] == ["answerable"]
+    assert sorted(str(p.relative_to(folder)) for p in folder.rglob("*.*")) == [
+        "answerable/calls.json",
+        "answerable/result.json",
+        "events.jsonl",
+        "manifest.json",
+    ]
 
 
 def test_an_ask_over_a_run_still_running_is_refused(held_llm: FakeLLM, logs_dir: Path):
@@ -1972,7 +2044,8 @@ def test_an_imported_run_keeps_no_param_override_or_other_field_of_its_manifest(
         "reasoning",
         "summary_rounds",
     ]
-    assert transport(llm)[sent:] == [{"api_key": OPENAI_KEY}]
+    # Its check, then its reasoning.
+    assert transport(llm)[sent:] == [{"api_key": OPENAI_KEY}] * 2
 
 
 def renamed_first_id(files: dict[str, Any]) -> None:
@@ -2017,6 +2090,12 @@ def renamed_first_id(files: dict[str, Any]) -> None:
             ),
             "refused (FileNotFoundError)",
         ),
+        (
+            lambda f: f["manifest.json"]["config"]["prompts"].update(
+                {"answerable": "v999"}
+            ),
+            "refused (FileNotFoundError)",
+        ),
         (renamed_first_id, "refused (ValueError)"),
     ],
     ids=[
@@ -2032,6 +2111,7 @@ def renamed_first_id(files: dict[str, Any]) -> None:
         "names-differ",
         "no-rounds",
         "no-such-prompt",
+        "no-such-check-prompt",
         "unknown-snippet-id",
     ],
 )
@@ -2846,17 +2926,16 @@ def test_a_cancelled_ask_sends_no_further_call_and_its_stream_ends_with_ask_fail
         run_id = finished_run(client)
         llm.gate.clear()
         llm.called.clear()
-        # A reply that does not fit, which the ask would send again.
-        llm.answers(reasoning="not an answer")
         sent = len(llm.requests)
         ask_id = client.post(f"/api/runs/{run_id}/asks", json=ASK).json()["ask_id"]
+        # Cancelled while its check's call is held: that call is all it sends.
         assert llm.called.wait(GATE_TIMEOUT_SECONDS)
         response = client.post(f"/api/asks/{ask_id}/cancel")
         llm.gate.set()
         last = events_of(client, f"/api/asks/{ask_id}/events")[-1]
     assert response.status_code == 202
     assert len(llm.requests) == sent + 1
-    assert (last["type"], last["stage"]) == ("ask_failed", "reasoning")
+    assert (last["type"], last["stage"]) == ("ask_failed", "answerable")
     assert last["error"].startswith("Cancelled: ")
 
 

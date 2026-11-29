@@ -7,6 +7,7 @@ import pytest
 
 from r3trace import Answer, ask, read_documents, run
 from r3trace.config import REASONING_PATHS
+from r3trace.pipeline import ask_config, ask_if_answerable, read_representation
 from tests.fakes import cited_documents
 
 MEMOS = Path(__file__).resolve().parents[1] / "examples" / "memos"
@@ -68,3 +69,22 @@ def test_an_ask_answers_a_new_question_over_a_finished_run(tmp_path, events_in):
     assert_claims_are_slices_of_the_answer(asked)
     assert asked.run_dir is not None
     assert_cost_reported(events_in(asked.run_dir), "ask_finished")
+
+
+def test_an_ask_its_run_can_answer_is_answered_and_one_it_cannot_is_not(
+    tmp_path, events_in
+):
+    result = run(QUESTION, read_documents(MEMOS), logs_dir=tmp_path)
+    assert result.run_dir is not None
+    built = read_representation(result.run_dir)
+    held = "Which site logged the fewest equipment incidents in Q3?"
+    lacked = (
+        "By how much does the cafeteria's seating capacity rise in the refurbishment?"
+    )
+    asked = ask_if_answerable(built, ask_config(built), task=held)
+    assert asked is not None
+    assert "northgate" in asked.answer.lower()
+    assert ask_if_answerable(built, ask_config(built), task=lacked) is None
+    asks = (result.run_dir / "asks").iterdir()
+    [unanswered] = [folder for folder in asks if not (folder / "reasoning").exists()]
+    assert_cost_reported(events_in(unanswered), "ask_finished")

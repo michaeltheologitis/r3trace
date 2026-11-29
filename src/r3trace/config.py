@@ -36,6 +36,7 @@ Config file shape (``configs/<name>.yaml``)::
       reasoning/coding: v3
       claims: v3                 # read only when claims are on
       linking: v1                # read only when claims are on, at the sentence level
+      answerable: v1             # read by the app's ask over the run, never by the run
     params:                      # optional; passed straight to litellm.completion
       temperature: 0.7
 """
@@ -54,7 +55,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from r3trace import settings
 from r3trace.prompts import prompt_variables, require_prompt_path
 
-# The pipeline stages that carry a versioned prompt — a config must pin all of them.
+# The stages that carry a versioned prompt — a config must pin each one a run reads.
 PromptStage = Literal[
     "relevance/first-round",
     "relevance/later-rounds",
@@ -64,8 +65,11 @@ PromptStage = Literal[
     "reasoning/coding",
     "claims",
     "linking",
+    "answerable",
 ]
 PROMPT_STAGES: tuple[PromptStage, ...] = get_args(PromptStage)
+# The app's check of an ask over a finished run reads it (r3trace.stages.answerable).
+ANSWERABLE: PromptStage = "answerable"
 
 DEFAULT_CONFIG = "default"
 
@@ -161,10 +165,11 @@ class RunConfig(BaseModel):
 
     @property
     def prompt_stages(self) -> tuple[PromptStage, ...]:
-        """The stages whose prompt this config reads: every one but claims and linking
-        when claims are off, and but linking at the document level, which links no
-        claim to quotes."""
-        unread = set() if self.claims else {"claims", "linking"}
+        """The stages whose prompt a run under this config reads: every one but
+        answerable, which only an ask's check reads, but claims and linking when claims
+        are off, and but linking at the document level, which links no claim to
+        quotes."""
+        unread = {ANSWERABLE} if self.claims else {ANSWERABLE, "claims", "linking"}
         if self.evidence_level == "document":
             unread.add("linking")
         return tuple(s for s in PROMPT_STAGES if s not in unread)
@@ -210,6 +215,13 @@ class RunConfig(BaseModel):
             exp[model=gpt-6-luna,rounds=2,reasoning=direct,prompts=(rel1=v3,rel2=v4,schema=v2,parse=v4,direct=v6,coding=v5,claims=v3,linking=v1)]
         """
         return f"{self.name}[" + ",".join(self._identity_parts()) + "]"
+
+
+def packaged_pin(stage: PromptStage) -> str:
+    """The version of ``stage``'s prompt the default config pins as the package ships
+    it, whatever a user's overlay of it pins."""
+    path = settings.CONFIGS_DIR / f"{DEFAULT_CONFIG}.yaml"
+    return yaml.safe_load(path.read_text(encoding="utf-8"))["prompts"][stage]
 
 
 def config_search_path() -> list[Path]:
@@ -366,7 +378,8 @@ def check_prompts(config: RunConfig) -> None:
             no version pinned, or the config is document-level and a relevance or
             claims prompt it reads has no document-level form (its template does not
             read ``evidence_level``).
-        FileNotFoundError: if a pinned version has no file on the prompt search path.
+        FileNotFoundError: if a version pinned for a stage it reads, or for the
+            answerable check, has no file on the prompt search path.
     """
     missing = [s for s in config.prompt_stages if s not in config.prompts]
     if missing:
@@ -375,6 +388,9 @@ def check_prompts(config: RunConfig) -> None:
         )
     for stage in config.prompt_stages:
         require_prompt_path(stage, config.prompts[stage])
+    # No run reads it, but an ask over the run would.
+    if ANSWERABLE in config.prompts:
+        require_prompt_path(ANSWERABLE, config.prompts[ANSWERABLE])
     if config.evidence_level == "sentence":
         return
     levelled: list[PromptStage] = [
