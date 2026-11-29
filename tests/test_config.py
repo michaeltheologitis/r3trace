@@ -293,6 +293,12 @@ def test_no_run_needs_the_answerable_prompt_nor_names_it_in_its_identity(configs
     assert plain.label() == pinned.label() == identity
 
 
+def test_a_config_pinning_an_answerable_version_with_no_file_is_refused(configs):
+    configs(run={**FULL, "prompts": {**PROMPTS, ANSWERABLE: "v99"}})
+    with pytest.raises(FileNotFoundError, match="stage 'answerable' version 'v99'"):
+        load_config("run")
+
+
 def test_a_config_without_a_model_loads_when_the_model_is_overridden(configs):
     configs(any_model={"prompts": PROMPTS})
     config = load_config("any_model", model="openai/m")

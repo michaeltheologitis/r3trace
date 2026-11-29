@@ -2089,6 +2089,12 @@ def renamed_first_id(files: dict[str, Any]) -> None:
             ),
             "refused (FileNotFoundError)",
         ),
+        (
+            lambda f: f["manifest.json"]["config"]["prompts"].update(
+                {"answerable": "v999"}
+            ),
+            "refused (FileNotFoundError)",
+        ),
         (renamed_first_id, "refused (ValueError)"),
     ],
     ids=[
@@ -2104,6 +2110,7 @@ def renamed_first_id(files: dict[str, Any]) -> None:
         "names-differ",
         "no-rounds",
         "no-such-prompt",
+        "no-such-check-prompt",
         "unknown-snippet-id",
     ],
 )
@@ -2918,17 +2925,16 @@ def test_a_cancelled_ask_sends_no_further_call_and_its_stream_ends_with_ask_fail
         run_id = finished_run(client)
         llm.gate.clear()
         llm.called.clear()
-        # A reply that does not fit, which the ask would send again.
-        llm.answers(reasoning="not an answer")
         sent = len(llm.requests)
         ask_id = client.post(f"/api/runs/{run_id}/asks", json=ASK).json()["ask_id"]
+        # Cancelled while its check's call is held: that call is all it sends.
         assert llm.called.wait(GATE_TIMEOUT_SECONDS)
         response = client.post(f"/api/asks/{ask_id}/cancel")
         llm.gate.set()
         last = events_of(client, f"/api/asks/{ask_id}/events")[-1]
     assert response.status_code == 202
     assert len(llm.requests) == sent + 1
-    assert (last["type"], last["stage"]) == ("ask_failed", "reasoning")
+    assert (last["type"], last["stage"]) == ("ask_failed", "answerable")
     assert last["error"].startswith("Cancelled: ")
 
 

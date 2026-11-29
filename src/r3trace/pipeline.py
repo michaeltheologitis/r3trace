@@ -61,14 +61,13 @@ from pydantic import BaseModel, StrictInt, ValidationError
 
 from r3trace.config import (
     ANSWERABLE,
-    DEFAULT_CONFIG,
     PromptStage,
     ReasoningPath,
     RunConfig,
     check_prompts,
     configure,
-    load_config,
     normalize_model_name,
+    packaged_pin,
 )
 from r3trace.logging_setup import get_logger
 from r3trace.masking import MASK, masked, masked_values, one_line
@@ -1976,18 +1975,17 @@ def ask_if_answerable(
     else ``None``.
 
     The check is the ask's first stage, recorded in its folder's ``answerable/``
-    (``calls.json``, and ``result.json`` with ``answerable``), its prompt the run's pin
-    or, for a run that pins none, the default config's, which the ask's manifest then
-    pins. After ``ask_started`` it emits ``answerable_started`` and
-    ``answerable_finished`` (``answerable``). A question it finds not answerable ends
-    there, with ``ask_finished``: its folder holds its manifest, its events and the
-    check. ``ask_finished`` totals the check with the rest."""
-    if ANSWERABLE not in config.prompts:
-        pin = load_config(DEFAULT_CONFIG).prompts[ANSWERABLE]
-        config = config.model_copy(
-            update={"prompts": {**config.prompts, ANSWERABLE: pin}}
-        )
-    require_prompt_path(ANSWERABLE, config.prompts[ANSWERABLE])
+    (``calls.json``, and ``result.json`` with ``answerable`` and ``unusable``, why its
+    reply stayed unusable, else ``None``), its prompt the run's pin or, for a run that
+    pins none, the packaged default config's, which the ask's manifest then pins. After
+    ``ask_started`` it emits ``answerable_started`` and ``answerable_finished``
+    (``answerable``, ``unusable``). A question it finds not answerable ends there, with
+    ``ask_finished``: its folder holds its manifest, its events and the check.
+    ``ask_finished`` totals the check with the rest. ``cancel``, set while the check's
+    call is in flight, fails the ask in the check, once the call is back."""
+    pin = config.prompts.get(ANSWERABLE) or packaged_pin(ANSWERABLE)
+    config = config.model_copy(update={"prompts": {**config.prompts, ANSWERABLE: pin}})
+    require_prompt_path(ANSWERABLE, pin)
     asking = _start_ask(
         built,
         config,
@@ -2009,7 +2007,7 @@ def ask_if_answerable(
         cancel=cancel,
         failed="ask_failed",
     ) as record:
-        answerable = is_answerable(
+        judged = is_answerable(
             task,
             relevance_snippets=built.relevance.snippets,
             document_ids=list(built.names),
@@ -2022,9 +2020,11 @@ def ask_if_answerable(
             run=record.run,
             **asking.llm_kwargs,
         )
-        record.result = {"answerable": answerable}
-    asking.emit("answerable_finished", answerable=answerable)
-    if answerable:
+        # A stop asked for while the check's call was in flight ends the ask here.
+        raise_if_cancelled(cancel)
+        record.result = judged._asdict()
+    asking.emit("answerable_finished", **judged._asdict())
+    if judged.answerable:
         return _answer_ask(
             built, config, asking, task=task, cancel=cancel, checked=record.run
         )

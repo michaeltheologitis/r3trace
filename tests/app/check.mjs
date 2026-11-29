@@ -222,7 +222,6 @@ const HANGS = '(the model hangs)';
 const STALLS = '(the model stalls)';
 const BREAKS = '(the parser breaks)';
 const PARSER_ERROR = "RuntimeError: the check's parsing is down";
-const OFF_SCHEMA = '(the model answers off schema)';
 // fake_server.py's RELEASE: once it is in the logs dir, stalled calls answer.
 const RELEASE_FILE = 'release';
 const QUIET = '(nothing relevant here)';
@@ -305,7 +304,7 @@ const STOPPING = 'stopping · the call in flight finishes first';
 const STOPPED_IN_RELEVANCE = '● stopped in relevance';
 const STOPPED_IN_PARSING = '● stopped in parsing';
 const STOPPED_WHILE_READING = '● stopped while reading';
-const STOPPED_ASK = '● ask stopped in reasoning';
+const STOPPED_ASK = '● ask stopped while checking';
 const STOPPED = '● stopped';
 // A run that failed or was stopped offers to continue, on a line of its own under its log.
 const CONTINUE_LINE = 'continue · from where it left off';
@@ -314,7 +313,7 @@ const CONTINUING = 'continuing';
 const NOT_CONTINUED = "couldn't continue";
 const CONFLICT_LOG = 'Failed to load resource: the server responded with a status of 409';
 // A stopped ask's folded line.
-const STOPPED_ASK_LINE = 'stopped in reasoning';
+const STOPPED_ASK_LINE = 'stopped while checking';
 const CANCEL_REFUSED = 'no run with that id';
 const NOT_FOUND_LOG = 'Failed to load resource: the server responded with a status of 404';
 const LIVE_ASK = 'live ask over this run';
@@ -8221,7 +8220,8 @@ async function liveAnswers(url) {
 // Enter or the ask button starts a new run, in place on a tab with none; on a tab whose run has finished, an ask is
 // checked first, then answered over that run, or run afresh in the tab with the settings chosen.
 async function liveAskChecked(url) {
-  await withPage('live', { url, sample: false, memos: true }, async (page) => {
+  const before = (page) => page.addInitScript(recordEvents);
+  await withPage('live', { url, sample: false, memos: true, before }, async (page) => {
     const posts = postsOf(page);
     const before = (await page.evaluate(composer)).buttons;
     await send(page, 'Which site logged the most incidents?');
@@ -8270,6 +8270,10 @@ async function liveAskChecked(url) {
     };
     const rerunName = "an ask its check finds the run can't answer runs afresh in the same tab, over its files, with the model, rounds and evidence chosen, under the note: the old run's answers and chat are gone, and no tab opens";
     check('live', rerunName, ended && isDeepStrictEqual(rerun, expected), JSON.stringify(rerun));
+    const spent = await page.evaluate(() => ['ask_finished', 'run_finished'].map((type) => window.events.findLast((e) => e.type === type).tokens.total));
+    const total = `${(spent[0] + spent[1]).toLocaleString('en-US')} tokens`;
+    const status = await page.textContent('#run-status');
+    check('live', "the rerun's total includes what the check spent", status.includes(` · ${total} · `), `${status}; check and run: ${spent}`);
 
     await page.click('#new-tab-btn');
     const sentBefore = posts.length;
@@ -8278,6 +8282,34 @@ async function liveAskChecked(url) {
     const unchecked = { posts: posts.slice(sentBefore), chat: await page.evaluate(chatShown) };
     const uncheckedName = 'an ask in a + tab, with no run, runs there with no check: no note, even for a question a run could not answer';
     check('live', uncheckedName, fresh && isDeepStrictEqual(unchecked, { posts: ['/api/runs'], chat: [loadedLine(sampleMemos().length), ['›', question]] }), JSON.stringify(unchecked));
+  });
+}
+
+// While an ask's check stalls, another tab is shown and the settings change there: the tab still runs the question
+// afresh, in the background, with what was picked when it was asked.
+async function liveRerunSettings(url, server) {
+  await withPage('live', { url, sample: false, memos: true }, async (page) => {
+    await pickRounds(page, MORE_ROUNDS);
+    await page.click('#run-btn');
+    await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
+    const question = `Which memo is longest? ${UNANSWERABLE} ${STALLS}`;
+    await send(page, question);
+    const checking = await becomes(page, lastTurnSays, [`checking · ${DEFAULT_MODEL}`]);
+    await page.click('#new-tab-btn');
+    await pickRounds(page, FEWER_ROUNDS);
+    await page.click('#settings-btn');
+    await page.selectOption('#evidence', 'document');
+    await page.fill('#token-cap', String(CAP));
+    await page.keyboard.press('Escape');
+    const rerun = page.waitForRequest((request) => request.method() === 'POST' && new URL(request.url()).pathname === '/api/runs', { timeout: LIVE_RUN_MS });
+    server.release();
+    const body = (await rerun).postDataJSON();
+    const sent = { question: body.question, rounds: body.summary_rounds, evidence: body.evidence_level, capped: 'max_tokens' in body };
+    await page.locator('.run-tab').first().click();
+    const noted = (await page.evaluate(chatShown))[0];
+    const name = "settings changed in another tab while an ask is checked leave its rerun as it was asked: the rounds and evidence level then, and no token cap";
+    const asAsked = { question, rounds: MORE_ROUNDS, evidence: 'sentence', capped: false };
+    check('live', name, checking && isDeepStrictEqual(sent, asAsked) && noted === RERUN_NOTE, JSON.stringify({ sent, noted }));
   });
 }
 
@@ -9645,8 +9677,8 @@ async function liveStopAsk(url, server) {
     const posts = postsOf(page);
     await page.click('#run-btn');
     await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
-    // Its check's call stalls, and once released finds the run can answer it; by then the stop has cancelled what comes
-    // next. The stop waits for the check to start, so that it lands while the call is in flight.
+    // Its check's call stalls, and the stop, sent once the check has started, lands while the call is in flight: once
+    // released, the ask ends in its check.
     const started = startedJob(page, '/asks');
     await askOverRun(page, `Which site is quietest? ${STALLS}`);
     const askId = (await (await started).json()).ask_id;
@@ -9663,14 +9695,15 @@ async function liveStopAsk(url, server) {
     await page.fill('#question', '');
 
     server.release();
-    const ended = await becomes(page, failedNode, 'answer-1', LIVE_RUN_MS);
-    const names = await page.$$eval('.node.answer.failed', (els) => els.map((el) => el.getAttribute('aria-label')));
+    const headSays = (text) => document.querySelector('.transcript:not([hidden]) .turn:last-child .log-head .t')?.textContent === text;
+    const ended = await becomes(page, headSays, STOPPED_ASK_LINE, LIVE_RUN_MS);
     const askLog = await page.evaluate(logOf);
     const status = await page.textContent('#run-status');
-    const chatSays = askLog.folded === STOPPED_ASK_LINE && askLog.mark === 'err' && askLog.after.length === 0;
-    const stoppedAsks = ended && names.length === 1 && names[0].endsWith(', stopped') && chatSays && status === STOPPED_ASK && !(await page.evaluate(composer)).buttons.includes('stop');
-    const askName = "stop during an ask over a finished tab cancels it; its answer node, its log's folded line and the status say it stopped";
-    check('live', askName, stoppedAsks, `${names.length} stopped; ${status}`);
+    const answers = await answerIds(page);
+    const chatSays = askLog.mark === 'err' && askLog.after.length === 0;
+    const stoppedAsk = ended && chatSays && isDeepStrictEqual(answers, ['answer-0']) && status === STOPPED_ASK && !(await page.evaluate(composer)).buttons.includes('stop');
+    const askName = "stop during an ask's check cancels it: no answer node is added, and its log's folded line and the status say it stopped while checking";
+    check('live', askName, stoppedAsk, `${answers}; ${askLog.folded}; ${status}`);
 
     await askInNewTab(page, 'Which memo is the registry?');
     await becomes(page, newRunDone, LIVE_DONE.source, LIVE_RUN_MS);
@@ -10388,7 +10421,7 @@ async function live() {
     await liveRefusalsThenFailure(url);
     await liveTitleBar(url);
   });
-  const stateful = [livePruned, liveFromRound1, liveSaved, liveImport, liveSession, liveKeySaves, liveLoadProblem, liveAskGoing, liveGoingThenLost, liveStop, liveStopEarly, liveStopAsk, liveContinueFailed, liveContinueStopped, liveContinueRefused, liveContinueFixable, liveContinueRedrawn, liveContinueStopEarly, liveContinueLost, liveFolds, liveFoldsStopped, liveFoldsJoined, liveSkips, liveContinueOlderEvents];
+  const stateful = [livePruned, liveFromRound1, liveSaved, liveImport, liveSession, liveKeySaves, liveLoadProblem, liveAskGoing, liveRerunSettings, liveGoingThenLost, liveStop, liveStopEarly, liveStopAsk, liveContinueFailed, liveContinueStopped, liveContinueRefused, liveContinueFixable, liveContinueRedrawn, liveContinueStopEarly, liveContinueLost, liveFolds, liveFoldsStopped, liveFoldsJoined, liveSkips, liveContinueOlderEvents];
   for (const body of stateful) await withFakeServer(body);
   await withFakeServer(liveKeyStates, { GEMINI_API_KEY: ENVIRONMENT_KEY });
   await withFakeServer(liveServers);

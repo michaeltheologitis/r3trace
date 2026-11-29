@@ -19,8 +19,7 @@ the part it sends again.
 A question holding ``FAILS`` makes every call raise, and one holding ``HANGS`` makes
 every call wait until the server is killed. One holding ``STALLS`` makes every call
 wait until ``check.mjs`` writes ``RELEASE`` into LOGS_DIR, one holding a marker of
-``BROKEN_STAGES`` makes every call of its stage raise until then, and one holding
-``OFF_SCHEMA`` makes every reply with a schema miss it, so r3trace sends again.
+``BROKEN_STAGES`` makes every call of its stage raise until then.
 A document holding ``RUNS_OUT`` has every relevance reply after round 1's cut off at
 the output limit, and one holding ``MISFITS`` every parse reply miss its schema, so
 that r3trace skips that note or parse; neither marker may be a document's first line,
@@ -81,7 +80,6 @@ BROKEN_STAGES = {
 UNANSWERABLE = "(the run can't answer this)"
 RELEASE = "release"
 RELEASE_POLL_SECONDS = 0.05
-OFF_SCHEMA = "(the model answers off schema)"
 EMPTY_REPLY = "{}"
 RUNS_OUT = "(its note runs out after round 1)"
 CUT_OFF_REPLY = '{"summary": "This note runs on and on and'
@@ -201,8 +199,6 @@ def scripted_model(**request: Any) -> Any:
             model=request["model"],
             llm_provider="openai",
         )
-    if OFF_SCHEMA in sent and request.get("response_format"):
-        return mock_completion(request, EMPTY_REPLY)
     if RUNS_OUT in part and stage == "relevance" and is_later_round(request):
         return mock_completion(request, CUT_OFF_REPLY, "length")
     if MISFITS in part and stage == "parsing":

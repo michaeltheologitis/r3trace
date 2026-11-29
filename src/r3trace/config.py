@@ -217,6 +217,13 @@ class RunConfig(BaseModel):
         return f"{self.name}[" + ",".join(self._identity_parts()) + "]"
 
 
+def packaged_pin(stage: PromptStage) -> str:
+    """The version of ``stage``'s prompt the default config pins as the package ships
+    it, whatever a user's overlay of it pins."""
+    path = settings.CONFIGS_DIR / f"{DEFAULT_CONFIG}.yaml"
+    return yaml.safe_load(path.read_text(encoding="utf-8"))["prompts"][stage]
+
+
 def config_search_path() -> list[Path]:
     """Where run configs are looked up, in order: a user overlay first, then the copy
     that ships inside the package.
@@ -371,7 +378,8 @@ def check_prompts(config: RunConfig) -> None:
             no version pinned, or the config is document-level and a relevance or
             claims prompt it reads has no document-level form (its template does not
             read ``evidence_level``).
-        FileNotFoundError: if a pinned version has no file on the prompt search path.
+        FileNotFoundError: if a version pinned for a stage it reads, or for the
+            answerable check, has no file on the prompt search path.
     """
     missing = [s for s in config.prompt_stages if s not in config.prompts]
     if missing:
@@ -380,6 +388,9 @@ def check_prompts(config: RunConfig) -> None:
         )
     for stage in config.prompt_stages:
         require_prompt_path(stage, config.prompts[stage])
+    # No run reads it, but an ask over the run would.
+    if ANSWERABLE in config.prompts:
+        require_prompt_path(ANSWERABLE, config.prompts[ANSWERABLE])
     if config.evidence_level == "sentence":
         return
     levelled: list[PromptStage] = [

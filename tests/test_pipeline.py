@@ -15,7 +15,7 @@ import litellm
 import pytest
 import yaml
 
-from r3trace import read_documents, settings
+from r3trace import Cancelled, read_documents, settings
 from r3trace.config import (
     PROMPT_STAGES,
     REASONING_PATHS,
@@ -2126,14 +2126,130 @@ def test_the_check_is_sent_the_model_and_params_of_the_ask(answering_llm, tmp_pa
     )
 
 
-def test_a_run_that_pins_no_answerable_prompt_is_checked_with_the_defaults(
-    answering_llm, tmp_path
+def test_a_run_that_pins_no_answerable_prompt_is_checked_with_the_packaged_pin(
+    answering_llm, tmp_path, configs
 ):
     prompts = {s: v for s, v in CONFIG["prompts"].items() if s != "answerable"}
+    # A user's overlay of the default config from before the check, pinning none.
+    configs(default={**load_config("default").model_dump(), "prompts": prompts})
     built = built_run(answering_llm, tmp_path, prompts=prompts)
+    asked, _ = checked_ask(answering_llm, built)
+    assert asked is not None
+    manifest = json.loads((asked.run_dir / "manifest.json").read_text())
+    assert manifest["config"]["prompts"]["answerable"] == "v1"
+    assert manifest["sources"]["prompts"]["answerable"].endswith("answerable/v1.yaml")
+
+
+def test_a_run_that_pins_its_own_answerable_version_is_checked_with_it(
+    answering_llm, tmp_path, monkeypatch
+):
+    overlay = tmp_path / "overlay"
+    prompt = yaml.safe_load(
+        (settings.PROMPTS_DIR / "answerable" / "v1.yaml").read_text()
+    )
+    prompt["instructions"] += "\nMARKER-v9"
+    (overlay / "answerable").mkdir(parents=True)
+    (overlay / "answerable" / "v9.yaml").write_text(yaml.safe_dump(prompt))
+    monkeypatch.setenv("R3TRACE_PROMPTS_DIR", str(overlay))
+    built = built_run(
+        answering_llm, tmp_path, prompts={**CONFIG["prompts"], "answerable": "v9"}
+    )
     checked_ask(answering_llm, built)
+    [request] = answering_llm.requests_for("answerable")
+    assert "MARKER-v9\n\nExamples:" in request["messages"][0]["content"]
+
+
+def ask_events_of(llm, built, **options) -> list:
+    """The events of an ask over ``built`` that checks first, ``llm`` answering, which
+    raises what the ask raises."""
+    events = []
+    ask_if_answerable(
+        built,
+        ask_config(built),
+        task="Who else?",
+        completion=llm,
+        on_event=events.append,
+        **options,
+    )
+    return events
+
+
+def test_a_check_that_fails_fails_the_ask_in_the_check_and_sends_no_reasoning(
+    answering_llm, tmp_path
+):
+    built = built_run(answering_llm, tmp_path)
+    ran = len(answering_llm.requests)
+    events = []
+    with pytest.raises(litellm.APIConnectionError):
+        events = ask_events_of(answering_llm.answers(answerable=provider_down()), built)
     [folder] = (built.run_dir / "asks").iterdir()
-    manifest = json.loads((folder / "manifest.json").read_text())
-    pinned = load_config("default").prompts["answerable"]
-    assert manifest["config"]["prompts"]["answerable"] == pinned
-    assert manifest["sources"]["prompts"]["answerable"].endswith(f"{pinned}.yaml")
+    failed = json.loads((folder / "events.jsonl").read_text().splitlines()[-1])
+    assert (failed["type"], failed["stage"]) == ("ask_failed", "answerable")
+    assert (folder / "answerable" / "error.txt").is_file()
+    assert [stage_of(r) for r in answering_llm.requests[ran:]] == ["answerable"]
+    assert events == []
+
+
+def test_a_check_cancelled_while_its_call_is_out_ends_the_ask_in_the_check(
+    answering_llm, tmp_path
+):
+    built = built_run(answering_llm, tmp_path)
+    ran = len(answering_llm.requests)
+    cancel = threading.Event()
+
+    def answered_once_cancelled(request) -> dict:
+        cancel.set()
+        return {"answerable": True}
+
+    llm = answering_llm.answers(answerable=answered_once_cancelled)
+    with pytest.raises(Cancelled):
+        ask_events_of(llm, built, cancel=cancel)
+    [folder] = (built.run_dir / "asks").iterdir()
+    types = [json.loads(line)["type"] for line in (folder / "events.jsonl").open()]
+    failed = json.loads((folder / "events.jsonl").read_text().splitlines()[-1])
+    assert (failed["stage"], failed["error"].split(":")[0]) == (
+        "answerable",
+        "Cancelled",
+    )
+    assert "answerable_finished" not in types
+    assert (folder / "answerable" / "error.txt").is_file()
+    assert [stage_of(r) for r in llm.requests[ran:]] == ["answerable"]
+
+
+def test_an_unusable_check_reply_is_recorded_with_why_and_counts_as_no(
+    answering_llm, tmp_path
+):
+    built = built_run(answering_llm, tmp_path)
+    llm = answering_llm.answers(answerable={"answerable": "maybe"})
+    asked, events = checked_ask(llm, built)
+    assert asked is None
+    [folder] = (built.run_dir / "asks").iterdir()
+    result = json.loads((folder / "answerable" / "result.json").read_text())
+    calls = json.loads((folder / "answerable" / "calls.json").read_text())
+    finished = next(e for e in events if e["type"] == "answerable_finished")
+    assert (result["answerable"], result["unusable"]) == (False, "schema error")
+    assert (finished["answerable"], finished["unusable"]) == (False, "schema error")
+    assert len(calls) == settings.REASONING_MAX_ATTEMPTS
+
+
+def test_a_run_of_three_rounds_that_pruned_a_memo_is_checked_over_what_reasoning_sees(
+    answering_llm, tmp_path
+):
+    halloran_late = reading_in_round("Halloran memo", 2, or_later=True)
+    llm = answering_llm.answers(relevance=silent_when(halloran_late))
+    built = built_run(llm, tmp_path, documents=THREE, summary_rounds=3)
+    assert set(built.relevance.pruned_after.values()) == {2}
+    asked, _ = checked_ask(llm, built)
+    assert asked is not None
+    [checked] = llm.requests_for("answerable")
+    reasoned = llm.requests_for("reasoning")[-1]
+    shown = checked["messages"][1]["content"]
+    summaries = shown.split("## Document summaries\n", 1)[1].split("\n\n`parse`:", 1)[0]
+    parse = shown.split("`parse`:\n", 1)[1]
+    halloran, *_ = built.names
+    assert (
+        f"### Document ID: {halloran}\n(no relevant summary for this task)" in summaries
+    )
+    assert "Halloran" not in parse
+    assert summaries in reasoned["messages"][0]["content"]
+    assert parse in reasoned["messages"][0]["content"]

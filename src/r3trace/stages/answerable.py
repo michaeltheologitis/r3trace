@@ -9,16 +9,16 @@ line or the provider refuses it as too long, one sample record per field and a n
 :func:`~r3trace.stages.reasoning.samples_after_refusal`); ``(none)`` stands for no
 summaries, or for no parse when nothing was structured. It is not shown the run's own
 question. Its reply says whether the question is answerable from that information
-alone. A reply that stays unusable once its resends are spent
-(:class:`~r3trace.runtime.llm.UnusableReply`) counts as not answerable, with a warning,
-so that the question gets a run of its own.
+alone. A reply that stays unusable once its resends and re-rolls are spent
+(:class:`~r3trace.runtime.llm.UnusableReply`) counts as not answerable, with a warning
+and why, so that the question gets a run of its own.
 """
 
 from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 import jinja2
 from litellm.exceptions import ContextWindowExceededError
@@ -59,6 +59,14 @@ class Answerable(BaseModel):
     answerable: bool
 
 
+class Judgement(NamedTuple):
+    """Whether the run can answer, and, when its reply stayed unusable, why
+    (:class:`~r3trace.runtime.llm.UnusableReply`'s reason), which counts as no."""
+
+    answerable: bool
+    unusable: str | None = None
+
+
 def is_answerable(
     question: str,
     *,
@@ -72,13 +80,13 @@ def is_answerable(
     splits: Splits | None = None,
     run: StageRun | None = None,
     **llm_kwargs: Any,
-) -> bool:
+) -> Judgement:
     """Whether ``question`` is answerable from ``relevance_snippets``, each headed by
     its id in ``document_ids``, and ``parsed``, whose records ``source_docs`` traces
     to their documents, as the ``answerable`` prompt at ``version`` judges it, in at
-    most ``max_attempts`` sends; ``False`` when the reply stays unusable. ``splits``
-    (``None`` builds one for ``model``) says whether a request fits the model's
-    window."""
+    most ``max_attempts`` sends, each re-rolled while empty; not, with why, when the
+    reply stays unusable. ``splits`` (``None`` builds one for ``model``) says whether
+    a request fits the model's window."""
     system_prompt = load_prompt(ANSWERABLE, version=version)
     schema_json = json.dumps(schema_as_sent(Answerable))
     summaries = render_relevance(relevance_snippets, document_ids)
@@ -92,7 +100,7 @@ def is_answerable(
             nothing=_NONE,
         )
 
-    def judged(parse_block: str) -> bool:
+    def judged(parse_block: str) -> Judgement:
         try:
             reply = send_until_valid(
                 system_prompt,
@@ -112,8 +120,8 @@ def is_answerable(
                 unusable.reason,
                 error_line(unusable),
             )
-            return False
-        return cast(Answerable, reply).answerable
+            return Judgement(answerable=False, unusable=unusable.reason)
+        return Judgement(answerable=cast(Answerable, reply).answerable)
 
     splits = splits if splits is not None else Splits([], model=model)
     block = ""

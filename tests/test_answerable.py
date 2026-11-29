@@ -6,7 +6,7 @@ import pytest
 from r3trace import settings
 from r3trace.config import load_config
 from r3trace.prompts import load_prompt
-from r3trace.stages.answerable import is_answerable
+from r3trace.stages.answerable import Judgement, is_answerable
 from r3trace.stages.reasoning import reason
 from tests.fakes import FakeLLM, Raw
 
@@ -69,7 +69,7 @@ OFF_SCHEMA = {"answerable": "maybe"}
 ATTEMPTS = 2
 
 
-def check(llm: FakeLLM, *replies, **kwargs) -> bool:
+def check(llm: FakeLLM, *replies, **kwargs) -> Judgement:
     """Whether ``llm``, answering with ``replies``, finds QUESTION answerable from
     SUMMARIES and GRANTS, but for what ``kwargs`` changes."""
     kwargs.setdefault("relevance_snippets", SUMMARIES)
@@ -179,7 +179,7 @@ def test_a_check_refused_as_too_long_is_sent_once_more_with_samples(
 ):
     caplog.set_level(logging.WARNING, logger="r3trace.reasoning")
     given = {"parsed": ROWS, "source_docs": ROWS_SOURCES}
-    assert check(llm, refusal(), ANSWERABLE, **given) is True
+    assert check(llm, refusal(), ANSWERABLE, **given) == Judgement(answerable=True)
     whole, samples = (parse_block(request) for request in llm.requests)
     assert LAST_ROW in whole
     assert SAMPLE in samples and LAST_ROW not in samples
@@ -200,7 +200,7 @@ def test_a_check_refused_with_samples_too_is_raised(llm, refusal):
 
 @pytest.mark.parametrize("answerable", [True, False])
 def test_the_checks_reply_says_whether_the_question_is_answerable(llm, answerable):
-    assert check(llm, {"answerable": answerable}) is answerable
+    assert check(llm, {"answerable": answerable}) == Judgement(answerable, None)
 
 
 @pytest.mark.parametrize(
@@ -212,11 +212,11 @@ def test_the_checks_reply_says_whether_the_question_is_answerable(llm, answerabl
     ],
     ids=["off-schema", "empty", "cut-off"],
 )
-def test_a_reply_that_stays_unusable_is_taken_as_not_answerable_with_a_warning(
+def test_a_reply_that_stays_unusable_is_taken_as_not_answerable_saying_why(
     llm, caplog, replies, why
 ):
     with caplog.at_level(logging.WARNING, logger="r3trace.answerable"):
-        assert check(llm, *replies) is False
+        assert check(llm, *replies) == Judgement(answerable=False, unusable=why)
     [warning] = [
         r.getMessage() for r in caplog.records if r.name == "r3trace.answerable"
     ]
@@ -226,7 +226,7 @@ def test_a_reply_that_stays_unusable_is_taken_as_not_answerable_with_a_warning(
 
 
 def test_a_reply_off_schema_once_is_sent_again_and_its_second_counts(llm):
-    assert check(llm, OFF_SCHEMA, ANSWERABLE) is True
+    assert check(llm, OFF_SCHEMA, ANSWERABLE) == Judgement(answerable=True)
     assert len(llm.requests) == ATTEMPTS
 
 
