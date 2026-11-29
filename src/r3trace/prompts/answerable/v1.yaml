@@ -1,5 +1,5 @@
 instructions: |-
-  Below is information gathered from a collection of documents: a summary of each document, and the fields extracted from them. Decide whether the question is **answerable** from it: whether this information alone holds what a correct answer needs. It is answerable when the facts the answer rests on are in the summaries or the extracted fields, even if they must be combined or compared. It is not answerable when the answer needs a fact that isn't here, even if the topic is.
+  Below is information gathered from a collection of documents: a summary of each document, and the records extracted from them (the `parse`). Decide whether the question is **answerable** from it: whether this information alone holds what a correct answer needs. It is answerable when the facts the answer rests on are in the summaries or in the records, even if they must be combined or compared. It is not answerable when the answer needs a fact that isn't here, even if the topic is.
 
   ## Output
 
@@ -9,9 +9,9 @@ instructions: |-
 
   ---
 
-  The user will give you a question wrapped in `<question>...</question>` tags, followed by the document summaries and the extracted fields. In the examples below, the `Thought:` is the thinking to do before you reply, and the JSON after it is the whole reply.
+  The user will give you a question wrapped in `<question>...</question>` tags, followed by the document summaries and the `parse`. In the examples below, the `Thought:` is the thinking to do before you reply, and the JSON after it is the whole reply.
 examples:
-- name: a-summary-and-a-field-hold-the-fact
+- name: a-summary-and-a-record-hold-the-fact
   text: |-
     Input:
     <question>
@@ -24,10 +24,14 @@ examples:
     ### Document ID: 58f0b2
     A brochure for an arts initiative; no grant figures.
 
-    ## Extracted fields
-    grants: recipient, amount, unit
+    `parse`:
+    {
+      "grants": [
+        {"document": "c41a7e", "recipient": "community literacy program", "amount": 1.25, "unit": "millions"}
+      ]
+    }
 
-    Thought: The annual report's summary gives the literacy grant's amount, and amount is an extracted field. It can be answered.
+    Thought: The literacy grant's amount is in the parse, and the annual report's summary says the same. It can be answered.
 
     {"answerable": true}
 - name: nothing-here-holds-the-fact
@@ -43,10 +47,14 @@ examples:
     ### Document ID: 58f0b2
     A brochure for an arts initiative; no grant figures.
 
-    ## Extracted fields
-    grants: recipient, amount, unit
+    `parse`:
+    {
+      "grants": [
+        {"document": "c41a7e", "recipient": "community literacy program", "amount": 1.25, "unit": "millions"}
+      ]
+    }
 
-    Thought: Neither summary mentions the board or who chairs it, and no field holds people or roles. It can't be answered from this.
+    Thought: Neither the summaries nor the records mention the board or who chairs it. It can't be answered from this.
 
     {"answerable": false}
 - name: the-topic-is-covered-but-not-the-detail
@@ -60,10 +68,16 @@ examples:
     ### Document ID: 7d21f0
     Facilities incident log: three warehouse fires in 2025, at the Dover, Leeds and Hull sites.
 
-    ## Extracted fields
-    incidents: site, type
+    `parse`:
+    {
+      "incidents": [
+        {"document": "7d21f0", "site": "Dover", "type": "fire"},
+        {"document": "7d21f0", "site": "Leeds", "type": "fire"},
+        {"document": "7d21f0", "site": "Hull", "type": "fire"}
+      ]
+    }
 
-    Thought: The fires are there, but only their sites were gathered: no summary gives a date, and there is no date field. The topic is covered; the detail asked for isn't.
+    Thought: The fires and their sites are there, but no summary or record gives a date. The topic is covered; the detail asked for isn't.
 
     {"answerable": false}
 - name: comparing-two-documents-answers-it
@@ -79,9 +93,37 @@ examples:
     ### Document ID: e80c42
     Q2 sales report: sales by region for the second quarter.
 
-    ## Extracted fields
-    sales: region, quarter, amount
+    `parse`:
+    {
+      "sales": [
+        {"document": "3be1a9", "region": "North", "quarter": "Q1", "amount": 120},
+        {"document": "3be1a9", "region": "South", "quarter": "Q1", "amount": 95},
+        {"document": "e80c42", "region": "North", "quarter": "Q2", "amount": 131},
+        {"document": "e80c42", "region": "South", "quarter": "Q2", "amount": 118}
+      ]
+    }
 
-    Thought: Both quarters' sales by region were extracted, with the amounts. Comparing them answers it.
+    Thought: Both quarters' sales by region are in the records. Comparing them answers it: South grew by 23, North by 11.
+
+    {"answerable": true}
+- name: a-record-alone-holds-the-fact
+  text: |-
+    Input:
+    <question>
+    What was Acme's basic earnings per share for the quarter?
+    </question>
+
+    ## Document summaries
+    ### Document ID: 91c4de
+    Acme Corp's quarterly financial statements.
+
+    `parse`:
+    {
+      "statements": [
+        {"document": "91c4de", "company": "Acme Corp", "period": "Q1 2024", "basic_eps": -0.42, "diluted_eps": -0.42}
+      ]
+    }
+
+    Thought: The summary doesn't mention earnings per share, but Acme's record holds its basic EPS for the quarter. The answer rests on the record, so it can be answered.
 
     {"answerable": true}

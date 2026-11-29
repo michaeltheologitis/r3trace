@@ -2445,7 +2445,7 @@
   // A tab's note, over the chat of a question its previous run couldn't answer, run again in its place.
   const RERUN_NOTE = 'The new question is re-running the pipeline as the information is not available!';
   // The prototype can't ask a model whether its run can answer: it judges a question answerable when a word of it, of
-  // four letters or more, is in a summary or a field the check would be shown.
+  // four letters or more, is in a summary or a record the check would be shown.
   const CHECKED_WORD = /[\p{L}\p{N}]{4,}/gu;
   /** @param {Tab} tab */
   const tabStillGoing = (tab) => `tab ${tabNumber(tab)} is still going; close it once it has finished`;
@@ -6650,11 +6650,11 @@
   }
 
   // The prototype's stand-in for r3trace's check: whether a word of the question is in what the check would be shown,
-  // the summaries of the run's context round, and its record types and their fields.
+  // the summaries of the run's context round and its parse.
   /** @param {Run} run @param {string} question */
   function answerableHere(run, question) {
-    const fields = run.parsed.flatMap((p) => Object.entries(p?.parse ?? {}).flatMap(([type, records]) => [type, ...records.flatMap((r) => Object.keys(r ?? {}))]));
-    const shown = wordsOf([...summariesIn(run, contextRound(run)).map((s) => s?.summary ?? ''), ...fields].join(' '));
+    const records = JSON.stringify(run.parsed.map((p) => p?.parse));
+    const shown = wordsOf([...summariesIn(run, contextRound(run)).map((s) => s?.summary ?? ''), records].join(' '));
     return [...wordsOf(question)].some((word) => shown.has(word));
   }
 

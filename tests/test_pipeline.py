@@ -56,6 +56,7 @@ from tests.fakes import (
     replying_when,
     silent_when,
     stage_of,
+    too_long,
     without_trail,
 )
 
@@ -2076,7 +2077,7 @@ def test_an_unanswerable_ask_ends_with_its_check_leaving_a_folder_of_it_alone(
     assert [stage_of(r) for r in answering_llm.requests[ran:]] == ["answerable"]
 
 
-def test_the_check_is_sent_neither_the_runs_question_nor_its_records(
+def test_the_check_is_shown_the_runs_summaries_and_parse_but_not_its_question(
     answering_llm, tmp_path
 ):
     built = built_run(answering_llm, tmp_path)
@@ -2084,14 +2085,33 @@ def test_the_check_is_sent_neither_the_runs_question_nor_its_records(
     [request] = answering_llm.requests_for("answerable")
     system, user = (message["content"] for message in request["messages"])
     assert system == load_prompt("answerable", version="v1")
-    ids = list(built.names)
+    first, second = built.names
     assert user == (
         "Input:\n<question>\nWhich memo came first?\n</question>\n\n"
         "## Document summaries\n"
-        f"### Document ID: {ids[0]}\nNotes on Halloran memo.\n\n"
-        f"### Document ID: {ids[1]}\nNotes on Merrow memo.\n\n"
-        "## Extracted fields\nrows: who"
+        f"### Document ID: {first}\nNotes on Halloran memo.\n\n"
+        f"### Document ID: {second}\nNotes on Merrow memo.\n\n"
+        "`parse`:\n"
+        '{\n  "rows": [\n'
+        f'    {{\n      "document": "{first}",\n      "who": "Halloran memo"\n    }},\n'
+        f'    {{\n      "document": "{second}",\n      "who": "Merrow memo"\n    }}\n'
+        "  ]\n}"
     )
+
+
+def test_a_check_refused_as_too_long_is_sent_again_with_samples_both_calls_recorded(
+    answering_llm, tmp_path
+):
+    built = built_run(answering_llm, tmp_path)
+    refused = too_long(4_000, 5_000, MODEL)
+    llm = answering_llm.answers(answerable=[refused, {"answerable": True}])
+    asked, _ = checked_ask(llm, built)
+    assert asked is not None
+    whole, samples = llm.requests_for("answerable")
+    assert SAMPLE not in whole["messages"][1]["content"]
+    assert SAMPLE in samples["messages"][1]["content"]
+    calls = json.loads((asked.run_dir / "answerable" / "calls.json").read_text())
+    assert [call["error"] is not None for call in calls] == [True, False]
 
 
 def test_the_check_is_sent_the_model_and_params_of_the_ask(answering_llm, tmp_path):

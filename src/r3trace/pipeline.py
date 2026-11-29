@@ -1972,7 +1972,8 @@ def ask_if_answerable(
 ) -> Answer | None:
     """Ask ``task`` over ``built`` under ``config`` as :func:`ask_pipeline` does, once a
     check by the ask's model, with its params, finds it answerable from the run's
-    summaries and extracted fields (:mod:`r3trace.stages.answerable`); else ``None``.
+    summaries and parse, as reasoning shows them (:mod:`r3trace.stages.answerable`);
+    else ``None``.
 
     The check is the ask's first stage, recorded in its folder's ``answerable/``
     (``calls.json``, and ``result.json`` with ``answerable``), its prompt the run's pin
@@ -2013,9 +2014,11 @@ def ask_if_answerable(
             relevance_snippets=built.relevance.snippets,
             document_ids=list(built.names),
             parsed=built.parsed,
+            source_docs=built.source_docs,
             model=config.model,
             version=config.prompts[ANSWERABLE],
             max_attempts=asking.caps["reasoning_max_attempts"],
+            splits=asking.splits,
             run=record.run,
             **asking.llm_kwargs,
         )

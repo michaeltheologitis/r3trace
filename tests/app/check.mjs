@@ -297,7 +297,7 @@ const ASK_ONLY = ['ask ⏎'];
 // The note over the chat of a question its tab's run couldn't answer, which runs again in its place.
 const RERUN_NOTE = 'The new question is re-running the pipeline as the information is not available!';
 // A question the prototype's stand-in check finds the sample's run can't answer: no word of it of four letters or more
-// is in a summary or a field of it.
+// is in a summary or a record of it.
 const OFF_RUN_QUESTION = 'Who chairs the board?';
 // fake_server.py's UNANSWERABLE: its check finds the run can't answer a question that holds it.
 const UNANSWERABLE = "(the run can't answer this)";

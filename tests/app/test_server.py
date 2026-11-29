@@ -82,6 +82,7 @@ from tests.fakes import (
     silent_when,
     stage_of,
     the_runs_own_files,
+    too_long,
 )
 
 litellm.suppress_debug_info = True
@@ -1457,6 +1458,21 @@ def test_an_asks_check_is_recorded_in_its_folder_beside_its_answer(client: TestC
     assert events[2] == {**events[2], "type": "answerable_finished", "answerable": True}
     assert (checked["answerable"], call["kind"]) == (True, "answerable")
     assert (folder / "reasoning" / "result.json").is_file()
+
+
+def test_an_asks_check_refused_as_too_long_is_sent_again_with_samples_and_answered(
+    client: TestClient, llm: FakeLLM
+):
+    run_id = finished_run(client)
+    sent = len(llm.requests)
+    llm.answers(answerable=[too_long(4_000, 5_000, MODEL), ANSWERABLE])
+    events = ask_events(client, run_id)
+    checks = [r for r in llm.requests[sent:] if stage_of(r) == "answerable"]
+    assert [event["type"] for event in events] == ASK_EVENTS
+    assert ["only a SAMPLE" in r["messages"][1]["content"] for r in checks] == [
+        False,
+        True,
+    ]
 
 
 def test_an_ask_its_run_cannot_answer_ends_with_its_check_and_sends_nothing_more(

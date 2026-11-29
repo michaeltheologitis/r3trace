@@ -1,10 +1,13 @@
 import logging
 
+import litellm
 import pytest
 
 from r3trace import settings
+from r3trace.config import load_config
 from r3trace.prompts import load_prompt
 from r3trace.stages.answerable import is_answerable
+from r3trace.stages.reasoning import reason
 from tests.fakes import FakeLLM, Raw
 
 MODEL = "openai/gpt-6-luna"
@@ -21,10 +24,12 @@ SUMMARIES = [
 GRANTS = {
     "grants": [
         {"recipient": "community literacy program", "amount": 1.25},
-        {"recipient": "arts initiative", "amount": None, "unit": None},
+        {"recipient": "arts initiative", "amount": None},
     ]
 }
-# The prompt's first example's input, its summaries headed as reasoning heads them.
+SOURCES = {"grants": [0, 1]}
+# What the check is shown: the question, the summaries headed as reasoning heads them,
+# and the parse as reasoning's direct path shows it, each record with its document.
 SHOWN = """Input:
 <question>
 How much went to the literacy program?
@@ -37,8 +42,28 @@ Foundation annual report: a grant of $1.25 million to the community literacy pro
 ### Document ID: 58f0b2
 A brochure for an arts initiative; no grant figures.
 
-## Extracted fields
-grants: recipient, amount, unit"""
+`parse`:
+{
+  "grants": [
+    {
+      "document": "c41a7e",
+      "recipient": "community literacy program",
+      "amount": 1.25
+    },
+    {
+      "document": "58f0b2",
+      "recipient": "arts initiative",
+      "amount": null
+    }
+  ]
+}"""
+# 100 records from the first document, about 2,700 tokens as JSON, each stamped with it.
+ROWS = {"rows": [{"who": f"Site {i:03d} logged nothing unusual"} for i in range(100)]}
+ROWS_SOURCES = {"rows": [0] * 100}
+LAST_ROW = '"who": "Site 099 logged nothing unusual"'
+SAMPLE = "only a SAMPLE"
+# A window whose line the check with ROWS whole is over, and with their samples within.
+SMALL_WINDOW = 2_500
 ANSWERABLE = {"answerable": True}
 OFF_SCHEMA = {"answerable": "maybe"}
 ATTEMPTS = 2
@@ -50,6 +75,7 @@ def check(llm: FakeLLM, *replies, **kwargs) -> bool:
     kwargs.setdefault("relevance_snippets", SUMMARIES)
     kwargs.setdefault("document_ids", IDS)
     kwargs.setdefault("parsed", GRANTS)
+    kwargs.setdefault("source_docs", SOURCES)
     kwargs.setdefault("model", MODEL)
     return is_answerable(
         QUESTION,
@@ -60,29 +86,51 @@ def check(llm: FakeLLM, *replies, **kwargs) -> bool:
     )
 
 
-def sent(llm: FakeLLM) -> tuple[str, str]:
-    """The system prompt and the user message of ``llm``'s last request."""
-    system, user = (message["content"] for message in llm.requests[-1]["messages"])
-    return system, user
+def shown(request) -> str:
+    """The user message of ``request``."""
+    return request["messages"][1]["content"]
 
 
-def test_the_check_is_shown_the_question_the_summaries_and_the_fields_not_records(
-    llm,
-):
+def parse_block(request) -> str:
+    """The parse a check ``request`` shows."""
+    return shown(request).split("`parse`:\n", 1)[1]
+
+
+def test_the_check_is_shown_the_question_the_summaries_and_the_parse(llm):
     check(llm, ANSWERABLE)
-    assert sent(llm) == (load_prompt("answerable", version="v1"), SHOWN)
+    [request] = llm.requests
+    assert request["messages"][0]["content"] == load_prompt("answerable", version="v1")
+    assert shown(request) == SHOWN
+
+
+def test_the_check_is_shown_the_parse_as_reasoning_s_direct_path_shows_it(llm):
+    check(llm, ANSWERABLE)
+    reason(
+        task=QUESTION,
+        schema_code="",
+        parsed=GRANTS,
+        source_docs=SOURCES,
+        relevance_snippets=SUMMARIES,
+        document_ids=IDS,
+        model=MODEL,
+        prompts=load_config("default").prompts,
+        path="direct",
+        completion=llm.replies({"answer": "ok", "provenance_ids": {}}),
+    )
+    checked, reasoned = llm.requests
+    assert parse_block(checked) in reasoned["messages"][0]["content"]
 
 
 @pytest.mark.parametrize(
-    ("shown", "section"),
+    ("given", "section"),
     [
+        ({"parsed": {}, "source_docs": {}}, "`parse`:\n(none)"),
         (
-            {"parsed": {"grants": [], "people": [{"name": "Ada", "role": "chair"}]}},
-            "## Extracted fields\ngrants: (none)\npeople: name, role",
+            {"parsed": {"grants": []}, "source_docs": {"grants": []}},
+            '`parse`:\n{\n  "grants": []\n}',
         ),
-        ({"parsed": {}}, "## Extracted fields\n(none)"),
         (
-            {"relevance_snippets": [], "document_ids": []},
+            {"relevance_snippets": [], "document_ids": [], "source_docs": None},
             "## Document summaries\n(none)\n\n",
         ),
         (
@@ -93,11 +141,61 @@ def test_the_check_is_shown_the_question_the_summaries_and_the_fields_not_record
             ),
         ),
     ],
-    ids=["a-type-with-no-records", "no-fields", "no-summaries", "a-document-in-parts"],
+    ids=["nothing-structured", "a-type-with-no-records", "no-summaries", "in-parts"],
 )
-def test_what_the_check_is_shown_says_none_where_there_is_nothing(llm, shown, section):
-    check(llm, ANSWERABLE, **shown)
-    assert section in sent(llm)[1]
+def test_what_the_check_is_shown_says_none_where_there_is_nothing(llm, given, section):
+    check(llm, ANSWERABLE, **given)
+    assert section in shown(llm.requests[-1])
+
+
+def test_a_parse_over_the_line_is_shown_as_reasoning_samples_it(llm, window, caplog):
+    caplog.set_level(logging.INFO, logger="r3trace.reasoning")
+    check(
+        llm,
+        ANSWERABLE,
+        parsed=ROWS,
+        source_docs=ROWS_SOURCES,
+        model=window(SMALL_WINDOW),
+    )
+    [request] = llm.requests
+    assert SAMPLE in parse_block(request)
+    assert LAST_ROW not in parse_block(request)
+    assert caplog.messages == [
+        (
+            "the whole parse (about 2,709 tokens) would put the answerable check at "
+            "about 3,882 tokens, over the 2,125-token line; showing one sample record "
+            "per field"
+        )
+    ]
+
+
+def test_a_parse_within_the_line_is_shown_whole(llm, window):
+    check(llm, ANSWERABLE, parsed=ROWS, source_docs=ROWS_SOURCES, model=window(10**6))
+    assert LAST_ROW in parse_block(llm.requests[-1])
+
+
+def test_a_check_refused_as_too_long_is_sent_once_more_with_samples(
+    llm, refusal, caplog
+):
+    caplog.set_level(logging.WARNING, logger="r3trace.reasoning")
+    given = {"parsed": ROWS, "source_docs": ROWS_SOURCES}
+    assert check(llm, refusal(), ANSWERABLE, **given) is True
+    whole, samples = (parse_block(request) for request in llm.requests)
+    assert LAST_ROW in whole
+    assert SAMPLE in samples and LAST_ROW not in samples
+    assert caplog.messages == [
+        (
+            "the answerable check was refused as too long with the whole parse (about "
+            "2,709 tokens); sending it again with one sample record per field"
+        )
+    ]
+
+
+def test_a_check_refused_with_samples_too_is_raised(llm, refusal):
+    whole, samples = refusal(), refusal()
+    with pytest.raises(litellm.ContextWindowExceededError) as failure:
+        check(llm, whole, samples, parsed=ROWS, source_docs=ROWS_SOURCES)
+    assert failure.value is samples
 
 
 @pytest.mark.parametrize("answerable", [True, False])
