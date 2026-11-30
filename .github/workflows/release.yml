@@ -145,14 +145,17 @@ jobs:
         with:
           name: r3trace-mac-app-signed
           path: dist/
+      # Its notes, not the update feed's, end with which Macs: Apple silicon only (pyproject's universal_build = false), LSMinimumSystemVersion 11.0.
       - name: Create the GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.build.outputs.version }}
           NOTES: ${{ needs.build.outputs.notes }}
         run: |
+          mac="Mac app: R3Trace.dmg, for Macs with Apple silicon (M1 or later), macOS 11 or later."
+          body=$(printf '%s\n\n%s\n' "$NOTES" "$mac" | git stripspace)
           if [ "$GITHUB_REF_TYPE" = tag ]; then
-            gh release create "$GITHUB_REF_NAME" dist/* --title "r3trace $VERSION" --notes "$NOTES" --verify-tag
+            gh release create "$GITHUB_REF_NAME" dist/* --title "r3trace $VERSION" --notes "$body" --verify-tag
           else
-            gh release create "v$VERSION" dist/* --title "r3trace $VERSION" --notes "$NOTES" --target "$GITHUB_SHA"
+            gh release create "v$VERSION" dist/* --title "r3trace $VERSION" --notes "$body" --target "$GITHUB_SHA"
           fi
