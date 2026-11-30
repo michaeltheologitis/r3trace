@@ -6,7 +6,6 @@
   </picture>
 </h1>
 
-[![arXiv](https://img.shields.io/badge/arXiv-2609.27173-b31b1b.svg)](https://arxiv.org/abs/2609.27173)
 ![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue)
 [![License](https://img.shields.io/badge/license-MIT-green)](https://github.com/michaeltheologitis/r3trace/blob/main/LICENSE)
 
@@ -354,6 +353,11 @@ logs/<timestamp>_<hex>/          <- result.run_dir
 
 For benchmark results, comparisons with other methods, and evaluation code,
 see [r3con-evaluation](https://github.com/michaeltheologitis/r3con-evaluation).
+
+## Acknowledgments
+
+R3Trace extends the method of [R3Con](https://github.com/michaeltheologitis/r3con)
+([arXiv:2609.27173](https://arxiv.org/abs/2609.27173)).
 
 ## License
 
