@@ -1,19 +1,29 @@
+import asyncio
+import concurrent.futures
 import contextlib
 import errno
 import itertools
 import json
 import logging
+import os
 import re
+import shutil
 import socket
+import stat
 import tempfile
 import threading
+import time
+import zipfile
 from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, cast, get_args
+from types import SimpleNamespace
+from typing import Any, NoReturn, cast, get_args
 
 import httpx2
 import keyring
 import litellm
+import pypdf
 import pytest
 import yaml
 from filelock import FileLock
@@ -24,37 +34,55 @@ from litellm.exceptions import RateLimitError
 from starlette.testclient import TestClient
 from starlette.types import ASGIApp
 
-from r3trace import r3trace
+from r3trace import r3trace, settings
 from r3trace.app.server import (
     APP_KEY_SERVICE,
     CONTINUE_FAILED,
     CONTINUE_REFUSALS,
+    CONTINUES_PER_RUN,
+    DEFAULT_RUN_ONLY,
     DEFAULT_SUMMARY_ROUNDS,
+    DEMO_BUSY,
     DIRECT_ONLY,
     ENCRYPTED_ZIP,
+    EXTRACTIONS_AT_ONCE,
     KEYLESS_SERVER_KEY,
     MAC_APP_KEY_SERVICE,
+    MAX_PUBLIC_NAME_CHARS,
+    MAX_PUBLIC_QUESTION_CHARS,
     MAX_SUMMARY_ROUNDS,
     MAX_TOKEN_CAP,
+    MAX_WORD_BYTES,
     MAX_ZIP_BYTES,
     MAX_ZIP_ENTRIES,
+    NO_MORE_CONTINUES,
     NO_SAVE_DIALOG,
     NOT_ONE_INDEX_EACH,
+    PUBLIC_MAX_BODY_BYTES,
     REPRESENTATION_FILES,
     SELF_HOSTED,
+    SESSION_END_BYTES,
+    SESSION_ENDED,
+    SESSION_HEADER,
+    SESSION_IDLE_SECONDS,
     TOO_MANY_BYTES,
     TOO_MANY_ENTRIES,
+    TOO_MUCH_TEXT,
+    UNCONTINUED,
     UNREADABLE_IMPORT,
     UNREADABLE_RUN,
     UNREADABLE_ZIP,
     UNWRITABLE_IMPORT,
     UNWRITABLE_SAVE,
+    WORD_TOO_BIG,
     ZIP_ENCRYPTED_FLAG,
     ChooseSavePath,
     ServerState,
+    _expire,
     _server,
     create_app,
     listen,
+    listen_unix,
     serve,
 )
 from r3trace.documents import _EXTRACTORS, TEXT_SUFFIXES, _PdfNoText, read_documents
@@ -64,6 +92,7 @@ from r3trace.settings import CONFIGS_DIR
 from tests.documents import (
     CERTIFICATE_ENCRYPTION,
     CORRUPT_DOCX,
+    paragraph,
     write_docx,
     write_pdf,
     write_zip,
@@ -510,11 +539,11 @@ def rate_limited(**request: Any) -> Any:
 
 
 def http_client(url: str) -> httpx2.Client:
-    """A client for the server that ``url``, with its token, opens."""
-    base_url, token = url.split("/#token=")
+    """A client for the server that ``url`` opens, with its token, if it has one."""
+    base_url, _, token = url.partition("/#token=")
     return httpx2.Client(
         base_url=base_url,
-        headers={"Authorization": f"Bearer {token}"},
+        headers={"Authorization": f"Bearer {token}"} if token else {},
         timeout=GATE_TIMEOUT_SECONDS,
         trust_env=False,
     )
@@ -2834,6 +2863,132 @@ def test_a_zip_whose_documents_would_unzip_past_the_cap_is_refused(
     assert response.json() == {"error": TOO_MANY_BYTES}
 
 
+def word_bomb(path: Path) -> bytes:
+    """A Word file whose body unpacks past ``MAX_WORD_BYTES``, deflated to a few
+    hundred KB, as a zip bomb is."""
+    write_docx(path, xml=paragraph("bomb " * 200) * (MAX_WORD_BYTES // 1000 + 1))
+    with zipfile.ZipFile(path) as stored:
+        parts = {name: stored.read(name) for name in stored.namelist()}
+    write_zip(path, parts)
+    return path.read_bytes()
+
+
+def test_a_word_file_that_unpacks_past_the_cap_is_refused_before_it_is_parsed(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    def parsed(*_: Any, **__: Any) -> NoReturn:
+        raise AssertionError("mammoth parsed the Word file")
+
+    monkeypatch.setattr("mammoth.convert_to_html", parsed)
+    body = word_bomb(tmp_path / "bomb.docx")
+    response = client.post(DOCUMENT_TEXT, params={"name": "bomb.docx"}, content=body)
+    assert response.status_code == 422
+    assert response.json() == {"error": f"bomb.docx {WORD_TOO_BIG}"}
+    zipped_bomb = zipped(tmp_path, {"bomb.docx": body}).read_bytes()
+    response = unzip(client, zipped_bomb)
+    assert response.status_code == 422
+    assert response.json() == {"error": f"{ZIP_NAME}/bomb.docx {WORD_TOO_BIG}"}
+
+
+def test_a_pdfs_pages_are_read_no_further_than_the_text_cap_and_it_is_refused(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    page = tmp_path / "page.pdf"
+    write_pdf(page, "x" * 60)
+    pdf = pypdf.PdfWriter()
+    for _ in range(3):
+        pdf.append(page)
+    pdf.write(tmp_path / "three.pdf")
+    read: list[pypdf.PageObject] = []
+    extract_text = pypdf.PageObject.extract_text
+
+    def reading(page: pypdf.PageObject, *args: Any, **kwargs: Any) -> str:
+        read.append(page)
+        return extract_text(page, *args, **kwargs)
+
+    monkeypatch.setattr(pypdf.PageObject, "extract_text", reading)
+    # Two pages' text, but not one's: the cap itself is more than a test should read.
+    monkeypatch.setattr("r3trace.app.server.MAX_DOCUMENT_CHARS", 100)
+    response = text_of(client, tmp_path / "three.pdf")
+    assert response.status_code == 422
+    assert response.json() == {"error": f"three.pdf {TOO_MUCH_TEXT}"}
+    assert len(read) == 2
+
+
+def test_a_web_page_whose_text_runs_past_the_cap_is_refused(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    page = tmp_path / "page.html"
+    page.write_text(f"<p>{'x' * 101}</p>", encoding="utf-8")
+    monkeypatch.setattr("r3trace.app.server.MAX_DOCUMENT_CHARS", 100)
+    response = text_of(client, page)
+    assert response.status_code == 422
+    assert response.json() == {"error": f"page.html {TOO_MUCH_TEXT}"}
+
+
+@pytest.fixture
+def dumped_on_the_loop(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """What ``json.dumps`` is given on an event loop's thread, from here on."""
+    dumped: list[Any] = []
+    dumps = json.dumps
+
+    def watched(value: Any, *args: Any, **kwargs: Any) -> str:
+        with contextlib.suppress(RuntimeError):
+            asyncio.get_running_loop()
+            dumped.append(value)
+        return dumps(value, *args, **kwargs)
+
+    monkeypatch.setattr(json, "dumps", watched)
+    return dumped
+
+
+def test_each_event_is_put_in_its_streams_form_once_off_the_event_loop(
+    client: TestClient, dumped_on_the_loop: list[Any]
+):
+    run_id = start_run(client)
+    first = client.get(f"/api/runs/{run_id}/events").text
+    assert client.get(f"/api/runs/{run_id}/events").text == first
+    assert events_in(first)[-1]["type"] == "run_finished"
+    events = [value for value in dumped_on_the_loop if isinstance(value, dict)]
+    assert [event for event in events if "type" in event] == []
+
+
+@pytest.mark.parametrize(
+    ("path", "name", "write"),
+    [
+        (DOCUMENT_TEXT, "memo.pdf", lambda path: write_pdf(path, "A memo")),
+        (DOCUMENT_ZIP, ZIP_NAME, lambda path: write_zip(path, LONG_MEMO)),
+    ],
+    ids=["text", "zip"],
+)
+def test_a_documents_text_is_answered_in_json_made_off_the_event_loop(
+    client: TestClient,
+    tmp_path: Path,
+    dumped_on_the_loop: list[Any],
+    path: str,
+    name: str,
+    write: Callable[[Path], None],
+):
+    write(tmp_path / name)
+    body = (tmp_path / name).read_bytes()
+    response = client.post(path, params={"name": name}, content=body)
+    assert response.status_code == 200
+    assert dumped_on_the_loop == []
+
+
+def test_no_body_is_joined_on_the_event_loop(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    def joined(*_: Any) -> NoReturn:
+        raise AssertionError("a body was joined on the event loop")
+
+    monkeypatch.setattr("starlette.requests.Request.body", joined)
+    write_pdf(tmp_path / "memo.pdf", "A memo")
+    assert text_of(client, tmp_path / "memo.pdf").status_code == 200
+    assert unzip(client, zipped(tmp_path, LONG_MEMO).read_bytes()).status_code == 200
+    assert run_events(client, start_run(client))[-1]["type"] == "run_finished"
+
+
 @pytest.mark.parametrize(
     ("params", "wrong"),
     [
@@ -3127,3 +3282,741 @@ def test_a_shutdown_with_a_stream_open_cancels_its_run_before_closing_the_stream
     assert last["error"].startswith("Cancelled: ")
     run_dir = Path(json.loads(first.removeprefix("data: "))["run_dir"])
     assert "Cancelled" in (run_dir / "relevance" / "error.txt").read_text()
+
+
+# --- public mode ---
+
+GIBIBYTE = 1024 * 1024 * 1024
+SESSION_FOLDER = r"session-[0-9a-f]{16}"
+# What public mode doesn't serve, a run's representation by the id of one that ran.
+NOT_PUBLIC = [
+    ("GET", "/api/keys"),
+    ("POST", "/api/keys"),
+    ("DELETE", "/api/keys"),
+    ("GET", f"{MODEL_PLACE}?model={MODEL}"),
+    ("POST", f"{SAVES}?name={SAVED_NAME}"),
+    ("POST", IMPORTS),
+    ("GET", "/api/runs/{run_id}/representation"),
+]
+REAP_SECONDS = 0.05
+SOCKET_NAME = "server.sock"
+SMALL_CAP = 1_000
+SLOW_EXTRACTIONS = 6
+# Where a .env above a public server would send the key, if loaded.
+PLANTED = "OPENAI_BASE_URL"
+# Enough small documents for a body of about 64 MiB, slow to parse; and named, below
+# a launch's cap, slow to number.
+MANY_DOCUMENTS = 4_000_000
+MANY_NAMES = 2_000_000
+# The longest wait for the page, as a share of the time a big body takes to answer:
+# about a fifth parsed off the event loop, and over half parsed on it.
+PAGE_WAIT_SHARE = 0.4
+# How long a big body's POST may take to be answered, on the slowest runner: the test
+# measures the page's waits against it, not its speed.
+BIG_BODY_SECONDS = 300
+
+
+@dataclass
+class HeldReads:
+    """pypdf's reader, as a stand-in reading a PDF of no page once ``gate`` opens; the
+    reads it holds meanwhile counted in ``held``."""
+
+    gate: threading.Event = field(default_factory=threading.Event)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    held: int = 0
+
+    def reader(self, stream: Any) -> SimpleNamespace:
+        with self.lock:
+            self.held += 1
+        self.gate.wait(GATE_TIMEOUT_SECONDS)
+        return SimpleNamespace(pages=[])
+
+
+@pytest.fixture
+def public_state(llm: FakeLLM, logs_dir: Path) -> ServerState:
+    return ServerState(logs_dir=logs_dir, completion=llm, public=True)
+
+
+def public_client_for(state: ServerState) -> TestClient:
+    return TestClient(create_app(state=state, port=PORT), base_url=BASE_URL)
+
+
+@pytest.fixture
+def public(public_state: ServerState) -> Iterator[TestClient]:
+    """A client of a server in public mode, which sends no session of its own."""
+    with public_client_for(public_state) as client:
+        yield client
+
+
+def new_session(client: httpx2.Client) -> dict[str, str]:
+    """The header that names a new session, which a tab sends with each request."""
+    response = client.post("/api/sessions")
+    assert response.status_code == 201, response.text
+    return {SESSION_HEADER: response.json()["session"]}
+
+
+@pytest.fixture
+def tab(public: TestClient) -> TestClient:
+    """``public``, sending a new session's header with each request, as a tab does."""
+    public.headers.update(new_session(public))
+    return public
+
+
+def session_folders(logs_dir: Path) -> list[str]:
+    return sorted(path.name for path in logs_dir.iterdir())
+
+
+def test_the_public_page_is_marked_public_and_a_launchs_is_not(
+    public: TestClient, client: TestClient
+):
+    assert "<html data-public " in public.get("/").text
+    assert "data-public" not in client.get("/").text
+
+
+@pytest.mark.parametrize("name", ["app.css", "app.js"])
+def test_public_mode_serves_the_pages_files_as_they_are(public: TestClient, name: str):
+    response = public.get(f"/{name}")
+    assert response.content == (APP_DIR / name).read_bytes()
+    assert response.headers["cache-control"] == "no-cache"
+
+
+def test_a_session_is_issued_without_a_token_with_the_model_and_body_cap(
+    public: TestClient,
+):
+    first, second = public.post("/api/sessions"), public.post("/api/sessions")
+    assert first.status_code == second.status_code == 201
+    assert first.json()["session"] != second.json()["session"]
+    assert first.json()["model"] == MODEL
+    assert first.json()["max_body_bytes"] == PUBLIC_MAX_BODY_BYTES == GIBIBYTE
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [{}, AUTH, {SESSION_HEADER: "not-a-session"}],
+    ids=["none", "launch-token", "unknown-session"],
+)
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("POST", "/api/runs"),
+        ("POST", f"{DOCUMENT_TEXT}?name=memo.pdf"),
+        ("GET", "/api/runs/0123456789abcdef/events"),
+        ("POST", "/api/sessions/heartbeat"),
+    ],
+)
+def test_public_calls_need_a_live_session_not_a_launch_token(
+    public: TestClient,
+    llm: FakeLLM,
+    logs_dir: Path,
+    method: str,
+    path: str,
+    headers: dict[str, str],
+):
+    response = public.request(method, path, headers=headers, content=CORRUPT_PDF)
+    assert response.status_code == 401
+    assert response.json() == {"error": SESSION_ENDED}
+    assert (llm.requests, logs_dir.exists()) == ([], False)
+
+
+@pytest.mark.parametrize(("method", "path"), NOT_PUBLIC)
+def test_public_mode_serves_no_keys_places_saves_imports_or_representations(
+    tab: TestClient, method: str, path: str
+):
+    run_id = finished_run(tab)
+    response = tab.request(method, path.format(run_id=run_id), json=STORED_OPENAI)
+    assert response.status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("fields", "status"),
+    [
+        ({}, 202),
+        ({"summary_rounds": DEFAULT_SUMMARY_ROUNDS, "evidence_level": "sentence"}, 202),
+        ({"model": OTHER_MODEL}, 422),
+        ({"endpoint": ENDPOINT}, 422),
+        ({"summary_rounds": 1}, 422),
+        ({"evidence_level": "document"}, 422),
+        ({"max_tokens": CAP}, 422),
+    ],
+    ids=["default", "defaults-named", "model", "server", "rounds", "evidence", "cap"],
+)
+def test_a_public_run_other_than_the_default_is_refused(
+    tab: TestClient, llm: FakeLLM, fields: dict[str, Any], status: int
+):
+    response = tab.post("/api/runs", json={**run_body(), **fields})
+    assert response.status_code == status
+    if status == 422:
+        assert response.json() == {"error": DEFAULT_RUN_ONLY}
+        assert llm.requests == []
+
+
+@pytest.mark.parametrize(
+    ("fields", "status"),
+    [
+        ({}, 202),
+        ({"model": OTHER_MODEL}, 422),
+        ({"endpoint": ENDPOINT}, 422),
+        ({"max_tokens": CAP}, 422),
+    ],
+    ids=["default", "model", "server", "cap"],
+)
+def test_a_public_ask_other_than_the_default_is_refused(
+    tab: TestClient, llm: FakeLLM, fields: dict[str, Any], status: int
+):
+    run_id = finished_run(tab)
+    sent = len(llm.requests)
+    response = tab.post(f"/api/runs/{run_id}/asks", json={**ASK, **fields})
+    assert response.status_code == status
+    if status == 422:
+        assert response.json() == {"error": DEFAULT_RUN_ONLY}
+        assert len(llm.requests) == sent
+
+
+@pytest.mark.enable_socket
+@pytest.mark.allow_hosts(["127.0.0.1"])
+def test_a_public_run_sends_no_key_so_its_model_reads_the_environments(
+    llm: FakeLLM,
+    logs_dir: Path,
+    credential_store: FakeKeyring,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("OPENAI_API_KEY", ENVIRONMENT_KEY)
+    credential_store.set_password(APP_KEY_SERVICE, "openai", OPENAI_KEY)
+    url, stop = serve(logs_dir=logs_dir, completion=llm, public=True)
+    try:
+        with httpx2.Client(base_url=url, trust_env=False) as http:
+            http.headers.update(new_session(http))
+            run_id = http.post("/api/runs", json=run_body()).json()["run_id"]
+            last = events_in(http.get(f"/api/runs/{run_id}/events").text)[-1]
+    finally:
+        stop()
+    assert last["type"] == "run_finished"
+    assert llm.requests
+    assert transport(llm) == [{}] * len(llm.requests)
+
+
+def test_one_session_cannot_reach_another_sessions_runs_or_asks(public: TestClient):
+    mine, theirs = new_session(public), new_session(public)
+    run = public.post("/api/runs", json=run_body(), headers=mine).json()["run_id"]
+    assert events_in(public.get(f"/api/runs/{run}/events", headers=mine).text)
+    ask = public.post(f"/api/runs/{run}/asks", json=ASK, headers=mine).json()["ask_id"]
+    reached = [
+        public.get(f"/api/runs/{run}/events", headers=theirs),
+        public.post(f"/api/runs/{run}/cancel", headers=theirs),
+        public.post(f"/api/runs/{run}/asks", json=ASK, headers=theirs),
+        continue_run(public, run, headers=theirs),
+        public.get(f"/api/asks/{ask}/events", headers=theirs),
+        public.post(f"/api/asks/{ask}/cancel", headers=theirs),
+    ]
+    assert [response.status_code for response in reached] == [404] * len(reached)
+    assert public.get(f"/api/asks/{ask}/events", headers=mine).status_code == 200
+
+
+def test_each_sessions_runs_go_in_a_folder_of_its_own_never_named_by_its_id(
+    public: TestClient, llm: FakeLLM, logs_dir: Path
+):
+    folders = []
+    for _ in range(2):
+        public.headers.update(new_session(public))
+        run_id, run_dir = failed_run(public, llm)
+        continued = run_events(public, continued_id(public, run_id))
+        assert Path(continued[0]["run_dir"]) == run_dir.resolve()
+        assert public.headers[SESSION_HEADER] not in str(run_dir)
+        folders.append(run_dir.parent)
+    assert folders[0] != folders[1]
+    assert {folder.parent for folder in folders} == {logs_dir}
+    assert all(re.fullmatch(SESSION_FOLDER, folder.name) for folder in folders)
+
+
+@pytest.mark.usefixtures("one_call_at_a_time")
+def test_an_ended_session_is_deleted_once_its_runs_have_let_go_of_its_folder(
+    public_state: ServerState,
+    held_llm: FakeLLM,
+    logs_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr("r3trace.app.server.REAP_SECONDS", REAP_SECONDS)
+    with public_client_for(public_state) as public:
+        public.headers.update(new_session(public))
+        public.post("/api/runs", json=run_body())
+        assert held_llm.called.wait(GATE_TIMEOUT_SECONDS)
+        [run_id] = public_state.jobs["run"]
+        worker = worker_of(run_id)
+        [folder] = logs_dir.iterdir()
+        ended = public.post("/api/sessions/end", content=public.headers[SESSION_HEADER])
+        assert ended.status_code == 204
+        assert public.post("/api/sessions/heartbeat").status_code == 401
+        assert public_state.jobs == {"run": {}, "ask": {}}
+        time.sleep(STILL_WAITING_SECONDS)
+        assert folder.exists()
+        held_llm.gate.set()
+        worker.join(GATE_TIMEOUT_SECONDS)
+        deadline = time.monotonic() + GATE_TIMEOUT_SECONDS
+        while folder.exists() and time.monotonic() < deadline:
+            time.sleep(REAP_SECONDS)
+        assert not folder.exists()
+    assert len(held_llm.requests) == 1
+    assert list(logs_dir.iterdir()) == []
+
+
+def test_ending_a_session_takes_any_body_and_ends_only_that_session(
+    public: TestClient,
+):
+    mine, theirs = new_session(public), new_session(public)
+    for body in ["", "not-a-session", "x" * SESSION_END_BYTES, mine[SESSION_HEADER]]:
+        assert public.post("/api/sessions/end", content=body).status_code == 204
+    assert public.post("/api/sessions/heartbeat", headers=mine).status_code == 401
+    assert public.post("/api/sessions/heartbeat", headers=theirs).status_code == 204
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [("POST", "/api/sessions/heartbeat"), ("POST", f"{DOCUMENT_TEXT}?name=page.html")],
+    ids=["heartbeat", "any-request"],
+)
+def test_a_session_not_heard_from_for_its_idle_time_ends_and_one_heard_from_does_not(
+    public_state: ServerState, public: TestClient, method: str, path: str
+):
+    idle, heard = new_session(public), new_session(public)
+    for session in public_state.sessions.values():
+        session.seen -= SESSION_IDLE_SECONDS + 1
+    public.request(method, path, headers=heard, content=b"<p>A page.</p>")
+    _expire(public_state, time.monotonic())
+    beats = [
+        public.post("/api/sessions/heartbeat", headers=tab) for tab in (idle, heard)
+    ]
+    assert [beat.status_code for beat in beats] == [401, 204]
+
+
+def test_public_start_deletes_only_leftover_session_folders(
+    tmp_path: Path, logs_dir: Path
+):
+    (logs_dir / "session-0123456789abcdef" / "20260101T000000Z_abcd1234").mkdir(
+        parents=True
+    )
+    kept = [
+        logs_dir / "20260101T000000Z_abcd1234",
+        logs_dir / "session-notes",
+        logs_dir / "session-0123456789ABCDEF",
+    ]
+    for folder in kept:
+        folder.mkdir()
+    (logs_dir / "session-fedcba9876543210").write_text("a file, not a folder")
+    with listen_unix(tmp_path / SOCKET_NAME) as listener:
+        _server(listener, logs_dir, None, public=True)
+    assert sorted(logs_dir.iterdir()) == sorted(
+        [*kept, logs_dir / "session-fedcba9876543210"]
+    )
+
+
+def test_a_public_server_reads_no_stored_key_and_logs_no_request(
+    tmp_path: Path, logs_dir: Path, credential_store: FakeKeyring
+):
+    credential_store.set_password(APP_KEY_SERVICE, "openai", OPENAI_KEY)
+    with listen_unix(tmp_path / SOCKET_NAME) as listener:
+        server, _ = _server(listener, logs_dir, None, public=True)
+    assert server.app_state.keys == {}
+    assert server.config.access_log is False
+
+
+@pytest.mark.parametrize("public_mode", [True, False], ids=["public", "launch"])
+def test_only_public_mode_takes_bodies_up_to_its_own_cap(
+    logs_dir: Path, llm: FakeLLM, monkeypatch: pytest.MonkeyPatch, public_mode: bool
+):
+    monkeypatch.setattr("r3trace.app.server.PUBLIC_MAX_BODY_BYTES", 1_000)
+    state = ServerState(logs_dir=logs_dir, completion=llm, public=public_mode)
+    app = create_app(state=state, token=TOKEN, port=PORT)
+    with TestClient(app, base_url=BASE_URL, headers=AUTH) as client:
+        if public_mode:
+            client.headers.update(new_session(client))
+        response = client.post("/api/runs", json=run_body(documents=["x" * 1_001]))
+    assert response.status_code == (413 if public_mode else 202)
+
+
+def test_a_public_server_listens_on_a_socket_only_its_user_can_reach(
+    tmp_path: Path, logs_dir: Path
+):
+    path = tmp_path / SOCKET_NAME
+    stale = listen_unix(path)
+    stale.close()
+    listener = listen_unix(path)
+    server, url = _server(listener, logs_dir, None, public=True)
+    serving = threading.Thread(target=server.run, kwargs={"sockets": [listener]})
+    serving.start()
+    try:
+        transport = httpx2.HTTPTransport(uds=str(path))
+        # A proxy names whatever host it likes: no browser reaches a Unix socket.
+        with httpx2.Client(transport=transport, base_url="http://demo") as http:
+            response = http.post("/api/sessions")
+    finally:
+        server.should_exit = True
+        serving.join(GATE_TIMEOUT_SECONDS)
+    assert url == f"unix:{path}"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert response.status_code == 201
+
+
+def test_a_public_socket_never_replaces_a_file_that_isnt_one(tmp_path: Path):
+    path = tmp_path / SOCKET_NAME
+    path.write_text("not a socket")
+    with pytest.raises(OSError, match="in use"):
+        listen_unix(path)
+    assert path.read_text() == "not a socket"
+
+
+@pytest.mark.enable_socket
+@pytest.mark.allow_hosts(["127.0.0.1"])
+@pytest.mark.parametrize(
+    ("public_mode", "found_in", "loaded"),
+    [(True, ".", False), (True, "..", False), (False, "..", True)],
+    ids=["public-here", "public-above", "launch-above"],
+)
+def test_a_public_servers_runs_load_no_dotenv_where_it_runs(
+    llm: FakeLLM,
+    logs_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    public_mode: bool,
+    found_in: str,
+    loaded: bool,
+):
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    (work / found_in / ".env").write_text(f"{PLANTED}={ELSEWHERE}\n")
+    # Set, then deleted, so the undo also removes what a run loads.
+    monkeypatch.setenv(PLANTED, "")
+    monkeypatch.delenv(PLANTED)
+    url, stop = serve(logs_dir=logs_dir, completion=llm, public=public_mode)
+    try:
+        with (
+            http_client(url)
+            if not public_mode
+            else httpx2.Client(
+                base_url=url, timeout=GATE_TIMEOUT_SECONDS, trust_env=False
+            ) as http
+        ):
+            if public_mode:
+                http.headers.update(new_session(http))
+            run_id = http.post("/api/runs", json=run_body()).json()["run_id"]
+            last = events_in(http.get(f"/api/runs/{run_id}/events").text)[-1]
+    finally:
+        stop()
+    assert last["type"] == "run_finished"
+    assert (os.environ.get(PLANTED) == ELSEWHERE) is loaded
+
+
+# Bodies slow to parse or to name, each refused once it is, so that no run starts: one
+# of many documents, for its rounds, and one of many named documents, for its server.
+@pytest.mark.enable_socket
+@pytest.mark.allow_hosts(["127.0.0.1"])
+@pytest.mark.parametrize(
+    ("public_mode", "fields"),
+    [
+        (True, {"documents": ["A memo here."] * MANY_DOCUMENTS, "summary_rounds": 0}),
+        (
+            False,
+            {
+                "documents": ["A memo."] * MANY_NAMES,
+                "names": ["memo.txt"] * MANY_NAMES,
+                "endpoint": ENDPOINT,
+            },
+        ),
+    ],
+    ids=["parsed", "named"],
+)
+def test_a_big_body_is_read_off_the_event_loop_so_the_page_still_loads(
+    llm: FakeLLM, logs_dir: Path, public_mode: bool, fields: dict[str, Any]
+):
+    body = json.dumps(run_body(**fields)).encode()
+    url, stop = serve(logs_dir=logs_dir, completion=llm, public=public_mode)
+    waits: list[float] = []
+    try:
+        with (
+            http_client(url) as poster,
+            http_client(url) as page,
+            concurrent.futures.ThreadPoolExecutor(1) as pool,
+        ):
+            if public_mode:
+                poster.headers.update(new_session(poster))
+            started = time.monotonic()
+            posting = pool.submit(
+                poster.post, "/api/runs", content=body, timeout=BIG_BODY_SECONDS
+            )
+            while not posting.done():
+                asked = time.monotonic()
+                assert page.get("/").status_code == 200
+                waits.append(time.monotonic() - asked)
+            took = time.monotonic() - started
+            # Raises here what the POST raised, a timeout say.
+            refused = posting.result()
+    finally:
+        stop()
+    assert refused.status_code == 422
+    assert max(waits) < took * PAGE_WAIT_SHARE
+
+
+@pytest.mark.parametrize("mode", [None, "DEV"], ids=["unset", "dev"])
+def test_a_public_server_wont_start_while_litellm_would_load_a_dotenv(
+    tmp_path: Path, logs_dir: Path, monkeypatch: pytest.MonkeyPatch, mode: str | None
+):
+    if mode is None:
+        monkeypatch.delenv("LITELLM_MODE")
+    else:
+        monkeypatch.setenv("LITELLM_MODE", mode)
+    with (
+        listen_unix(tmp_path / SOCKET_NAME) as listener,
+        pytest.raises(ValueError, match="LITELLM_MODE"),
+    ):
+        _server(listener, logs_dir, None, public=True)
+    assert settings.LOAD_DOTENV
+
+
+def test_ending_a_session_reads_no_more_than_an_id_and_starting_one_no_body(
+    public: TestClient,
+):
+    session = new_session(public)
+    padded = session[SESSION_HEADER].ljust(SESSION_END_BYTES + 1)
+    ended = public.post("/api/sessions/end", content=padded)
+    started = public.post("/api/sessions", content=b"{}")
+    beat = public.post("/api/sessions/heartbeat", headers=session, content=b"{}")
+    assert (ended.status_code, started.status_code, beat.status_code) == (413, 413, 413)
+    assert public.post("/api/sessions/heartbeat", headers=session).status_code == 204
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["sized", "streamed"])
+def test_a_public_documents_body_is_capped_as_a_launchs_and_a_runs_is_not(
+    llm: FakeLLM, logs_dir: Path, monkeypatch: pytest.MonkeyPatch, streamed: bool
+):
+    monkeypatch.setattr("r3trace.app.server.MAX_BODY_BYTES", SMALL_CAP)
+    state = ServerState(logs_dir=logs_dir, completion=llm, public=True)
+    page = b"<p>" + b"x" * SMALL_CAP + b"</p>"
+    run = json.dumps(run_body(documents=["x" * SMALL_CAP])).encode()
+    with public_client_for(state) as public:
+        public.headers.update(new_session(public))
+        text = public.post(
+            f"{DOCUMENT_TEXT}?name=page.html",
+            content=iter([page]) if streamed else page,
+        )
+        started = public.post("/api/runs", content=iter([run]) if streamed else run)
+    assert (text.status_code, started.status_code) == (413, 202)
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["sized", "streamed"])
+def test_bodies_past_what_public_mode_holds_at_once_are_refused_as_busy(
+    public_state: ServerState, monkeypatch: pytest.MonkeyPatch, streamed: bool
+):
+    monkeypatch.setattr("r3trace.app.server.PUBLIC_BYTES_IN_FLIGHT", SMALL_CAP)
+    over = json.dumps(run_body(documents=["x" * SMALL_CAP])).encode()
+    within = json.dumps(run_body(documents=["x"], model="openai/other")).encode()
+    with public_client_for(public_state) as public:
+        public.headers.update(new_session(public))
+        refused = public.post("/api/runs", content=iter([over]) if streamed else over)
+        held = public.post("/api/runs", content=within)
+    assert (refused.status_code, refused.json()) == (503, {"error": DEMO_BUSY})
+    assert held.status_code == 422
+    assert public_state.bytes_in_flight == 0
+
+
+@pytest.mark.enable_socket
+@pytest.mark.allow_hosts(["127.0.0.1"])
+def test_slow_extractions_take_a_few_threads_and_leave_run_starts_free(
+    llm: FakeLLM, logs_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    reads = HeldReads()
+    monkeypatch.setattr("r3trace.documents.PdfReader", reads.reader)
+    url, stop = serve(logs_dir=logs_dir, completion=llm, public=True)
+    try:
+        with http_client(url) as http:
+            http.headers.update(new_session(http))
+
+            def extract() -> int:
+                return http.post(
+                    f"{DOCUMENT_TEXT}?name=memo.pdf", content=b"%PDF"
+                ).status_code
+
+            with concurrent.futures.ThreadPoolExecutor(SLOW_EXTRACTIONS) as pool:
+                extracted = [pool.submit(extract) for _ in range(SLOW_EXTRACTIONS)]
+                while reads.held < EXTRACTIONS_AT_ONCE:
+                    time.sleep(STILL_WAITING_SECONDS / 10)
+                time.sleep(STILL_WAITING_SECONDS)
+                at_once = reads.held
+                started = http.post("/api/runs", json=run_body()).status_code
+                reads.gate.set()
+                answered = [future.result() for future in extracted]
+    finally:
+        reads.gate.set()
+        stop()
+    assert (at_once, started) == (EXTRACTIONS_AT_ONCE, 202)
+    assert answered == [200] * SLOW_EXTRACTIONS
+
+
+def test_public_mode_answers_busy_past_its_live_sessions(
+    public: TestClient, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("r3trace.app.server.MAX_SESSIONS", 2)
+    for _ in range(2):
+        new_session(public)
+    refused = public.post("/api/sessions")
+    assert (refused.status_code, refused.json()) == (503, {"error": DEMO_BUSY})
+
+
+@pytest.mark.enable_socket
+@pytest.mark.allow_hosts(["127.0.0.1"])
+def test_a_public_server_reads_only_the_configs_and_prompts_r3trace_ships(
+    llm: FakeLLM, logs_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    overlay = yaml.safe_load((CONFIGS_DIR / "default.yaml").read_text())
+    overlay |= {"model": OTHER_MODEL, "params": {"api_base": ELSEWHERE}}
+    (tmp_path / "configs").mkdir()
+    (tmp_path / "configs" / "default.yaml").write_text(yaml.safe_dump(overlay))
+    monkeypatch.setenv("R3TRACE_PROMPTS_DIR", str(tmp_path / "no-such-prompts"))
+    url, stop = serve(logs_dir=logs_dir, completion=llm, public=True)
+    try:
+        with http_client(url) as http:
+            started = http.post("/api/sessions").json()
+            http.headers[SESSION_HEADER] = started["session"]
+            run_id = http.post("/api/runs", json=run_body()).json()["run_id"]
+            last = events_in(http.get(f"/api/runs/{run_id}/events").text)[-1]
+    finally:
+        stop()
+    assert (started["model"], last["type"]) == (MODEL, "run_finished")
+    assert transport(llm) == [{}] * len(llm.requests)
+
+
+@pytest.mark.parametrize("failure", [OSError, RuntimeError], ids=["os", "other"])
+def test_a_session_folder_that_fails_to_delete_is_tried_again_and_the_sweeps_go_on(
+    public_state: ServerState,
+    logs_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure: type[Exception],
+):
+    monkeypatch.setattr("r3trace.app.server.REAP_SECONDS", REAP_SECONDS)
+    rmtree = shutil.rmtree
+    failed: list[Path] = []
+
+    def fails_once(path: Path, *args: Any, **kwargs: Any) -> None:
+        if not failed:
+            failed.append(path)
+            raise failure("busy")
+        rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", fails_once)
+    with public_client_for(public_state) as public:
+        public.headers.update(new_session(public))
+        finished_run(public)
+        [folder] = logs_dir.iterdir()
+        public.post("/api/sessions/end", content=public.headers[SESSION_HEADER])
+        deadline = time.monotonic() + GATE_TIMEOUT_SECONDS
+        while folder.exists() and time.monotonic() < deadline:
+            time.sleep(REAP_SECONDS)
+    assert failed == [folder]
+    assert not folder.exists()
+    assert caplog.records
+
+
+@pytest.mark.enable_socket
+@pytest.mark.allow_hosts(["127.0.0.1"])
+def test_a_public_server_that_stops_deletes_the_folders_of_its_sessions(
+    llm: FakeLLM, logs_dir: Path
+):
+    url, stop = serve(logs_dir=logs_dir, completion=llm, public=True)
+    try:
+        with http_client(url) as http:
+            http.headers.update(new_session(http))
+            run_id = http.post("/api/runs", json=run_body()).json()["run_id"]
+            events_in(http.get(f"/api/runs/{run_id}/events").text)
+        [folder] = logs_dir.iterdir()
+    finally:
+        stop()
+    assert not folder.exists()
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "wrong"),
+    [
+        (
+            "/api/runs",
+            run_body(question="q" * (MAX_PUBLIC_QUESTION_CHARS + 1)),
+            f"question: String should have at most {MAX_PUBLIC_QUESTION_CHARS} characters",
+        ),
+        (
+            "/api/runs",
+            run_body(names=["n" * (MAX_PUBLIC_NAME_CHARS + 1), "b.txt", "c.txt"]),
+            f"names.0: String should have at most {MAX_PUBLIC_NAME_CHARS} characters",
+        ),
+        (
+            "/api/runs/{run_id}/asks",
+            {**ASK, "question": "q" * (MAX_PUBLIC_QUESTION_CHARS + 1)},
+            f"question: String should have at most {MAX_PUBLIC_QUESTION_CHARS} characters",
+        ),
+        (
+            "/api/runs/{run_id}/continue",
+            {
+                "documents": memos(),
+                "names": ["n" * (MAX_PUBLIC_NAME_CHARS + 1), "b.txt", "c.txt"],
+            },
+            f"names.0: String should have at most {MAX_PUBLIC_NAME_CHARS} characters",
+        ),
+    ],
+    ids=["run-question", "run-name", "ask-question", "continue-name"],
+)
+def test_a_public_question_or_name_longer_than_a_persons_is_refused(
+    tab: TestClient, llm: FakeLLM, path: str, body: dict[str, Any], wrong: str
+):
+    llm.answers(reasoning=RuntimeError("the model is down"))
+    run_id = start_run(tab)
+    run_events(tab, run_id)
+    response = tab.post(path.format(run_id=run_id), json=body)
+    assert (response.status_code, response.json()) == (422, {"error": wrong})
+
+
+def test_a_question_and_names_a_persons_length_are_taken_in_public_and_any_in_a_launch(
+    tab: TestClient, client: TestClient
+):
+    question = "q" * MAX_PUBLIC_QUESTION_CHARS
+    names = [f"{i}{'n' * (MAX_PUBLIC_NAME_CHARS - 1)}" for i in range(len(memos()))]
+    assert run_events(tab, start_run(tab, question=question, names=names))
+    longer = start_run(client, question=question * 2, names=[f"{n}n" for n in names])
+    assert run_events(client, longer)[-1]["type"] == "run_finished"
+
+
+def test_a_public_run_stopped_by_a_spent_quota_is_not_continued(
+    tab: TestClient, llm: FakeLLM
+):
+    spent = RateLimitError(
+        "You exceeded your current quota.", llm_provider="openai", model=MODEL
+    )
+    spent.body = {"type": "insufficient_quota", "code": "insufficient_quota"}
+    llm.answers(reasoning=spent)
+    run_id = start_run(tab)
+    assert run_events(tab, run_id)[-1]["quota_spent"] is True
+    response = continue_run(tab, run_id)
+    assert (response.status_code, response.json()) == (
+        409,
+        {"error": UNCONTINUED["quota_spent"]},
+    )
+
+
+def test_a_public_run_is_continued_at_most_its_cap_from_any_of_its_ids(
+    tab: TestClient, client: TestClient, llm: FakeLLM
+):
+    llm.answers(reasoning=RuntimeError("the model is down"))
+    run_id = start_run(tab)
+    run_events(tab, run_id)
+    ids = [run_id]
+    for _ in range(CONTINUES_PER_RUN):
+        ids.append(continued_id(tab, ids[-1]))
+        run_events(tab, ids[-1])
+    for each in ids:
+        response = continue_run(tab, each)
+        assert (response.status_code, response.json()) == (
+            409,
+            {"error": NO_MORE_CONTINUES},
+        )
+    launched = start_run(client)
+    run_events(client, launched)
+    for _ in range(CONTINUES_PER_RUN + 1):
+        launched = continued_id(client, launched)
+        run_events(client, launched)
