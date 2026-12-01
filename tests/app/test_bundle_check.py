@@ -18,6 +18,7 @@ from tests.app.bundle_check import (
     encrypted_pdf_text,
     loads,
     no_downloads,
+    no_launchers,
     pinned,
     round_trip,
     unlike_sparkles_docs,
@@ -165,11 +166,20 @@ def test_credential_store_exits_on_a_store_that_is_not_the_systems():
 
 CL100K = "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
 CL100K_SHA256 = "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7"
+CRLF, LF = b"\r\n", b"\n"
 
 
-def test_a_tiktoken_copy_with_crlf_line_ends_as_litellms_windows_wheel_has_stops_the_check(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+@pytest.fixture
+def tiktoken_copies(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """An empty folder that tiktoken reads its copies from. After the test tiktoken
+    downloads as before: ``no_downloads`` replaces its ``read_file``."""
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(tiktoken.load, "read_file", tiktoken.load.read_file)
+    return tmp_path
+
+
+def copy_cl100k(copies: Path, line_end: bytes) -> None:
+    """Give ``copies`` litellm's copy of cl100k_base, each line ending in ``line_end``."""
     # tiktoken keeps a file by the SHA-1 of its URL, as litellm's copies are named.
     name = hashlib.sha1(CL100K.encode()).hexdigest()
     spec = importlib.util.find_spec("litellm")
@@ -177,14 +187,27 @@ def test_a_tiktoken_copy_with_crlf_line_ends_as_litellms_windows_wheel_has_stops
     litellms = Path(
         spec.submodule_search_locations[0], "litellm_core_utils", "tokenizers"
     )
-    # LF, as on PyPI but in litellm's Windows wheel, then as there.
-    lf = (litellms / name).read_bytes().replace(b"\r\n", b"\n")
-    (tmp_path / name).write_bytes(lf.replace(b"\n", b"\r\n"))
-    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(tmp_path))
-    monkeypatch.setattr(tiktoken.load, "read_file", tiktoken.load.read_file)
+    # LF, as on PyPI but in litellm's Windows wheel.
+    lf = (litellms / name).read_bytes().replace(CRLF, LF)
+    (copies / name).write_bytes(lf.replace(LF, line_end))
+
+
+def test_a_tiktoken_copy_with_crlf_line_ends_as_litellms_windows_wheel_has_stops_the_check(
+    tiktoken_copies: Path,
+):
+    copy_cl100k(tiktoken_copies, CRLF)
     no_downloads()
     with pytest.raises(SystemExit, match=f"would download {CL100K}"):
         tiktoken.load.read_file_cached(CL100K, CL100K_SHA256)
+
+
+def test_a_tiktoken_copy_with_lf_line_ends_is_read_with_no_download(
+    tiktoken_copies: Path,
+):
+    copy_cl100k(tiktoken_copies, LF)
+    no_downloads()
+    read = tiktoken.load.read_file_cached(CL100K, CL100K_SHA256)
+    assert hashlib.sha256(read).hexdigest() == CL100K_SHA256
 
 
 def test_round_trip_saves_reads_back_and_deletes_a_throwaway_item():
@@ -233,6 +256,24 @@ def test_loads_imports_a_python_extension_but_only_loads_a_plain_library(
     extension = "pydantic_core._pydantic_core"
     with pytest.raises(SystemExit, match=f"{extension} is imported from"):
         loads(extension, origin(extension), tmp_path)
+
+
+def test_no_launchers_exits_on_a_launcher_pip_wrote_for_a_console_script(
+    tmp_path: Path,
+):
+    launcher = Path("bin", "uvicorn.exe")
+    (tmp_path / launcher).parent.mkdir()
+    (tmp_path / launcher).touch()
+    with pytest.raises(SystemExit, match=re.escape(str(launcher))):
+        no_launchers(tmp_path)
+
+
+def test_no_launchers_passes_packages_whose_compiled_files_are_modules_and_libraries(
+    tmp_path: Path,
+):
+    (tmp_path / "_speedups.cp314-win_amd64.pyd").touch()
+    (tmp_path / "ClrLoader.dll").touch()
+    no_launchers(tmp_path)
 
 
 FEED = (

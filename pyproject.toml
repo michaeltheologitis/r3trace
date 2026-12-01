@@ -86,8 +86,8 @@ dev = [
 mac-app = ["toga-cocoa>=0.5.7,<0.6; sys_platform == 'darwin'"]
 # Toga's Windows backend, which the Windows app bundles, in the group for the same reason.
 windows-app = ["toga-winforms>=0.5.7,<0.6; sys_platform == 'win32'"]
-# [build-system]'s backend, locked so that the Mac app's build of this project uses
-# uv.lock's version and files. If the two ranges part, that build fails in pip.
+# [build-system]'s backend, locked so that the desktop apps' builds of this project use
+# uv.lock's version and files. If the two ranges part, those builds fail in pip.
 build-backend = ["uv_build>=0.9.17,<0.10.0"]
 
 [project.scripts]
@@ -120,7 +120,8 @@ icon = "icons/r3trace"
 # directory is exempt from.
 sources = ["src/r3trace"]
 requires = [".[app]"]
-# Only the wheels that mac-app.yml downloads to build/wheels, by uv.lock's hashes.
+# Only the wheels that mac-app.yml or windows-app.yml downloads to build/wheels, by
+# uv.lock's hashes.
 requirement_installer_args = ["--no-index", "--find-links", "./build/wheels"]
 
 [tool.briefcase.app.r3trace.macOS]
@@ -149,6 +150,10 @@ requires = ["toga-winforms"]
 guid = "2cbb7565-fbc8-53b0-87ed-2ae36d28f75d"
 # For the user alone, under %LOCALAPPDATA%\Programs: no administrator's approval.
 system_installer = false
+# Out of Briefcase's bundle, build/r3trace/windows/app, which the path is relative to:
+# the launchers pip writes for the packages' console scripts (uvicorn.exe,
+# litellm.exe, ...). Each starts the build machine's Python, so none runs once installed.
+cleanup_paths = ["src/app_packages/bin"]
 
 [tool.ruff]
 extend-exclude = ["src/r3trace/runtime/python_executor.py"]

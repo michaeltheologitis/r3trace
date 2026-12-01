@@ -4,9 +4,12 @@
         tests/app/bundle_check.py APP CONSTRAINTS BUILD_CONSTRAINTS
 
 or the Windows app's folder as installed, APP, for .github/workflows/windows-app.yml,
-with a Python of the app's version, since the app has no python.exe; there its code
-and packages are in APP itself, its compiled files are .pyd, and its store is Windows'
-Credential Manager, and nothing past the server's stop is checked.
+with the runner's Python of the app's version, since the app has no python.exe: there
+it checks the app's files and packages, loaded by that Python, not the app's own
+interpreter, which only that workflow's window steps run. There its code and packages
+are in APP itself, its compiled files are .pyd, its packages must hold none of pip's
+launchers (``no_launchers``), its store is Windows' Credential Manager, and nothing
+past the server's stop is checked.
 
 It puts the app's code and packages on the path as the app's launcher does, and checks
 that the packages there but the project are exactly the ones CONSTRAINTS, the build's
@@ -81,10 +84,12 @@ BUNDLED = (
 COMPILED = "*.pyd" if WINDOWS else "*.so"
 STORE = "Credential Manager" if WINDOWS else "the Keychain"
 # What litellm counts tokens with, from its own copies: tiktoken checks each by hash.
-ENCODINGS = ("cl100k_base", "o200k_base")
+ENCODINGS = ("cl100k_base", "o200k_base", "p50k_base")
 # On Windows pycryptodome gives each of its plain libraries a PyInit that returns NULL,
 # so those are loaded, not imported.
 WINDOWS_PLAIN_LIBRARIES = ("Crypto.",)
+# No package of the Windows app ships one: pip writes one for each console script.
+LAUNCHERS = "*.exe"
 TIMEOUT_SECONDS = 10
 KEYCHAIN_SECONDS = 30
 # Not the app's service, so that the check never touches a key the app saved.
@@ -128,6 +133,16 @@ def loads(name: str, path: Path, resources: Path) -> None:
     plain = sys.platform == "win32" and name.startswith(WINDOWS_PLAIN_LIBRARIES)
     if hasattr(library, f"PyInit_{name.rpartition('.')[2]}") and not plain:
         imported(name, resources)
+
+
+def no_launchers(packages: Path) -> None:
+    """Stop on a launcher pip wrote under ``packages`` for a console script: it
+    starts the build machine's Python, so in an installed app it can't run, and a
+    signed build would sign it as the app's."""
+    found = sorted(packages.rglob(LAUNCHERS))
+    if found:
+        names = ", ".join(str(path.relative_to(packages)) for path in found)
+        sys.exit(f"pip's launchers are in the app's packages: {names}")
 
 
 def locked(constraints: Path) -> "dict[str, SpecifierSet]":
@@ -355,6 +370,9 @@ def main(app: Path, constraints: Path, build_constraints: Path) -> None:
     for name, path in modules.items():
         loads(name, path, resources)
     print(f"{len(modules)} compiled files under app_packages: each loads or imports")
+    if WINDOWS:
+        no_launchers(packages)
+        print("no .exe under app_packages: none of pip's launchers")
     # Where litellm points tiktoken at its copies, as its count of tokens does.
     import litellm.litellm_core_utils.default_encoding  # noqa: F401
     import tiktoken
