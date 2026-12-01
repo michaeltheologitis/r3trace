@@ -226,6 +226,31 @@ const CUT_AFTER_EVENTS = 3;
 const STREAM_CUT_MS = 500;
 const STALL_MS = 10_000;
 const UNAVAILABLE_LOG = 'Failed to load resource: the server responded with a status of 503';
+const TOO_BIG = "That's more than R3Trace takes at once: send fewer or smaller files.";
+const TOO_BIG_LOG = 'Failed to load resource: the server responded with a status of 413';
+// Public mode's, in which fake_server.py serves the page as the live demo does.
+const PUBLIC_OPTION = '--public';
+// fake_server.py's PUBLIC_MODEL, as the demo names it.
+const PUBLIC_MODEL = 'gpt-6.1-terra';
+const PUBLIC_DONE = /^● done · gpt-6\.1-terra · [\d,]+ tokens · \$[\d.]+$/;
+const PUBLIC_NOTE = `demo · ${PUBLIC_MODEL} on our OpenAI key · your files go to OpenAI and are deleted from here when this tab closes · get R3Trace`;
+const DEMO_UNREACHABLE = "● the demo can't be reached right now: try again in a minute";
+const README_URL = 'https://github.com/michaeltheologitis/r3trace#readme';
+const SESSION_HEADER = 'x-r3trace-session';
+const SESSION_ENDED = 'This demo session ended and its files were deleted: reload the page to start again.';
+const OUT_OF_BUDGET_MARKER = '(the demo is out of budget)';
+const OUT_OF_BUDGET = 'The demo is out of budget for now: come back later, or get R3Trace to run it on your own key.';
+// What the demo never asks for: keys, model places, saves, imports and representations.
+const NOT_PUBLIC = /^\/api\/(keys|models\/place|saves|imports)|\/representation$/;
+const HEARTBEAT_MS = 30_000;
+const SESSION_FOLDER = /^session-[0-9a-f]{16}$/;
+// Past fake_server.py's sweep of ended sessions, every 15 s.
+const REAPED_MS = 25_000;
+// Below the sample memos' run body.
+const OVER_CAP_BYTES = 1_000;
+const POLL_MS = 200;
+// A saved tab's file, which the demo reads as the web page it is.
+const SAVED_TAB_PAGE = ['saved-tab.html', '<h1>A memo saved as a tab.</h1>\n<script type="application/json" id="r3con-tab">{}</script>\n'];
 // What fake_server.py's model does: the markers it obeys, its answer, and what it cites.
 const FAILS = '(the model is down)';
 const HANGS = '(the model hangs)';
@@ -10636,12 +10661,227 @@ async function liveClaimsFailed(url) {
   });
 }
 
+// A body over the server's cap, which r3trace app, or Apache in front of the live demo, answers 413 in plain text.
+async function tooBigRun(area, url) {
+  const before = (page) => page.route('**/api/runs', (route) => route.fulfill({ status: 413, contentType: 'text/plain', body: 'Request Entity Too Large' }));
+  await withPage(area, { url, sample: false, memos: true, before, expectedErrors: [TOO_BIG_LOG] }, async (page) => {
+    await page.click('#run-btn');
+    const said = await becomes(page, lastTurnSays, [TOO_BIG]);
+    check(area, 'a run too big for the server says so plainly: send fewer or smaller files', said, (await page.evaluate(logOf)).after.join(' | '));
+  });
+}
+
+// ---------- public: served by r3trace app in public mode, as the live demo ----------
+
+// In-page: what the demo hides of the page that it shows, and what it shows in their place.
+function publicLook() {
+  const shown = (selector) => document.querySelector(selector).checkVisibility();
+  const note = document.getElementById('mode-note');
+  return {
+    shown: ['#settings-btn', '#model-pick', '#model-hint', '#save-btn'].filter(shown),
+    name: shown('#model-name') ? document.getElementById('model-name').textContent : null,
+    note: shown('#mode-note') ? note.textContent : null,
+    link: note.querySelector('a')?.href ?? null,
+  };
+}
+
+const PUBLIC_LOOK = { shown: [], name: `model ${PUBLIC_MODEL}`, note: PUBLIC_NOTE, link: README_URL };
+
+// Holds the run's last event, so its nodes are seen drawn before it.
+async function publicRun(url) {
+  const requests = [];
+  const before = async (page) => {
+    page.on('request', (request) => {
+      const { pathname } = new URL(request.url());
+      if (pathname.startsWith('/api/')) requests.push({ path: pathname, method: request.method(), headers: request.headers() });
+    });
+    await page.addInitScript(holdFrom, 'run_finished');
+  };
+  await withPage('public', { url, sample: false, memos: true, before }, async (page) => {
+    const look = await page.evaluate(publicLook);
+    check('public', 'the demo hides the settings, the model picker, its hint and save, names its one model, and notes where files go, linking to R3Trace', isDeepStrictEqual(look, PUBLIC_LOOK), JSON.stringify(look));
+    await page.click('#run-btn');
+    const drawn = await becomes(page, (n) => document.querySelectorAll('#world .node').length === n, SAMPLE_COUNTS.nodes, LIVE_RUN_MS);
+    const held = await page.textContent('#run-status');
+    await page.evaluate(() => (window.release = true));
+    const done = await becomes(page, statusMatches, PUBLIC_DONE.source, LIVE_RUN_MS);
+    check('public', 'a demo run draws its nodes as its events come, before it has finished', drawn && !PUBLIC_DONE.test(held) && done, `${held}; then ${await page.textContent('#run-status')}`);
+    const after = await page.evaluate(publicLook);
+    check('public', 'a finished demo run offers no save', isDeepStrictEqual(after, PUBLIC_LOOK), JSON.stringify(after));
+    const [first, ...rest] = requests;
+    const started = first?.method === 'POST' && first.path === '/api/sessions';
+    const named = rest.every(({ headers }) => headers[SESSION_HEADER] && !headers.authorization);
+    const unasked = requests.filter(({ path }) => NOT_PUBLIC.test(path)).map(({ path }) => path);
+    const name = "the demo's first request starts its session, every other names it, never a launch token, and none asks for keys, places, saves, imports or representations";
+    check('public', name, started && named && rest.length > 0 && unasked.length === 0, `${requests.map(({ method, path }) => `${method} ${path}`).join(', ')}`);
+  });
+}
+
+// fake_server.py's model answers the marked question as OpenAI does once the account's quota is spent.
+async function publicOutOfBudget(url) {
+  await withPage('public', { url, sample: false, memos: true }, async (page) => {
+    await page.fill('#question', `Which site logged the most incidents? ${OUT_OF_BUDGET_MARKER}`);
+    await page.click('#run-btn');
+    const said = await becomes(page, lastTurnSays, [OUT_OF_BUDGET], LIVE_RUN_MS);
+    const links = await page.$$eval('.transcript:not([hidden]) .turn:last-child .err a', (els) => els.map((a) => [a.textContent, a.href]));
+    const name = 'a demo run stopped by a spent quota says the demo is out of budget, linking to R3Trace to run it on your own key, and offers no continue';
+    const plain = said && isDeepStrictEqual(links, [['get R3Trace', README_URL]]) && (await count(page, CONTINUE_BUTTON)) === 0;
+    check('public', name, plain, `${await page.textContent('#run-status')}; ${JSON.stringify(links)}`);
+  });
+}
+
+async function publicHeartbeat(url) {
+  await withPage('public', { url, sample: false, before: (page) => page.clock.install() }, async (page) => {
+    const beat = page.waitForRequest((request) => new URL(request.url()).pathname === '/api/sessions/heartbeat');
+    await page.clock.fastForward(HEARTBEAT_MS);
+    const request = await beat.catch(() => null);
+    check('public', "an open demo tab sends a heartbeat every 30 s, naming its session", request?.method() === 'POST' && Boolean(request.headers()[SESSION_HEADER]), request?.url() ?? 'none');
+  });
+}
+
+// Ends the page's session from the side, as the server does once it has been idle.
+async function publicEnded(url) {
+  let started;
+  const before = (page) => {
+    started = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/sessions');
+  };
+  await withPage('public', { url, sample: false, memos: true, before, expectedErrors: [UNAUTHORIZED_LOG] }, async (page) => {
+    const { session } = await (await started).json();
+    await fetch(new URL('api/sessions/end', url), { method: 'POST', body: session });
+    await page.click('#run-btn');
+    const said = await becomes(page, lastTurnSays, [SESSION_ENDED]);
+    const status = await page.textContent('#run-status');
+    check('public', 'a run in a tab whose session has ended says the session ended, its files deleted, and to reload', said && status === `● ${SESSION_ENDED}`, status);
+  });
+}
+
+async function gone(path, ms) {
+  const until = Date.now() + ms;
+  while (existsSync(path) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+  return !existsSync(path);
+}
+
+async function publicClosed(url, server) {
+  const sessionFolders = () => readdirSync(server.logsDir).filter((name) => SESSION_FOLDER.test(name));
+  await withPage('public', { url, sample: false, memos: true }, async (page) => {
+    const before = sessionFolders();
+    await page.click('#run-btn');
+    await becomes(page, statusMatches, PUBLIC_DONE.source, LIVE_RUN_MS);
+    const made = sessionFolders().filter((name) => !before.includes(name));
+    await page.close({ runBeforeUnload: true });
+    const deleted = made.length === 1 && (await gone(join(server.logsDir, made[0]), REAPED_MS));
+    check('public', "closing a demo tab deletes its session's folder, its run and all, by the server's next sweep", deleted, made.join(' '));
+  });
+}
+
+async function publicSavedTab(url) {
+  await withPage('public', { url, sample: false }, async (page) => {
+    const posts = postsOf(page);
+    await page.evaluate(dropItems, { on: 'panel', items: [SAVED_TAB_PAGE] });
+    const added = await becomes(page, () => document.querySelectorAll('.node.doc').length === 1);
+    check('public', "a saved tab's file dropped on the demo is read as the web page it is, never imported", added && isDeepStrictEqual(posts, ['/api/documents/text']), posts.join(' '));
+  });
+}
+
+// Files whose text the demo can't get: one too big for it, then one after the session has ended.
+async function publicExtractionRefused(url) {
+  let started;
+  const before = async (page) => {
+    started = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/sessions');
+    await page.route('**/api/documents/text?*', (route) => (route.request().url().includes('too-big') ? route.fulfill({ status: 413, contentType: 'text/plain', body: 'Request Entity Too Large' }) : route.continue()));
+  };
+  await withPage('public', { url, sample: false, before, expectedErrors: [TOO_BIG_LOG, UNAUTHORIZED_LOG] }, async (page) => {
+    await page.click('#tab-files');
+    await page.setInputFiles('#file-input', [{ ...HTML_PAGE, name: 'too-big.html' }]);
+    const said = (text) => document.getElementById('files-error').textContent === text;
+    const tooBig = await becomes(page, said, `Not added: too-big.html. Couldn't get the text: ${TOO_BIG}`);
+    const { session } = await (await started).json();
+    await fetch(new URL('api/sessions/end', url), { method: 'POST', body: session });
+    await page.setInputFiles('#file-input', [HTML_PAGE]);
+    const ended = await becomes(page, said, `Not added: ${HTML_PAGE.name}. Couldn't get the text: ${SESSION_ENDED}`);
+    const name = "a file too big for the demo, or sent once its session has ended, says why in one sentence, its full stop once";
+    check('public', name, tooBig && ended, await filesError(page));
+  });
+}
+
+// The doorway refuses the session at first, then the server takes it, once the tab is looked at again.
+async function publicUnreachable(url) {
+  let refusing = true;
+  const before = (page) => page.route('**/api/sessions', (route) => (refusing ? route.fulfill({ status: 503, contentType: 'application/json', body: '{"error": "the demo is restarting"}' }) : route.continue()));
+  await withPage('public', { url, sample: false, before, expectedErrors: [UNAVAILABLE_LOG] }, async (page) => {
+    const refused = await becomes(page, statusIs, DEMO_UNREACHABLE);
+    refusing = false;
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    const back = await becomes(page, statusIs, NO_FILES);
+    const look = await page.evaluate(publicLook);
+    const name = "a demo whose session is refused says it can't be reached, and recovers once the tab is looked at again";
+    check('public', name, refused && back && look.name === `model ${PUBLIC_MODEL}`, `${await page.textContent('#run-status')}; ${look.name}`);
+  });
+}
+
+// The session's reply caps a run's body below the memos: the page refuses the run without sending it.
+async function publicOverCap(url) {
+  const posts = [];
+  const before = async (page) => {
+    page.on('request', (request) => request.method() === 'POST' && posts.push(new URL(request.url()).pathname));
+    await page.route('**/api/sessions', async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: { ...(await response.json()), max_body_bytes: OVER_CAP_BYTES } });
+    });
+  };
+  await withPage('public', { url, sample: false, memos: true, before }, async (page) => {
+    await page.click('#run-btn');
+    const said = await becomes(page, lastTurnSays, [TOO_BIG]);
+    check('public', "a run over the session's body cap is refused before it is sent", said && !posts.includes('/api/runs'), posts.join(' '));
+  });
+}
+
+// A page the browser keeps to come back to keeps its session; one it lets go of ends it.
+async function publicKeptPage(url) {
+  let started;
+  const before = (page) => {
+    started = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/sessions');
+  };
+  await withPage('public', { url, sample: false, before }, async (page) => {
+    const { session } = await (await started).json();
+    const alive = async () => (await fetch(new URL('api/sessions/heartbeat', url), { method: 'POST', headers: { 'X-R3trace-Session': session } })).status;
+    const hide = (persisted) => page.evaluate((kept) => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: kept })), persisted);
+    await hide(true);
+    const kept = await alive();
+    await hide(false);
+    let ended = await alive();
+    for (let tries = 0; ended !== 401 && tries < 20; tries += 1) ended = await new Promise((resolve) => setTimeout(resolve, POLL_MS)).then(alive);
+    check('public', "a page the browser keeps for its back button keeps its session, and one it lets go of ends it", kept === 204 && ended === 401, `${kept}, then ${ended}`);
+  });
+}
+
+async function publicArea() {
+  await withFakeServer(
+    async (url, server) => {
+      await publicRun(url);
+      await publicOutOfBudget(url);
+      await publicHeartbeat(url);
+      await publicEnded(url);
+      await publicSavedTab(url);
+      await tooBigRun('public', url);
+      await publicExtractionRefused(url);
+      await publicUnreachable(url);
+      await publicOverCap(url);
+      await publicKeptPage(url);
+      await publicClosed(url, server);
+    },
+    {},
+    [PUBLIC_OPTION],
+  );
+}
+
 // A check that leaves state on its server, a key or a hanging call, gets a server of its own.
 async function live() {
   await withFakeServer(async (url) => {
     await liveStart(url);
     await liveFirstRead(url);
     await liveCutStream(url);
+    await tooBigRun('live', url);
     await liveAnswers(url);
     await liveAskChecked(url);
     await liveRerunSaved(url);
@@ -10702,7 +10942,7 @@ async function live() {
 try {
   documents = writeDocuments(DOCUMENT_SPECS);
   browser = await require('playwright').chromium.launch();
-  const areas = [load, beforeRun, folds, folders, folderQuotes, sampleReplay, chatLog, arrange, runView, filesNotText, filesAddFails, removeArea, trashArea, removeAllArea, answers, asksArea, tabs, tabFiles, dropArea, stopArea, settings, popupArea, popupWords, popupHuge, quotesArea, claimsArea, skipsArea, gestures, scale, chatWidthArea, prototypeSaves, prototypeImports, live];
+  const areas = [load, beforeRun, folds, folders, folderQuotes, sampleReplay, chatLog, arrange, runView, filesNotText, filesAddFails, removeArea, trashArea, removeAllArea, answers, asksArea, tabs, tabFiles, dropArea, stopArea, settings, popupArea, popupWords, popupHuge, quotesArea, claimsArea, skipsArea, gestures, scale, chatWidthArea, prototypeSaves, prototypeImports, live, publicArea];
   for (const area of areas) await area();
 } catch (error) {
   check('setup', firstLine(error), false);

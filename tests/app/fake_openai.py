@@ -23,6 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from tests.app.fake_server import (
+    OUT_OF_BUDGET,
     PART_CHARS,
     content,
     everything_sent,
@@ -33,7 +34,6 @@ from tests.fakes import SPENT_QUOTA, completion_body, stage_of
 
 HOST = "127.0.0.1"
 API = "/v1"
-OUT_OF_BUDGET = "(the demo is out of budget)"
 INVALID = "invalid_request_error"
 # Above the r3trace calls that come at once, which the default of 5 would stall.
 LISTEN_BACKLOG = 128
