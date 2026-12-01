@@ -8,7 +8,6 @@ from __future__ import annotations
 import codecs
 import io
 import json
-import math
 import re
 import warnings
 from collections import Counter
@@ -23,7 +22,7 @@ from bs4 import BeautifulSoup, MarkupResemblesLocatorWarning, XMLParsedAsHTMLWar
 from bs4.dammit import EncodingDetector
 from bs4.element import NavigableString, PageElement, PreformattedString, Tag
 from markdownify import ATX, MarkdownConverter
-from pypdf import PageObject, PdfReader
+from pypdf import PdfReader
 
 from r3trace.logging_setup import get_logger
 
@@ -139,12 +138,9 @@ def _pdf_text(name: str, pdf: BinaryIO) -> str:
     return _pdf_read(name, pdf)[0]
 
 
-def _pdf_read(
-    name: str, pdf: BinaryIO, max_chars: float = math.inf
-) -> tuple[str, _PdfNoText | None]:
+def _pdf_read(name: str, pdf: BinaryIO) -> tuple[str, _PdfNoText | None]:
     """A PDF's text, page by page, from a stream of its bytes, and why it has none, if
-    it hasn't; ``name`` is what the warnings call it. Its pages are read no further
-    than the one that takes their text past ``max_chars``.
+    it hasn't; ``name`` is what the warnings call it.
 
     A PDF with no text layer (a scan) gives ``""``, and so does one pypdf can't read,
     which the caller then drops: say which rather than letting it vanish. One that is
@@ -154,7 +150,7 @@ def _pdf_read(
     ToUnicode map can give and no UTF-8 encoder takes, becomes U+FFFD.
     """
     try:
-        text = "\n\n".join(_pages_until(PdfReader(pdf).pages, max_chars))
+        text = "\n\n".join(page.extract_text() or "" for page in PdfReader(pdf).pages)
     except Exception as e:  # noqa: BLE001 — one unreadable file, not a dead run
         if _encrypted(pdf):
             _log.warning(
@@ -175,17 +171,6 @@ def _pdf_read(
         name,
     )
     return text, "no_text"
-
-
-def _pages_until(pages: Iterable[PageObject], max_chars: float) -> Iterator[str]:
-    """Each of ``pages``' text, up to the page that takes them past ``max_chars``."""
-    read = 0
-    for page in pages:
-        text = page.extract_text() or ""
-        yield text
-        read += len(text)
-        if read > max_chars:
-            return
 
 
 def _encrypted(pdf: BinaryIO) -> bool:

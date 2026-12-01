@@ -7,8 +7,6 @@ os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 import json
 import logging
 import re
-import shutil
-import tempfile
 import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -27,11 +25,9 @@ from litellm.llms.github_copilot.authenticator import (
     Authenticator as CopilotAuthenticator,
 )
 
-from r3trace import settings
 from r3trace.config import normalize_model_name
 from tests.fakes import (
     ANSWERING,
-    FAKE_OPENAI_KEY,
     FakeKeyring,
     FakeLLM,
     Request,
@@ -385,29 +381,6 @@ def waits(monkeypatch: pytest.MonkeyPatch) -> list[float]:
 
 
 @pytest.fixture
-def fake_openai() -> Iterator[str]:
-    """tests.app.fake_openai's base URL, served from this process until the test ends,
-    taking only ``FAKE_OPENAI_KEY``."""
-    # Here: the fake needs the app extra, which most tests don't.
-    from tests.app.fake_openai import Server, base_url
-
-    server = Server(0, FAKE_OPENAI_KEY)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield base_url(server)
-    server.shutdown()
-    server.server_close()
-
-
-@pytest.fixture
-def socket_folder() -> Iterator[Path]:
-    """A folder of its own for a Unix socket, short enough for macOS's 104-byte socket
-    paths, which a test's ``tmp_path`` can pass."""
-    folder = Path(tempfile.mkdtemp(dir="/tmp"))
-    yield folder
-    shutil.rmtree(folder, ignore_errors=True)
-
-
-@pytest.fixture
 def isolated_r3trace(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
     """No ``R3TRACE_*`` variable, no key registered for masking, the test's own working
     directory, and the ``r3trace`` logger restored afterwards."""
@@ -418,11 +391,6 @@ def isolated_r3trace(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterato
     monkeypatch.chdir(tmp_path)
     # Each test starts with no key registered for masking by an earlier one's calls.
     monkeypatch.setattr("r3trace.masking._registered", set())
-    # Set to what they are, so that a public server the test starts, which turns them
-    # off, leaves them as they were.
-    monkeypatch.setattr("r3trace.settings.LOAD_DOTENV", settings.LOAD_DOTENV)
-    monkeypatch.setattr("r3trace.settings.USER_OVERLAYS", settings.USER_OVERLAYS)
-    monkeypatch.setattr("r3trace.settings.RUN_MODEL_CODE", settings.RUN_MODEL_CODE)
     logger = logging.getLogger("r3trace")
     level, propagate, handlers = logger.level, logger.propagate, list(logger.handlers)
     yield

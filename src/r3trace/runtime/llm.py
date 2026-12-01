@@ -42,9 +42,8 @@ models, litellm's ``get_model_info`` lookup asks a server.
 **Temporary errors are resent; refusals are not.** When r3trace calls ``litellm.completion``
 itself, tenacity resends a request whose error has the status 408, 409, 429, or 500 or
 above (which a timeout or a refused connection also carries), unless it says the quota is
-spent (OpenAI's 429 ``insufficient_quota``, :func:`quota_spent`; a stage that fails on
-one says so in its ``run_failed`` or ``ask_failed``). Any other error is raised at once:
-a bad request, a refused key, an exhausted quota, or a request too long for the model, which
+spent (OpenAI's 429 ``insufficient_quota``). Any other error is raised at once: a bad
+request, a refused key, an exhausted quota, or a request too long for the model, which
 :mod:`r3trace.splitting` catches to read the document in parts. Before each resend a warning
 is logged and r3trace waits for the error's Retry-After, ``0`` included, plus up to a second
 of jitter. The Retry-After is its ``retry-after-ms`` header in milliseconds, else its
@@ -130,7 +129,6 @@ _CALLER_RETRY_SETTINGS = frozenset({"num_retries", "max_retries", "retry_policy"
 # litellm writes into these: a reply's hidden_params, its timing, a Router's deployment.
 _WRITTEN_BY_LITELLM = ("metadata", "litellm_metadata")
 _QUOTA_EXHAUSTED = "insufficient_quota"
-_QUOTA_SPENT_STATUS = 429
 _TEMPORARY_CLIENT_ERRORS = frozenset({408, 409, 429})
 _FIRST_SERVER_ERROR = 500
 _MILLISECONDS_PER_SECOND = 1000
@@ -789,23 +787,14 @@ def _resend_temporary_errors(
 
 
 def is_temporary(error: BaseException) -> bool:
-    """Whether r3trace resends ``error``: a 5xx, 408, 409 or 429, unless its quota is
-    spent (:func:`quota_spent`)."""
+    """Whether r3trace resends ``error``: a 5xx, 408, 409 or 429, unless quota ran out."""
     status = getattr(error, "status_code", None)
     if not isinstance(status, int):
         return False
     if status < _FIRST_SERVER_ERROR and status not in _TEMPORARY_CLIENT_ERRORS:
         return False
-    return not quota_spent(error)
-
-
-def quota_spent(error: BaseException) -> bool:
-    """Whether ``error`` is OpenAI's 429 ``insufficient_quota``: the account's quota is
-    spent, so no resend can help."""
     # litellm keeps OpenAI's code in body on the SDK path, in the message on its own.
-    said = f"{error} {getattr(error, 'body', None)}"
-    status = getattr(error, "status_code", None)
-    return status == _QUOTA_SPENT_STATUS and _QUOTA_EXHAUSTED in said
+    return _QUOTA_EXHAUSTED not in f"{error} {getattr(error, 'body', None)}"
 
 
 def _give_up(retry_state: tenacity.RetryCallState) -> bool:

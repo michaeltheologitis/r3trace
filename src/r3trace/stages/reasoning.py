@@ -20,9 +20,7 @@ from among those the prompt shows (:func:`_cited`).
 A direct run whose prompt does not fit the model's window, because ``Splits`` estimates
 it over the line or the provider refuses it as too long, takes the coding path instead,
 starting from one sample record per field. So does one whose every reply fails its
-schema, starting from whichever view of the parse the coding path picks. With
-``settings.RUN_MODEL_CODE`` off, reasoning raises :class:`CodingAgentOff` wherever it
-would take the coding path, and runs no code the model writes. A parse of no
+schema, starting from whichever view of the parse the coding path picks. A parse of no
 field, as when there was nothing to structure
 (:attr:`~r3trace.stages.relevance.RelevantContext.context_round`), is answered on the
 direct path, whatever path is asked: code over it would read nothing.
@@ -87,20 +85,6 @@ _REWRITE = "Answer the same task again"
 _FIRST_TURN = "reasoning's first turn"
 # The answer's two views, as its provenance names them.
 _VIEWS = ("summary_ids", "parse_ids")
-# Said only where the app's public mode, the live demo, turns settings.RUN_MODEL_CODE off.
-CODING_AGENT_OFF = (
-    "This question needs R3Trace's coding agent, which the demo doesn't run: ask about "
-    "fewer documents, or get R3Trace."
-)
-
-
-class CodingAgentOff(RuntimeError):
-    """Raised where reasoning would take the coding path while
-    ``settings.RUN_MODEL_CODE`` is off."""
-
-
-def _no_code(**_: Any) -> ReasoningResult:
-    raise CodingAgentOff(CODING_AGENT_OFF)
 
 
 class _DirectReply(BaseModel):
@@ -638,7 +622,7 @@ def reason(
     )
     user_message = f"Input:\n<task>\n{task}\n</task>"
     with_code = functools.partial(
-        _reason_with_code if settings.RUN_MODEL_CODE else _no_code,
+        _reason_with_code,
         render=functools.partial(
             render, stage="reasoning/coding", version=prompts["reasoning/coding"]
         ),

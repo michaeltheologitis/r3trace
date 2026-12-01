@@ -9,9 +9,8 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
 
 import httpx2
 import litellm
@@ -24,20 +23,15 @@ from r3trace.app.server import (
     FORCED_EXIT_CODE,
     MAC_APP_KEY_SERVICE,
     QUIT_SECONDS,
-    SESSION_HEADER,
-    VISITOR_HEADER,
 )
-from r3trace.cli import EXIT_REFUSED, build_parser, main
+from r3trace.cli import build_parser, main
 from r3trace.config import PROMPT_STAGES, load_config
 from r3trace.documents import read_documents
 from r3trace.runs import run_lock
-from tests.app.fake_server import ANSWER as SCRIPTED_ANSWER
-from tests.app.fake_server import OUT_OF_BUDGET
 from tests.fakes import (
     ANSWERING,
     CAFETERIA,
     EASTFIELD,
-    FAKE_OPENAI_KEY,
     KEYRING_FILE,
     NORTHGATE,
     RIVERSIDE,
@@ -76,19 +70,6 @@ litellm.completion = never_answers
 sys.exit(main(sys.argv[1:]))
 """
 MODEL_CALLED = "a model call\n"
-CLI = (sys.executable, "-m", "r3trace.cli")
-# The CLI, started by a program that ignores SIGCHLD, as Apache may.
-IGNORING_SIGCHLD = (
-    sys.executable,
-    "-c",
-    (
-        "import signal, sys; signal.signal(signal.SIGCHLD, signal.SIG_IGN); "
-        "from r3trace.cli import main; sys.exit(main())"
-    ),
-)
-SOCKET = "server.sock"
-UNAUTHORIZED = 401
-DEMO_MODEL = "openai/gpt-6-luna"
 # Two documents, so their calls run on the document threads Python's exit joins.
 NEVER_ANSWERED_RUN = {
     "question": "Which memo?",
@@ -656,162 +637,8 @@ def test_the_app_says_where_its_runs_go(monkeypatch, variable, flag, runs):
     if variable is not None:
         monkeypatch.setenv("R3TRACE_LOGS_DIR", variable)
     flags = [] if flag is None else ["--logs-dir", flag]
-    url, where = first_lines("--no-browser", *flags)
-    assert url.startswith("r3trace app: http://127.0.0.1:")
-    assert where == f"r3trace app: runs go to {runs}\n"
-
-
-@pytest.mark.parametrize(
-    ("flags", "reads_dotenv"),
-    [(["--no-browser"], True), (["--public", "server.sock"], False)],
-    ids=["launch", "public"],
-)
-def test_only_a_public_app_ignores_a_dotenv_where_it_runs(
-    tmp_path, monkeypatch, flags, reads_dotenv
-):
-    from_dotenv = tmp_path / "from-dotenv"
-    (tmp_path / ".env").write_text(f"R3TRACE_LOGS_DIR={from_dotenv}\n")
-    monkeypatch.delenv("R3TRACE_LOGS_DIR", raising=False)
-    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
-    # As the demo starts its server: litellm, imported before any of r3trace's code
-    # runs, would otherwise load the .env itself.
-    monkeypatch.setenv("LITELLM_MODE", "PRODUCTION")
-    # Where the default runs folder is, on Linux: a public server cleans it as it starts.
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
-    runs = (
-        from_dotenv if reads_dotenv else platformdirs.user_data_path("r3trace") / "runs"
-    )
-    url, where = first_lines(*flags, cwd=tmp_path)
-    assert url.startswith("r3trace app: ")
-    assert where == f"r3trace app: runs go to {runs}\n"
-
-
-@pytest.fixture
-def demo_environment(monkeypatch):
-    """The environment the demo starts its server in, which loads no .env."""
-    monkeypatch.setenv("LITELLM_MODE", "PRODUCTION")
-    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
-
-
-@pytest.mark.parametrize("mode", [None, "DEV"], ids=["unset", "dev"])
-def test_a_public_app_wont_start_while_litellm_would_load_a_dotenv(
-    socket_folder, monkeypatch, mode
-):
-    if mode is None:
-        monkeypatch.delenv("LITELLM_MODE", raising=False)
-    else:
-        monkeypatch.setenv("LITELLM_MODE", mode)
-    refused = subprocess.run(
-        [*CLI, "app", "--public", str(socket_folder / SOCKET)],
-        capture_output=True,
-        text=True,
-        timeout=LAUNCH_SECONDS,
-        check=False,
-    )
-    assert refused.returncode == EXIT_REFUSED
-    assert refused.stderr.startswith("r3trace: Public mode needs LITELLM_MODE")
-
-
-@pytest.mark.enable_socket
-@pytest.mark.allow_hosts(["127.0.0.1"])
-@pytest.mark.usefixtures("demo_environment")
-def test_a_public_app_prints_no_key_for_a_failed_start_or_run(
-    socket_folder, monkeypatch, httpserver
-):
-    refusal = {
-        "message": f"Incorrect API key provided: {KEY}.",
-        "code": "invalid_api_key",
-    }
-    httpserver.expect_request("/v1/chat/completions").respond_with_json(
-        {"error": refusal}, status=UNAUTHORIZED
-    )
-    monkeypatch.setenv("OPENAI_API_KEY", KEY)
-    monkeypatch.setenv("OPENAI_BASE_URL", httpserver.url_for("/v1"))
-    unlistened = socket_folder / "no-such-folder" / SOCKET
-    unstarted = subprocess.run(
-        [*CLI, "app", "--public", str(unlistened)],
-        capture_output=True,
-        text=True,
-        timeout=LAUNCH_SECONDS,
-        check=False,
-    )
-    public = ["--public", str(socket_folder / SOCKET)]
-    with started_app(*CLI, logs_dir=socket_folder / "runs", flags=public) as app:
-        app.stdout.readline(), app.stdout.readline()
-        [*_, last] = public_run(socket_folder / SOCKET, "Which site?", [ANSWER])
-        app.terminate()
-        out, err = app.communicate(timeout=LAUNCH_SECONDS)
-    assert unstarted.returncode == EXIT_REFUSED
-    assert last["type"] == "run_failed"
-    assert httpserver.log
-    printed = [unstarted.stdout, unstarted.stderr, out, err, json.dumps(last)]
-    assert [text for text in printed if KEY in text] == []
-
-
-def public_run(
-    socket_path: Path, question: str, documents: list[str]
-) -> list[dict[str, Any]]:
-    """The events of a run of ``question`` over ``documents``, in a session of its own,
-    by the public app listening at ``socket_path``, as a proxy reaches it."""
-    transport = httpx2.HTTPTransport(uds=str(socket_path))
-    with httpx2.Client(
-        transport=transport, base_url="http://demo", timeout=LAUNCH_SECONDS
-    ) as http:
-        # As the demo's proxy names the visitor.
-        http.headers[VISITOR_HEADER] = "198.51.100.1"
-        http.headers[SESSION_HEADER] = http.post("/api/sessions").json()["session"]
-        run = {"question": question, "model": DEMO_MODEL, "documents": documents}
-        run_id = http.post("/api/runs", json=run).json()["run_id"]
-        stream = http.get(f"/api/runs/{run_id}/events").text
-    return [
-        json.loads(line.removeprefix("data: "))
-        for line in stream.splitlines()
-        if line.startswith("data: ")
-    ]
-
-
-@pytest.mark.enable_socket
-@pytest.mark.allow_hosts(["127.0.0.1"])
-@pytest.mark.usefixtures("demo_environment")
-def test_a_public_app_runs_the_memos_on_openai_and_says_when_its_quota_is_spent(
-    socket_folder, monkeypatch, fake_openai
-):
-    monkeypatch.setenv("OPENAI_API_KEY", FAKE_OPENAI_KEY)
-    monkeypatch.setenv("OPENAI_BASE_URL", fake_openai)
-    memos = list(read_documents(MEMOS).values())
-    socket_path = socket_folder / SOCKET
-    public = ["--public", str(socket_path)]
-    with started_app(*CLI, logs_dir=socket_folder / "runs", flags=public) as app:
-        app.stdout.readline(), app.stdout.readline()
-        ran = public_run(socket_path, "Which site?", memos)
-        spent = public_run(socket_path, f"Which site? {OUT_OF_BUDGET}", memos)
-    [answered] = [event for event in ran if event["type"] == "reasoning_finished"]
-    assert (ran[-1]["type"], answered["answer"]) == ("run_finished", SCRIPTED_ANSWER)
-    assert (spent[-1]["type"], spent[-1].get("quota_spent")) == ("run_failed", True)
-
-
-@pytest.mark.skipif(not Path("/proc/self/status").exists(), reason="reads /proc")
-@pytest.mark.parametrize(
-    ("public", "ignored"), [(True, False), (False, True)], ids=["public", "launch"]
-)
-@pytest.mark.usefixtures("demo_environment")
-def test_a_public_app_takes_sigchld_back_from_a_starter_that_ignored_it(
-    socket_folder, public, ignored
-):
-    flags = ["--public", str(socket_folder / SOCKET)] if public else []
-    with started_app(*IGNORING_SIGCHLD, logs_dir=socket_folder, flags=flags) as app:
-        app.stdout.readline(), app.stdout.readline()
-        status = Path(f"/proc/{app.pid}/status").read_text()
-    ignoring = int(re.search(r"^SigIgn:\s*(\w+)$", status, re.MULTILINE)[1], 16)
-    assert bool(ignoring & 1 << (signal.SIGCHLD - 1)) is ignored
-
-
-def first_lines(*flags: str, cwd: Path | None = None) -> tuple[str, str]:
-    """The first two lines ``r3trace app`` prints, with ``flags``, run in ``cwd``: its
-    URL, and where its runs go."""
     app = subprocess.Popen(
-        [sys.executable, "-m", "r3trace.cli", "app", *flags],
-        cwd=cwd,
+        [sys.executable, "-m", "r3trace.cli", "app", "--no-browser", *flags],
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         text=True,
@@ -820,22 +647,21 @@ def first_lines(*flags: str, cwd: Path | None = None) -> tuple[str, str]:
     watchdog = threading.Timer(LAUNCH_SECONDS, app.kill)
     watchdog.start()
     try:
-        return app.stdout.readline(), app.stdout.readline()
+        url, where = app.stdout.readline(), app.stdout.readline()
     finally:
         watchdog.cancel()
         app.kill()
         app.wait()
+    assert url.startswith("r3trace app: http://127.0.0.1:")
+    assert where == f"r3trace app: runs go to {runs}\n"
 
 
 @contextlib.contextmanager
-def started_app(
-    *program: str, logs_dir: Path, flags: Sequence[str] = ()
-) -> Iterator[subprocess.Popen[str]]:
-    """``r3trace app``, as ``program`` runs it, serving without a browser, with
-    ``flags``: killed on leaving, or after ``LAUNCH_SECONDS``, so that a hang fails the
-    test."""
+def started_app(*program: str, logs_dir: Path) -> Iterator[subprocess.Popen[str]]:
+    """``r3trace app``, as ``program`` runs it, serving without a browser: killed on
+    leaving, or after ``LAUNCH_SECONDS``, so that a hang fails the test."""
     with subprocess.Popen(
-        [*program, "app", "--no-browser", "--logs-dir", str(logs_dir), *flags],
+        [*program, "app", "--no-browser", "--logs-dir", str(logs_dir)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,

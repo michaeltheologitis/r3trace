@@ -14,8 +14,6 @@ from tests.fakes import FakeNSPoint, FakeObjC, FakeObjCProperty, fake_ns_make_re
 def _isolated(monkeypatch: pytest.MonkeyPatch, isolated_r3trace: None) -> None:
     for variable in KEY_VARIABLES.values():
         monkeypatch.delenv(variable, raising=False)
-    # As the demo starts its server, which public mode needs to start.
-    monkeypatch.setenv("LITELLM_MODE", "PRODUCTION")
 
 
 @pytest.fixture

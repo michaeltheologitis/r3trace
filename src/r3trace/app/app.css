@@ -658,10 +658,6 @@ mark[title] { cursor: help; }
 }
 #model-pick optgroup, #model-pick option { color: var(--fg); background: var(--bg); }
 #model-hint { align-self: flex-start; }
-/* Public mode, the live demo, has no settings or saves, and one model, which it names. */
-:root[data-public] :is(#settings-btn, .pick, #model-hint, #save-btn) { display: none; }
-:root:not([data-public]) #model-name { display: none; }
-#mode-note a, .err a { color: var(--accent-ink); text-decoration: underline; }
 .ask-actions { display: flex; gap: 2ch; margin-left: auto; }
 .run-btn { font-weight: 600; }
 /* In the row, its target keeps the glyph's own width of the gap on either side. */

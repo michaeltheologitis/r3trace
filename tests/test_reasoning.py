@@ -8,12 +8,7 @@ import pytest
 from r3trace import settings
 from r3trace.config import REASONING_PATHS
 from r3trace.runs import StageRun, TaskLogger
-from r3trace.stages.reasoning import (
-    CODING_AGENT_OFF,
-    CodingAgentOff,
-    _sample_record_per_field,
-    reason,
-)
+from r3trace.stages.reasoning import _sample_record_per_field, reason
 from tests.fakes import Raw, citable_lists
 
 MODEL = "openai/gpt-6-luna"
@@ -782,26 +777,6 @@ def test_a_direct_prompt_refused_as_too_long_goes_to_the_coding_path_with_sample
     assert caplog.messages == [
         "reasoning's direct prompt was refused as too long; reasoning with code instead"
     ]
-
-
-@pytest.mark.parametrize(
-    ("needs", "direct_sends"),
-    [
-        (lambda llm, window: ask(llm, model=window(4_000)), 0),
-        (lambda llm, window: ask(llm.refuses_over(tokens=3_500)), 1),
-        (lambda llm, window: ask(llm, "not JSON", "{", EMPTY_ANSWER), 3),
-        (lambda llm, window: ask(llm, path="coding"), 0),
-    ],
-    ids=["over-the-line", "refused-as-too-long", "replies-never-fit", "coding-config"],
-)
-def test_with_model_code_off_reasoning_that_needs_code_fails_plainly_and_runs_none(
-    llm, window, monkeypatch, needs, direct_sends
-):
-    monkeypatch.setattr(settings, "RUN_MODEL_CODE", False)
-    with pytest.raises(CodingAgentOff, match=re.escape(CODING_AGENT_OFF)):
-        needs(llm, window)
-    assert len(llm.requests) == direct_sends
-    assert all("final_answer(" not in str(request) for request in llm.requests)
 
 
 def test_a_refusal_that_echoes_the_key_is_masked_in_the_fallback(llm):

@@ -59,7 +59,6 @@ from typing import Any
 
 from dotenv import find_dotenv, load_dotenv
 
-from r3trace import settings
 from r3trace.config import (
     DEFAULT_CONFIG,
     EvidenceLevel,
@@ -84,12 +83,6 @@ from r3trace.provenance import DEFAULT_RULE, AnswerProvenance
 from r3trace.runs import TaskLogger, new_run_folder
 from r3trace.runtime.llm import Cancelled
 from r3trace.settings import active_logs_dir, settings_snapshot
-
-
-def _load_dotenv() -> None:
-    # The batteries-included path loads the caller's .env, as the CLI does.
-    if settings.LOAD_DOTENV:
-        load_dotenv(find_dotenv(usecwd=True))
 
 
 def run(
@@ -224,7 +217,9 @@ def run(
         where the stage left its completed calls and ``error.txt``.
         Cancelled: once ``cancel`` is set, in place of the next model call or stage.
     """
-    _load_dotenv()
+    # `run` is the batteries-included path, so it loads the caller's .env (from THEIR
+    # working directory) the way the CLI does. Importing r3trace does not.
+    load_dotenv(find_dotenv(usecwd=True))
 
     overrides = {
         "model": model,
@@ -344,7 +339,7 @@ def ask(
         its completed calls and ``error.txt``; :class:`Cancelled` among them, once
         ``cancel`` is set.
     """
-    _load_dotenv()
+    load_dotenv(find_dotenv(usecwd=True))
     built = read_representation(_folder_of(source, "ask"))
     config = ask_config(built, model=model, reasoning=reasoning, params=params)
     return ask_pipeline(
@@ -428,7 +423,7 @@ def resume(
         Each of these is raised in one line, before the folder is written to and before
         any request. Anything the stages raise, as for :func:`run`.
     """
-    _load_dotenv()
+    load_dotenv(find_dotenv(usecwd=True))
     resumable = read_resume(
         Path(run_dir), documents, params=params, completion=completion
     )
