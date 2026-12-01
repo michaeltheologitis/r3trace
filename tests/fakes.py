@@ -42,6 +42,15 @@ Content = str | dict[str, Any] | Raw
 Reply = Content | BaseException | Callable[[Request], Content]
 USAGE = {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30}
 FINGERPRINT = "fp_fake"
+SPENT_QUOTA = {
+    "error": {
+        "message": "You exceeded your current quota, please check your plan.",
+        "type": "insufficient_quota",
+        "param": None,
+        "code": "insufficient_quota",
+    }
+}
+"""OpenAI's body for the 429 it answers once the account's quota is spent."""
 SCHEMA_REPLY = """Thought: one row per memo, with its lines.
 <schema>
 class Line(BaseModel):
@@ -479,23 +488,32 @@ def unscripted(request: Request) -> UnscriptedRequest:
     )
 
 
+def completion_body(
+    model: str, content: str, finish_reason: str = "stop"
+) -> dict[str, Any]:
+    """A server's body for a chat completion by ``model`` that replies ``content``,
+    having stopped for ``finish_reason``."""
+    choice = {
+        "index": 0,
+        "finish_reason": finish_reason,
+        "message": {"role": "assistant", "content": content},
+    }
+    return {
+        "model": model,
+        "system_fingerprint": FINGERPRINT,
+        "choices": [choice],
+        "usage": USAGE,
+    }
+
+
 def mock_completion(request: Request, content: str, finish_reason: str = "stop") -> Any:
     """litellm's response to ``request`` when its own mock replies ``content``, having
     stopped for ``finish_reason``, the reply's body handed to the request's
     ``logger_fn``, as litellm hands a server's: its model the model asked for, without
     the provider."""
+    model = request["model"].partition("/")[2] or request["model"]
+    body = completion_body(model, content, finish_reason)
     # The dict form, because litellm treats mock_response="" as absent.
-    choice = {
-        "index": 0,
-        "finish_reason": finish_reason,
-        "message": {"content": content},
-    }
-    body = {
-        "model": request["model"].partition("/")[2] or request["model"],
-        "system_fingerprint": FINGERPRINT,
-        "choices": [choice],
-        "usage": USAGE,
-    }
     response = _completion(**request, mock_response=body)
     # litellm's mock skips the call a real send makes with the body it got.
     logger_fn = request.get("logger_fn")
