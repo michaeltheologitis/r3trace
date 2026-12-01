@@ -192,6 +192,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
+import tenacity
 import yaml
 from filelock import FileLock, Timeout
 from pydantic import BaseModel, StrictInt
@@ -218,6 +219,9 @@ _log = get_logger("runs")
 _DOC_CHUNK_RE = re.compile(r"-d(\d+)(?:c(\d+))?\b")
 _EVENTS = "events.jsonl"
 _LOCK = "run.lock"
+# How long a refused replace of a run's file is tried again, as pip does its own.
+_REPLACE_TRIES_SECONDS = 1.0
+_REPLACE_WAIT_SECONDS = 0.25
 SKIPPED = "skipped"
 """The run folder's ``skipped.json``, by the name :meth:`TaskLogger.write_json` takes."""
 
@@ -301,10 +305,27 @@ def _write_whole(path: Path, text: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as file:
             file.write(text)
-        os.replace(part, path)
+        _replace(part, path)
     except BaseException:
         Path(part).unlink(missing_ok=True)
         raise
+
+
+@tenacity.retry(
+    retry=tenacity.retry_if_exception_type(PermissionError),
+    stop=tenacity.stop_after_delay(_REPLACE_TRIES_SECONDS),
+    wait=tenacity.wait_fixed(_REPLACE_WAIT_SECONDS),
+    reraise=True,
+)
+def _replace(part: str, path: Path) -> None:
+    """Move ``part`` over ``path``, tried again for up to
+    :data:`_REPLACE_TRIES_SECONDS` while the system refuses permission: Windows does
+    while another program has ``path`` open, as an antivirus scan, the search indexer
+    or OneDrive's sync may for a moment. It is tried again on every system, so a
+    refusal that lasts, as for a file made immutable on macOS or Linux, raises the
+    same ``PermissionError`` that much later, and for ``splits.json`` the wait is
+    under the lock its writers share."""
+    os.replace(part, path)
 
 
 def no_events(event_type: str, /, **fields: Any) -> None:

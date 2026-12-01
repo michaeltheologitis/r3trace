@@ -14,13 +14,13 @@ from pathlib import Path
 
 import httpx2
 import litellm
-import platformdirs
 import pytest
 
 from r3trace import settings
 from r3trace.app.server import (
     APP_KEY_SERVICE,
     FORCED_EXIT_CODE,
+    LOGS_DIR,
     MAC_APP_KEY_SERVICE,
     QUIT_SECONDS,
 )
@@ -627,7 +627,7 @@ def test_python_m_r3trace_is_the_command_line(monkeypatch):
 @pytest.mark.parametrize(
     ("variable", "flag", "runs"),
     [
-        (None, None, platformdirs.user_data_path("r3trace") / "runs"),
+        (None, None, LOGS_DIR),
         ("from-variable", None, "from-variable"),
         ("from-variable", "from-flag", "from-flag"),
     ],
