@@ -138,6 +138,21 @@ def faded(text: str) -> bool:
         return reads[text] >= FADES_FROM_READ
 
 
+def everything_sent(request: dict[str, Any]) -> str:
+    return "\n".join(message["content"] for message in request["messages"])
+
+
+def part_sent(request: dict[str, Any]) -> str:
+    """What ``request`` sends last, without the error a resend adds below it: for a
+    stage that reads a document, the document or its part."""
+    return request["messages"][-1]["content"].partition(RESENT)[0]
+
+
+def over_the_limit(part: str, stage: str) -> bool:
+    """Whether the scripted model refuses ``part``, sent by ``stage``, as too long."""
+    return stage in READS_A_DOCUMENT and len(part) > PART_CHARS
+
+
 def content(request: dict[str, Any], stage: str) -> str:
     """The reply to ``request``, by ``stage``, the stage that sent it."""
     user = request["messages"][-1]["content"]
@@ -180,7 +195,7 @@ def content(request: dict[str, Any], stage: str) -> str:
 
 
 def scripted_model(**request: Any) -> Any:
-    sent = "\n".join(message["content"] for message in request["messages"])
+    sent = everything_sent(request)
     stage = stage_of(request)
     if FAILS in sent:
         raise RuntimeError("the check's model is down")
@@ -192,8 +207,8 @@ def scripted_model(**request: Any) -> Any:
     broken = {stage for marker, stage in BROKEN_STAGES.items() if marker in sent}
     if stage in broken and not released.exists():
         raise RuntimeError(f"the check's {stage} is down")
-    part = request["messages"][-1]["content"].partition(RESENT)[0]
-    if stage in READS_A_DOCUMENT and len(part) > PART_CHARS:
+    part = part_sent(request)
+    if over_the_limit(part, stage):
         raise ContextWindowExceededError(
             message=f"{len(part)} characters, over the scripted model's {PART_CHARS}",
             model=request["model"],
