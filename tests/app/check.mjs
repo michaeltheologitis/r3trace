@@ -241,6 +241,8 @@ const SESSION_HEADER = 'x-r3trace-session';
 const SESSION_ENDED = 'This demo session ended and its files were deleted: reload the page to start again.';
 const OUT_OF_BUDGET_MARKER = '(the demo is out of budget)';
 const OUT_OF_BUDGET = 'The demo is out of budget for now: come back later, or get R3Trace to run it on your own key.';
+const UNFIT_ANSWER = '(its answer never fits)';
+const NEEDS_CODE = "This question needs R3Trace's coding agent, which the demo doesn't run: ask about fewer documents, or get R3Trace.";
 // What the demo never asks for: keys, model places, saves, imports and representations.
 const NOT_PUBLIC = /^\/api\/(keys|models\/place|saves|imports)|\/representation$/;
 const HEARTBEAT_MS = 30_000;
@@ -10747,6 +10749,21 @@ async function publicOutOfBudget(url) {
   });
 }
 
+// fake_server.py's model answers the marked question's reasoning with replies that miss their schema, so it would need
+// the coding agent, which the demo doesn't run.
+async function publicNeedsCode(url) {
+  await withPage('public', { url, sample: false, memos: true }, async (page) => {
+    await page.fill('#question', `Which site logged the most incidents? ${UNFIT_ANSWER}`);
+    await page.click('#run-btn');
+    const said = await becomes(page, lastTurnSays, [NEEDS_CODE], LIVE_RUN_MS);
+    const status = await page.textContent('#run-status');
+    const links = await page.$$eval('.transcript:not([hidden]) .turn:last-child .err a', (els) => els.map((a) => [a.textContent, a.href]));
+    const name = "a demo run whose question needs the coding agent fails in reasoning, saying the demo doesn't run it, linking to R3Trace, and offers no continue";
+    const plain = said && status === `● failed in reasoning · ${NEEDS_CODE}` && isDeepStrictEqual(links, [['get R3Trace', README_URL]]) && (await count(page, CONTINUE_BUTTON)) === 0;
+    check('public', name, plain, `${status}; ${JSON.stringify(links)}`);
+  });
+}
+
 async function publicHeartbeat(url) {
   await withPage('public', { url, sample: false, before: (page) => page.clock.install() }, async (page) => {
     const beat = page.waitForRequest((request) => new URL(request.url()).pathname === '/api/sessions/heartbeat');
@@ -10919,6 +10936,7 @@ async function publicArea() {
     async (url, server) => {
       await publicRun(url);
       await publicOutOfBudget(url);
+      await publicNeedsCode(url);
       await publicHeartbeat(url);
       await publicEnded(url);
       await publicSavedTab(url);
