@@ -22,8 +22,11 @@ extra is installed.
 from __future__ import annotations
 
 import argparse
+import io
 import os
+import re
 import shlex
+import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -79,6 +82,10 @@ EXIT_REFUSED = 2
 EXIT_FAILED = 1
 # 128 + SIGINT, as shells report Ctrl-C.
 EXIT_INTERRUPTED = 130
+# A name of its own, which a test can switch without changing how paths behave.
+_WINDOWS = os.name == "nt"
+# A word of these alone is plain to cmd.exe, PowerShell and the C runtime's split.
+_WINDOWS_SAFE_WORD = re.compile(r"[A-Za-z0-9_./\\:-]+")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -389,8 +396,10 @@ def _read_sources(sources: Sequence[str]) -> dict[str, str]:
 def _carry_on(run_dir: Path, args: argparse.Namespace) -> None:
     """Say how to carry on the run in ``run_dir`` once it stopped, if a resume can
     (:func:`r3trace.pipeline.resumable_folder`): ``r3trace resume`` over the same sources,
-    ``--base-url`` and ``--doc-workers``, quoted so that the line pastes, an
-    ``--api-key`` named but never shown."""
+    ``--base-url`` and ``--doc-workers``, an ``--api-key`` named but never shown. The
+    line is quoted so that it pastes: on Windows into cmd.exe or PowerShell
+    (:func:`_windows_quoted`), unless ``MSYSTEM`` says the shell is Git Bash or MSYS2,
+    which read it as the shells of other systems do."""
     try:
         resumable_folder(run_dir)
     except (FileNotFoundError, ValueError):
@@ -401,7 +410,32 @@ def _carry_on(run_dir: Path, args: argparse.Namespace) -> None:
     if args.doc_workers is not None:
         command += ["--doc-workers", str(args.doc_workers)]
     key = " (and your --api-key)" if args.api_key else ""
-    _error(f"to carry on: {shlex.join(command)}{key}")
+    if _WINDOWS and not os.environ.get("MSYSTEM"):
+        line = " ".join(map(_windows_quoted, command))
+    else:
+        line = shlex.join(command)
+    _error(f"to carry on: {line}{key}")
+
+
+def _windows_quoted(word: str) -> str:
+    """``word`` for a line pasted into cmd.exe or PowerShell: bare when every character
+    is plain to both, else in double quotes, where both take ``& | < > ^ ( )`` as they
+    are, written so that the C runtime's split of the command line
+    (CommandLineToArgvW) gives ``word`` back. Known limits: inside double quotes
+    cmd.exe still expands ``%name%``, and PowerShell ``$name`` and backticks;
+    PowerShell passes on doubled the backslashes that end a quoted word (Windows
+    PowerShell 5.1 for a word with no space, PowerShell 7 for any), and the doubled
+    ones name the same folder; and a double quote in ``word``, which no Windows file
+    name holds, is escaped for the C runtime alone, so either shell may read the rest
+    of the line wrongly."""
+    if _WINDOWS_SAFE_WORD.fullmatch(word):
+        return word
+    quoted = subprocess.list2cmdline([word])
+    if quoted.startswith('"'):
+        return quoted
+    # list2cmdline left it bare: before a closing quote, backslashes are doubled.
+    doubled = "\\" * (len(quoted) - len(quoted.rstrip("\\")))
+    return f'"{quoted}{doubled}"'
 
 
 def _ask(args: argparse.Namespace) -> int:
@@ -472,7 +506,23 @@ def _error(text: str) -> None:
     print(masked(f"r3trace: {text}"), file=sys.stderr)
 
 
+def _write_utf8_on_windows() -> None:
+    """Make stdout and stderr write UTF-8 on Windows when they go to a pipe or a file,
+    each keeping its error handler: there Python before 3.15 writes the system's code
+    page, which cannot hold every answer. A console is left alone, as it is UTF-8
+    already unless ``PYTHONLEGACYWINDOWSSTDIO`` keeps it in its own code page, and so
+    is ``NUL``, which Windows reports as a terminal too and which stays in the code
+    page. The streams stay as they are too when ``PYTHONIOENCODING`` chose how they
+    write, and on every other system."""
+    if not _WINDOWS or os.environ.get("PYTHONIOENCODING"):
+        return
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper) and not stream.isatty():
+            stream.reconfigure(encoding="utf-8", errors=stream.errors)
+
+
 def main(argv: list[str] | None = None) -> int:
+    _write_utf8_on_windows()
     # An application may load the user's .env; a library may not (importing r3trace must
     # not mutate the environment). usecwd=True searches from the user's working
     # directory rather than from this file, which lives in site-packages.
