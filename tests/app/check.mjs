@@ -220,6 +220,12 @@ const HOST = '127.0.0.1';
 // Where the live demo serves the page.
 const PREFIX = '/app/';
 const LIVE_RUN_MS = 30_000;
+// Where endEventStreams cuts a stream: inside a run's first round.
+const CUT_AFTER_EVENTS = 3;
+// A proxy's timeout, and a stall well past the 7 s the page waits out tries that can't open a stream.
+const STREAM_CUT_MS = 500;
+const STALL_MS = 10_000;
+const UNAVAILABLE_LOG = 'Failed to load resource: the server responded with a status of 503';
 // What fake_server.py's model does: the markers it obeys, its answer, and what it cites.
 const FAILS = '(the model is down)';
 const HANGS = '(the model hangs)';
@@ -291,6 +297,8 @@ const STALE_TOKEN = "this page's launch token is missing or stale; reopen it fro
 const LOST_CONNECTION = '● lost the connection to r3trace app';
 const UNAUTHORIZED_LOG = 'Failed to load resource: the server responded with a status of 401';
 const CUT_STREAM_LOG = 'Failed to load resource: net::ERR_INCOMPLETE_CHUNKED_ENCODING';
+// What each try to open a cut stream again logs once its server has gone.
+const RECONNECT_LOG = 'Failed to load resource: net::ERR_CONNECTION_REFUSED';
 const REFUSED_LOG = 'Failed to load resource: the server responded with a status of 422';
 const ABORTED_LOG = 'Failed to load resource: net::ERR_FAILED';
 const SERVER_ERROR_LOG = 'Failed to load resource: the server responded with a status of 500';
@@ -1039,6 +1047,44 @@ function cutEventStreams(size) {
   };
 }
 
+// Ends each event stream the page opens from its start after its first `frames` events, as a proxy that cuts a
+// connection would; a stream opened again from an event, with ?from=, runs on.
+function endEventStreams(frames) {
+  const realFetch = window.fetch;
+  window.fetch = async (...args) => {
+    const response = await realFetch(...args);
+    const fromStart = !new URL(response.url).searchParams.has('from');
+    if (!response.headers.get('content-type')?.startsWith('text/event-stream') || !fromStart) return response;
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let text = '';
+    const sent = () => text.split('\n\n').filter((frame) => frame.startsWith('data:'));
+    for (let chunk = await reader.read(); !chunk.done && sent().length <= frames; chunk = await reader.read()) text += chunk.value;
+    reader.cancel();
+    const kept = sent().slice(0, frames).map((frame) => `${frame}\n\n`).join('');
+    return new Response(kept, { status: response.status, headers: response.headers });
+  };
+}
+
+// Ends each event stream the page opens `ms` after it opens, whatever it has brought, as a proxy's fixed timeout does.
+function endEventStreamsAfter(ms) {
+  const realFetch = window.fetch;
+  window.fetch = async (...args) => {
+    const response = await realFetch(...args);
+    if (!response.headers.get('content-type')?.startsWith('text/event-stream')) return response;
+    const reader = response.body.getReader();
+    const ending = new Promise((resolve) => setTimeout(resolve, ms, { done: true }));
+    const body = new ReadableStream({
+      async pull(controller) {
+        const { value, done } = await Promise.race([reader.read(), ending]);
+        if (!done) return controller.enqueue(value);
+        reader.cancel();
+        controller.close();
+      },
+    });
+    return new Response(body, { status: response.status, headers: response.headers });
+  };
+}
+
 // Keeps each event the server streams to the page in window.events, as it arrives, whatever the page holds back.
 function recordEvents() {
   window.events = [];
@@ -1053,7 +1099,7 @@ function recordEvents() {
       for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
         const frames = (buffer + chunk.value).split('\n\n');
         buffer = frames.pop();
-        for (const frame of frames) window.events.push(JSON.parse(frame.slice('data: '.length)));
+        for (const frame of frames.filter((f) => f.startsWith('data: '))) window.events.push(JSON.parse(frame.slice('data: '.length)));
       }
     })();
     return new Response(read, { status: response.status, headers: response.headers });
@@ -7057,7 +7103,86 @@ async function liveCutStream(url) {
     const cutName = 'a stream read one byte at a time, every frame split across reads, draws the same run';
     check('live', cutName, whole, `${nodes} nodes; ${await page.textContent('#run-status')}`);
   });
+
+  const opened = [];
+  const ended = (page) => {
+    page.on('request', (request) => request.url().includes('/events') && opened.push(new URL(request.url()).search));
+    return page.addInitScript(endEventStreams, CUT_AFTER_EVENTS);
+  };
+  await withPage('live', { url, sample: false, memos: true, before: ended }, async (page) => {
+    await page.click('#run-btn');
+    const done = await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
+    const nodes = await count(page, '.node');
+    const reopened = isDeepStrictEqual(opened, ['', `?from=${CUT_AFTER_EVENTS}`]);
+    const name = 'a stream cut after its first events is opened again from the events seen, and draws the same run';
+    check('live', name, done && reopened && nodes === SAMPLE_COUNTS.nodes, `${nodes} nodes; opened ${opened.join(' ')}; ${await page.textContent('#run-status')}`);
+  });
+
+  // As Apache answers while the server's workers are busy.
+  const refusedOnce = async (page) => {
+    await page.addInitScript(endEventStreams, CUT_AFTER_EVENTS);
+    let refused = false;
+    await page.route(reopening, (route) => {
+      if (refused) return route.continue();
+      refused = true;
+      return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'the demo is restarting' }) });
+    });
+  };
+  await withPage('live', { url, sample: false, memos: true, before: refusedOnce, expectedErrors: [UNAVAILABLE_LOG] }, async (page) => {
+    await page.click('#run-btn');
+    const done = await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
+    const nodes = await count(page, '.node');
+    const name = "a cut stream's reopening that a proxy refuses with a 503 is tried again, and the run draws whole";
+    check('live', name, done && nodes === SAMPLE_COUNTS.nodes, `${nodes} nodes; ${await page.textContent('#run-status')}`);
+  });
+
+  let release;
+  const released = new Promise((resolve) => (release = resolve));
+  let waiting;
+  const held = new Promise((resolve) => (waiting = resolve));
+  const lostThenHeld = async (page) => {
+    await page.addInitScript(endEventStreams, CUT_AFTER_EVENTS);
+    let tries = 0;
+    await page.route(reopening, async (route) => {
+      tries += 1;
+      if (tries === 1) return route.abort();
+      waiting();
+      await released;
+      return route.continue();
+    });
+  };
+  await withPage('live', { url, sample: false, memos: true, before: lostThenHeld, expectedErrors: [ABORTED_LOG] }, async (page) => {
+    await page.click('#run-btn');
+    await held;
+    await page.click('#new-tab-btn');
+    const meanwhile = await page.textContent('#run-status');
+    release();
+    await page.locator('.run-tab').first().click();
+    const done = await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
+    await page.locator('.run-tab').nth(1).click();
+    const after = await page.textContent('#run-status');
+    const name = "a stream's reopening lost on the way leaves no connection problem on another tab while it is tried again, or after";
+    check('live', name, done && ![meanwhile, after].includes(LOST_CONNECTION), `${meanwhile}; then ${after}`);
+  });
 }
+
+// Holds its server's model while a proxy cuts every stream after STREAM_CUT_MS, opened again each time with no event.
+async function liveReconnectsThroughAStall(url, server) {
+  const before = (page) => page.addInitScript(endEventStreamsAfter, STREAM_CUT_MS);
+  await withPage('live', { url, sample: false, memos: true, before }, async (page) => {
+    await send(page, `Which site logged the most incidents? ${STALLS}`);
+    const working = await becomes(page, roundOneWorking, null, LIVE_RUN_MS);
+    await page.waitForTimeout(STALL_MS);
+    const going = await page.textContent('#run-status');
+    server.release();
+    const done = await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
+    const name = `a stream a proxy cuts every ${STREAM_CUT_MS} ms, while the model stalls for ${STALL_MS / 1000} s, is opened again each time, and the run finishes`;
+    check('live', name, working && going.startsWith('running') && done, `${going}; then ${await page.textContent('#run-status')}`);
+  });
+}
+
+// A reopening of a cut stream, at ?from=.
+const reopening = (url) => url.pathname.endsWith('/events') && url.searchParams.has('from');
 
 // Serves `url`'s server under PREFIX, as the live demo's doorway does: streaming each answer as it comes, naming the
 // server as the host, and forwarding no Origin.
@@ -9367,7 +9492,7 @@ async function liveStaleToken(url) {
 
 // Stops the server it is given: its own.
 async function liveGoingThenLost(url, server) {
-  await withPage('live', { url, sample: false, memos: true, expectedErrors: [CUT_STREAM_LOG] }, async (page) => {
+  await withPage('live', { url, sample: false, memos: true, expectedErrors: [CUT_STREAM_LOG, RECONNECT_LOG] }, async (page) => {
     const posts = postsOf(page);
     await page.fill('#question', `Which site logged the most incidents? ${HANGS}`);
     await page.click('#run-btn');
@@ -9758,7 +9883,7 @@ async function liveContinueStopEarly(url, server) {
 
 // The server goes away while a continue goes.
 async function liveContinueLost(url, server) {
-  await withPage('live', { url, sample: false, memos: true, expectedErrors: [CUT_STREAM_LOG] }, async (page) => {
+  await withPage('live', { url, sample: false, memos: true, expectedErrors: [CUT_STREAM_LOG, RECONNECT_LOG] }, async (page) => {
     await stoppedRun(page, server);
     server.hold();
     await page.click(CONTINUE_BUTTON);
@@ -10565,7 +10690,7 @@ async function live() {
     await liveRefusalsThenFailure(url);
     await liveTitleBar(url);
   });
-  const stateful = [liveUnderPrefix, livePruned, liveFromRound1, liveSaved, liveImport, liveSession, liveKeySaves, liveLoadProblem, liveAskGoing, liveRerunSettings, liveGoingThenLost, liveStop, liveStopEarly, liveStopAsk, liveStopUnsent, liveContinueFailed, liveContinueStopped, liveContinueRefused, liveContinueFixable, liveContinueRedrawn, liveContinueStopEarly, liveContinueLost, liveFolds, liveFoldsStopped, liveFoldsJoined, liveSkips, liveContinueOlderEvents];
+  const stateful = [liveUnderPrefix, liveReconnectsThroughAStall, livePruned, liveFromRound1, liveSaved, liveImport, liveSession, liveKeySaves, liveLoadProblem, liveAskGoing, liveRerunSettings, liveGoingThenLost, liveStop, liveStopEarly, liveStopAsk, liveStopUnsent, liveContinueFailed, liveContinueStopped, liveContinueRefused, liveContinueFixable, liveContinueRedrawn, liveContinueStopEarly, liveContinueLost, liveFolds, liveFoldsStopped, liveFoldsJoined, liveSkips, liveContinueOlderEvents];
   for (const body of stateful) await withFakeServer(body);
   await withFakeServer(liveKeyStates, { GEMINI_API_KEY: ENVIRONMENT_KEY });
   await withFakeServer(liveServers);
