@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import plistlib
 import re
@@ -6,14 +7,17 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+import tiktoken.load
 
 from r3trace.app import serve
 from tests.app.bundle_check import (
     ENCRYPTED_PDF_TEXT,
+    STORE,
     built_by,
+    credential_store,
     encrypted_pdf_text,
-    keychain,
     loads,
+    no_downloads,
     pinned,
     round_trip,
     unlike_sparkles_docs,
@@ -154,9 +158,33 @@ def stalled() -> Iterator[StalledKeyring]:
     store.answer.set()
 
 
-def test_keychain_exits_on_a_store_that_is_not_the_macos_keychain():
-    with pytest.raises(SystemExit, match="finds FakeKeyring, not the macOS Keychain"):
-        keychain()
+def test_credential_store_exits_on_a_store_that_is_not_the_systems():
+    with pytest.raises(SystemExit, match=f"finds FakeKeyring, not {STORE}"):
+        credential_store()
+
+
+CL100K = "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
+CL100K_SHA256 = "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7"
+
+
+def test_a_tiktoken_copy_with_crlf_line_ends_as_litellms_windows_wheel_has_stops_the_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # tiktoken keeps a file by the SHA-1 of its URL, as litellm's copies are named.
+    name = hashlib.sha1(CL100K.encode()).hexdigest()
+    spec = importlib.util.find_spec("litellm")
+    assert spec and spec.submodule_search_locations
+    litellms = Path(
+        spec.submodule_search_locations[0], "litellm_core_utils", "tokenizers"
+    )
+    # LF, as on PyPI but in litellm's Windows wheel, then as there.
+    lf = (litellms / name).read_bytes().replace(b"\r\n", b"\n")
+    (tmp_path / name).write_bytes(lf.replace(b"\n", b"\r\n"))
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(tiktoken.load, "read_file", tiktoken.load.read_file)
+    no_downloads()
+    with pytest.raises(SystemExit, match=f"would download {CL100K}"):
+        tiktoken.load.read_file_cached(CL100K, CL100K_SHA256)
 
 
 def test_round_trip_saves_reads_back_and_deletes_a_throwaway_item():

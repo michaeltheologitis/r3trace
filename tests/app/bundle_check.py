@@ -3,6 +3,11 @@
     APP/Contents/Frameworks/Python.framework/Versions/3.14/bin/python3 -I -B \\
         tests/app/bundle_check.py APP CONSTRAINTS BUILD_CONSTRAINTS
 
+or the Windows app's folder as installed, APP, for .github/workflows/windows-app.yml,
+with a Python of the app's version, since the app has no python.exe; there its code
+and packages are in APP itself, its compiled files are .pyd, and its store is Windows'
+Credential Manager, and nothing past the server's stop is checked.
+
 It puts the app's code and packages on the path as the app's launcher does, and checks
 that the packages there but the project are exactly the ones CONSTRAINTS, the build's
 `uv export` of uv.lock, pins for this Python, at its versions, and that the project was
@@ -46,6 +51,7 @@ if TYPE_CHECKING:
     from keyring.backend import KeyringBackend
     from packaging.specifiers import SpecifierSet
 
+WINDOWS = sys.platform == "win32"
 BUNDLED = (
     "r3trace",
     "litellm",
@@ -54,13 +60,28 @@ BUNDLED = (
     "tiktoken",
     "fastuuid",
     "toga",
-    # Toga's Mac web view, which loads AppKit and WebKit.
-    "toga_cocoa.widgets.webview",
-    # Toga's Mac dialogs, the Save panel a tab is saved through among them.
-    "toga_cocoa.dialogs",
-    # keyring's Keychain calls, which load the Security framework.
-    "keyring.backends.macOS.api",
+    *(
+        (
+            # Toga's Windows web view and dialogs, which load .NET and WebView2.
+            "toga_winforms.widgets.webview",
+            "toga_winforms.dialogs",
+            "keyring.backends.Windows",
+        )
+        if WINDOWS
+        else (
+            # Toga's Mac web view, which loads AppKit and WebKit.
+            "toga_cocoa.widgets.webview",
+            # Toga's Mac dialogs, the Save panel a tab is saved through among them.
+            "toga_cocoa.dialogs",
+            # keyring's Keychain calls, which load the Security framework.
+            "keyring.backends.macOS.api",
+        )
+    ),
 )
+COMPILED = "*.pyd" if WINDOWS else "*.so"
+STORE = "Credential Manager" if WINDOWS else "the Keychain"
+# What litellm counts tokens with, from its own copies: tiktoken checks each by hash.
+ENCODINGS = ("cl100k_base", "o200k_base")
 # On Windows pycryptodome gives each of its plain libraries a PyInit that returns NULL,
 # so those are loaded, not imported.
 WINDOWS_PLAIN_LIBRARIES = ("Crypto.",)
@@ -94,7 +115,7 @@ def compiled(packages: Path) -> dict[str, Path]:
         ".".join(
             path.relative_to(packages).with_name(path.name.split(".")[0]).parts
         ): path
-        for path in sorted(packages.rglob("*.so"))
+        for path in sorted(packages.rglob(COMPILED))
     }
 
 
@@ -167,14 +188,15 @@ def built_by(packages: Path, build_constraints: Path) -> str:
     return generator
 
 
-def keychain() -> "KeyringBackend":
-    """The store keyring finds, which must be its macOS Keychain's."""
+def credential_store() -> "KeyringBackend":
+    """The store keyring finds, which must be the system's: the macOS Keychain, or
+    Windows' Credential Manager."""
     import keyring
-    from keyring.backends import macOS
+    from keyring.backends import Windows, macOS
 
     store = keyring.get_keyring()
-    if not isinstance(store, macOS.Keyring):
-        sys.exit(f"keyring finds {type(store).__qualname__}, not the macOS Keychain")
+    if not isinstance(store, Windows.WinVaultKeyring if WINDOWS else macOS.Keyring):
+        sys.exit(f"keyring finds {type(store).__qualname__}, not {STORE}")
     return store
 
 
@@ -196,7 +218,7 @@ def round_trip(store: "KeyringBackend") -> None:
     worker.start()
     worker.join(KEYCHAIN_SECONDS)
     if worker.is_alive():
-        sys.exit(f"the Keychain did not answer within {KEYCHAIN_SECONDS} s")
+        sys.exit(f"{STORE} did not answer within {KEYCHAIN_SECONDS} s")
     if read != [password, None]:
         sys.exit("a throwaway item was not saved, read back as saved, and deleted")
 
@@ -297,6 +319,18 @@ def sparkle_signed(app: Path) -> list[str]:
     return signed
 
 
+def no_downloads() -> None:
+    """Have tiktoken stop the check where it would download a file, as it does for
+    any of litellm's copies that fails its hash, before litellm loads one: the CRLF
+    copies litellm's Windows wheel ships do (.github/windows/lf_tokenizers.py)."""
+    import tiktoken.load
+
+    def download(blobpath: str) -> bytes:
+        sys.exit(f"tiktoken would download {blobpath}: the app's copy fails its hash")
+
+    tiktoken.load.read_file = download
+
+
 def answers(url: str) -> bool:
     try:
         urlopen(url, timeout=TIMEOUT_SECONDS).close()
@@ -306,10 +340,11 @@ def answers(url: str) -> bool:
 
 
 def main(app: Path, constraints: Path, build_constraints: Path) -> None:
-    resources = app / "Contents" / "Resources"
+    resources = app if WINDOWS else app / "Contents" / "Resources"
     packages = resources / "app_packages"
     sys.path.append(str(resources / "app"))
     site.addsitedir(str(packages))
+    no_downloads()
     count = pinned(packages, constraints)
     print(f"{count} packages under app_packages but {PROJECT}: each as uv.lock pins it")
     generator = built_by(packages, build_constraints)
@@ -320,10 +355,17 @@ def main(app: Path, constraints: Path, build_constraints: Path) -> None:
     for name, path in modules.items():
         loads(name, path, resources)
     print(f"{len(modules)} compiled files under app_packages: each loads or imports")
-    store = keychain()
+    # Where litellm points tiktoken at its copies, as its count of tokens does.
+    import litellm.litellm_core_utils.default_encoding  # noqa: F401
+    import tiktoken
+
+    for encoding in ENCODINGS:
+        tiktoken.get_encoding(encoding)
+    print(f"{', '.join(ENCODINGS)}: litellm's copies pass tiktoken's hash, no download")
+    store = credential_store()
     print(f"keyring finds {type(store).__module__}.{type(store).__qualname__}")
     round_trip(store)
-    print(f"{THROWAWAY_SERVICE}: saved, read back and deleted in the Keychain")
+    print(f"{THROWAWAY_SERVICE}: saved, read back and deleted in {STORE}")
 
     from r3trace import __version__
     from r3trace.app import serve
@@ -351,6 +393,8 @@ def main(app: Path, constraints: Path, build_constraints: Path) -> None:
     if answers(f"{base_url}/"):
         sys.exit("the server still answers after its stop")
     print("stopped: nothing answers")
+    if WINDOWS:
+        return
     info = plistlib.loads((app / "Contents" / "Info.plist").read_bytes())
     identifier = info.get("CFBundleIdentifier")
     if identifier != MAC_APP_KEY_SERVICE:

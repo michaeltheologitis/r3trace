@@ -1,0 +1,299 @@
+name: Windows app
+
+# Unsigned unless `sign` is set: only a run on main or a v* tag, through the
+# windows-signing environment, may sign, with Azure Artifact Signing, which trusts that
+# environment's OIDC token (no stored secret).
+on:
+  pull_request:
+    paths:
+      - "src/r3trace/**"
+      - "icons/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - "tests/app/bundle_check.py"
+      - ".github/briefcase/**"
+      - ".github/windows/**"
+      - ".github/workflows/windows-app.yml"
+  workflow_dispatch:
+    inputs:
+      sign:
+        description: Sign the app and its .msi
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      sign:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  # Not github.workflow, which in a workflow_call is the caller's, and so its group.
+  group: windows-app-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Otherwise importing litellm fetches its price map from GitHub.
+  LITELLM_LOCAL_MODEL_COST_MAP: "True"
+  # uv.lock's pins and hashes, for the bundle and for the backend that builds it.
+  CONSTRAINTS: build/constraints.txt
+  BUILD_CONSTRAINTS: build/build-constraints.txt
+  # Where pyproject.toml's requirement_installer_args has pip find every wheel.
+  WHEELS: build/wheels
+  # What the .msi installs: Briefcase's build of the app.
+  BUNDLE: build/r3trace/windows/app/src
+  # Michael's Azure Artifact Signing account. The app registration whose federated
+  # credential trusts the windows-signing environment's OIDC token is that
+  # environment's AZURE_CLIENT_ID, AZURE_TENANT_ID and AZURE_SUBSCRIPTION_ID variables.
+  SIGNING_ENDPOINT: https://eus.codesigning.azure.net/
+  SIGNING_ACCOUNT: r3trace
+  CERTIFICATE_PROFILE: r3trace
+
+jobs:
+  app:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    # An empty name is no environment: no approval, and no token Azure trusts.
+    environment: ${{ inputs.sign && 'windows-signing' || '' }}
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          version: "0.13.7"
+          # The release's uv-x86_64-pc-windows-msvc.zip.sha256.
+          checksum: 0cdc5b38fe5a8168ed6a25814f5ba43c21d313dd3187314fccb37b7cec46e021
+          enable-cache: false
+      # --locked fails here if uv.lock is out of date with pyproject.toml.
+      - name: Pin the bundle and its build to uv.lock
+        run: |
+          uv export --locked --no-dev --extra app --group windows-app --no-emit-project --output-file "$CONSTRAINTS"
+          uv export --locked --only-group build-backend --no-emit-project --output-file "$BUILD_CONSTRAINTS"
+      - name: Install Briefcase from its own uv.lock, by hash
+        run: |
+          uv export --project .github/briefcase --locked --no-emit-project --output-file "$RUNNER_TEMP/briefcase.txt"
+          uv venv --python 3.14 "$RUNNER_TEMP/briefcase"
+          uv pip install --python "$RUNNER_TEMP/briefcase" --require-hashes --only-binary :all: -r "$RUNNER_TEMP/briefcase.txt"
+          echo "BRIEFCASE=$RUNNER_TEMP/briefcase/Scripts" >> "$GITHUB_ENV"
+      # Here, as Briefcase's pip: x64 Windows and Python 3.14, so pip picks its wheels.
+      - name: Download the bundle's wheels, by uv.lock's hashes
+        run: '"$BRIEFCASE/python.exe" -m pip download --require-hashes --only-binary :all: --no-deps --dest "$WHEELS" -r "$CONSTRAINTS" -r "$BUILD_CONSTRAINTS"'
+      # Once more on a failure: its download of rcedit from GitHub has failed once.
+      - name: Build the app
+        id: build
+        run: |
+          echo "version=$(uv version --short)" >> "$GITHUB_OUTPUT"
+          "$BRIEFCASE/briefcase.exe" build windows app --no-input || "$BRIEFCASE/briefcase.exe" build windows app --no-input
+      - name: Give the app litellm's tokenizer files with LF line ends (.github/windows)
+        run: |
+          tokenizers="$BUNDLE/app_packages/litellm/litellm_core_utils/tokenizers"
+          "$BRIEFCASE/python.exe" -I .github/windows/lf_tokenizers.py "$tokenizers" "$tokenizers"
+      # After the build, so that pip and the build backend run before Azure's login.
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        if: inputs.sign
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      # Every .exe, .dll and .pyd Windows wouldn't take as signed already: Smart App
+      # Control blocks an unsigned .pyd. Those Microsoft or Python signed keep theirs.
+      - name: List the app's code to sign
+        if: inputs.sign
+        id: unsigned
+        shell: pwsh
+        run: |
+          $code = Get-ChildItem $env:BUNDLE -Recurse -File -Include *.exe, *.dll, *.pyd
+          $unsigned = $code | Where-Object { (Get-AuthenticodeSignature $_.FullName).Status -ne "Valid" }
+          "$($unsigned.Count) of $($code.Count) to sign"
+          "files=$($unsigned.FullName -join ',')" >> $env:GITHUB_OUTPUT
+      - name: Sign the app's code
+        if: inputs.sign
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ env.SIGNING_ENDPOINT }}
+          signing-account-name: ${{ env.SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ env.CERTIFICATE_PROFILE }}
+          files: ${{ steps.unsigned.outputs.files }}
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      # --adhoc-sign: Briefcase's own signing takes a certificate in the runner's store.
+      - name: Package the app in an .msi
+        run: |
+          "$BRIEFCASE/briefcase.exe" package windows app --adhoc-sign --no-input
+          mv dist/R3Trace-*.msi dist/R3Trace.msi
+      - name: Sign the .msi
+        if: inputs.sign
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ env.SIGNING_ENDPOINT }}
+          signing-account-name: ${{ env.SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ env.CERTIFICATE_PROFILE }}
+          files: ${{ github.workspace }}\dist\R3Trace.msi
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      # As a user would: for them alone, under %LOCALAPPDATA%\Programs, with no prompt.
+      - name: Install the app from its .msi
+        shell: pwsh
+        run: |
+          $msi = (Resolve-Path dist\R3Trace.msi).Path
+          $install = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/i `"$msi`" /qn /l*v `"$env:RUNNER_TEMP\msi.log`""
+          if ($install.ExitCode -ne 0) {
+            Write-Output "::error::msiexec exited with $($install.ExitCode)."
+            exit 1
+          }
+          $app = Join-Path $env:LOCALAPPDATA "Programs\Michael Theologitis\R3Trace"
+          if (-not (Test-Path "$app\R3Trace.exe")) {
+            Write-Output "::error::The .msi installed no $app\R3Trace.exe."
+            exit 1
+          }
+          "APP=$app" >> $env:GITHUB_ENV
+      # As installed, and the .msi it came in.
+      - name: Check that the app's code and its .msi are signed
+        if: inputs.sign
+        id: signed
+        shell: pwsh
+        run: |
+          $code = Get-ChildItem $env:APP -Recurse -File -Include *.exe, *.dll, *.pyd
+          $all = @($code) + @(Get-Item dist\R3Trace.msi)
+          $bad = $all | Where-Object { (Get-AuthenticodeSignature $_.FullName).Status -ne "Valid" }
+          $msi = Get-AuthenticodeSignature dist\R3Trace.msi
+          "$($all.Count - $bad.Count) of $($all.Count) signed and valid; the .msi by $($msi.SignerCertificate.Subject)"
+          "signer=$($msi.SignerCertificate.Subject)" >> $env:GITHUB_OUTPUT
+          if ($bad) {
+            $bad | ForEach-Object { "$((Get-AuthenticodeSignature $_.FullName).Status): $($_.FullName)" }
+            Write-Output "::error::$($bad.Count) of the app's files have no valid signature."
+            exit 1
+          }
+      # With a Python of the app's, as the app has no python.exe.
+      - name: Check the installed app
+        timeout-minutes: 10
+        run: |
+          python=$(uv python find --system 3.14)
+          echo "PYTHON=$python" >> "$GITHUB_ENV"
+          "$python" -I -B tests/app/bundle_check.py "$APP" "$CONSTRAINTS" "$BUILD_CONSTRAINTS"
+      # Without its icon, Briefcase falls back to its placeholder and only says so.
+      - name: Check that the app's icon is icons/r3trace.ico
+        run: |
+          found=$(find build/r3trace/windows/app -name '*.ico' -exec cmp -s icons/r3trace.ico {} \; -print)
+          if [ -z "$found" ]; then
+            echo "::error::No icon in the app is icons/r3trace.ico."
+            exit 1
+          fi
+          echo "$found"
+      # Briefcase's stub sends Python's stdout, where uvicorn logs each request, and its
+      # stderr, where r3trace and uvicorn log their lines, where they were redirected.
+      - name: Open the app's window, again, and close it
+        shell: pwsh
+        run: |
+          $log = "$env:RUNNER_TEMP\app"
+          $env:R3TRACE_LOG_LEVEL = "INFO"
+          $exe = "$env:APP\R3Trace.exe"
+          $app = Start-Process $exe -PassThru -RedirectStandardOutput "$log.out" -RedirectStandardError "$log.err"
+          # So that ExitCode is there once it ends.
+          $null = $app.Handle
+          $port = $null
+          for ($i = 0; $i -lt 60 -and -not $port -and -not $app.HasExited; $i++) {
+            Start-Sleep 1
+            $port = (Get-NetTCPConnection -State Listen -OwningProcess $app.Id -ErrorAction SilentlyContinue | Select-Object -First 1).LocalPort
+          }
+          if (-not $port) {
+            Write-Output "::error::The app served nothing within 60 s."
+            exit 1
+          }
+          # The page stores its settings by its origin, so every launch takes the same port.
+          $own = & $env:PYTHON -I -B -c "import site, sys; sys.path.append(sys.argv[1]); site.addsitedir(sys.argv[2]); from r3trace.app.window import PORT; print(PORT)" "$env:APP\app" "$env:APP\app_packages"
+          if ("$port" -ne "$own") {
+            Write-Output "::error::The app serves on port $port, not on its own, $own."
+            exit 1
+          }
+          $page = Invoke-WebRequest "http://127.0.0.1:$port/" -UseBasicParsing
+          [regex]::Match($page.Content, '<title>.*?</title>').Value
+          # Only the window's page asks for /api/keys with the token.
+          $keys = '"GET /api/keys HTTP/1.1" 200'
+          for ($i = 0; $i -lt 30 -and -not (Select-String -Quiet -SimpleMatch $keys "$log.out"); $i++) { Start-Sleep 2 }
+          if (-not (Select-String -Quiet -SimpleMatch $keys "$log.out")) {
+            Write-Output "::error::The window's page never asked the server for /api/keys with the token."
+            exit 1
+          }
+          # A second launch, which Windows makes, must leave the first's window to it.
+          $second = Start-Process $exe -PassThru -RedirectStandardOutput "$log-second.out" -RedirectStandardError "$log-second.err"
+          $null = $second.Handle
+          if (-not $second.WaitForExit(30000)) {
+            Stop-Process -Id $second.Id -Force
+            Write-Output "::error::A second launch kept running."
+            exit 1
+          }
+          Get-Content "$log-second.err"
+          if ($second.ExitCode -ne 0 -or $app.HasExited -or -not (Select-String -Quiet -SimpleMatch "open already" "$log-second.err")) {
+            Write-Output "::error::A second launch didn't end at once, leaving the first's window to it."
+            exit 1
+          }
+          # The screenshot, maximized: the window's size is the runner's screen's and more.
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          Add-Type -Namespace Check -Name Win -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr hWnd, int nCmdShow);'
+          $app.Refresh()
+          $null = [Check.Win]::ShowWindow($app.MainWindowHandle, 3)
+          Start-Sleep 3
+          $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $shot = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+          [System.Drawing.Graphics]::FromImage($shot).CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+          $shot.Save("$env:RUNNER_TEMP\window.png")
+          # Close the window, as its close button does: the app must stop its server as it ends.
+          $started = Get-Date
+          $null = $app.CloseMainWindow()
+          if (-not $app.WaitForExit(20000)) {
+            Stop-Process -Id $app.Id -Force
+            Write-Output "::error::The app didn't end within 20 s of its window's close."
+            exit 1
+          }
+          "Closed: ended with $($app.ExitCode) after $([int]((Get-Date) - $started).TotalSeconds) s"
+          # uvicorn's last line once its shutdown is done.
+          if ($app.ExitCode -ne 0 -or -not (Select-String -Quiet -SimpleMatch "Finished server process" "$log.err")) {
+            Write-Output "::error::The app ended on its window's close without stopping its server."
+            exit 1
+          }
+      - name: The app's log
+        if: failure()
+        shell: pwsh
+        run: |
+          foreach ($file in "app.out", "app.err", "app-second.out", "app-second.err") {
+            if (Test-Path "$env:RUNNER_TEMP\$file") { "--- $file"; Get-Content "$env:RUNNER_TEMP\$file" -Tail 200 }
+          }
+          if (Test-Path "$env:RUNNER_TEMP\msi.log") { "--- msi.log"; Get-Content "$env:RUNNER_TEMP\msi.log" -Tail 60 }
+      - name: The app's version, signature and sizes
+        env:
+          VERSION: ${{ steps.build.outputs.version }}
+          SIGNED_BY: ${{ steps.signed.outputs.signer }}
+        run: |
+          {
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Version | $VERSION |"
+            echo "| Signed by | ${SIGNED_BY:-nobody: unsigned} |"
+            echo "| Installed in | \`$APP\` |"
+            echo "| Installed app | $(du -sh "$APP" | cut -f1) |"
+            echo "| \`R3Trace.msi\` | $(du -h dist/R3Trace.msi | cut -f1) |"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.sign && 'r3trace-windows-app-signed' || 'r3trace-windows-app' }}
+          path: dist/R3Trace.msi
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: windows-window-screenshot
+          path: ${{ runner.temp }}/window.png
+          if-no-files-found: ignore

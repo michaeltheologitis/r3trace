@@ -1,9 +1,11 @@
-"""The Mac app's window (r3trace.app.window), with Toga faked at the screen."""
+"""The desktop apps' window (r3trace.app.window), with Toga faked at the screen: the
+Mac app's, and with ``opened_on_windows`` the Windows app's."""
 
 import asyncio
 import json
 import os
 import runpy
+import secrets
 import sys
 import threading
 import time
@@ -70,6 +72,25 @@ QUIT_BOUND_SECONDS = window.QUIT_SECONDS + 1
 WINDOW_THREAD = "window"
 
 
+class FakeWebView2:
+    """Toga 0.5.7's Windows web view, under Toga's: WebView2 with its settings as
+    Toga leaves them, a browser's, which it hands what waits for them at once."""
+
+    def __init__(self) -> None:
+        self.settings = SimpleNamespace(
+            AreDevToolsEnabled=True,
+            AreDefaultContextMenusEnabled=True,
+            AreBrowserAcceleratorKeysEnabled=True,
+            IsStatusBarEnabled=True,
+        )
+        self.native = SimpleNamespace(
+            CoreWebView2=SimpleNamespace(Settings=self.settings)
+        )
+
+    def run_after_initialization(self, task: Callable[[], None]) -> None:
+        task()
+
+
 class FakeWebView:
     """Toga's web view: it keeps the scripts it is asked to run, in ``scripts``, and
     answers the window's query of the page's controls with ``controls``, or, for a
@@ -81,6 +102,7 @@ class FakeWebView:
         self.url = url
         self.on_webview_load: Callable[..., Any] | None = None
         self.scripts: list[str] = []
+        self._impl = FakeWebView2()
 
     def evaluate_javascript(self, javascript: str) -> asyncio.Future[str | None]:
         self.scripts.append(javascript)
@@ -190,7 +212,8 @@ class FakeApp:
     not, or with ``quits_mid_save``, once the tab's Save dialog is open; or with
     ``quits_from_dock``, as the Dock's Quit or a logout does, noting what that left
     done, ``ended``, by the time it returns, if it does. Its event loop runs while the
-    page is read, as Toga's does."""
+    page is read, as Toga's does. Once ``on_exit`` has answered, it notes what that
+    left done, ``quit_left``."""
 
     app: "FakeApp"
     saving: dict[str, str] | None = None
@@ -206,10 +229,12 @@ class FakeApp:
         formal_name: str,
         app_id: str,
         app_name: str,
+        author: str | None,
         startup: Callable[..., FakeWebView],
         on_exit: Callable[..., bool],
     ) -> None:
         self.named = (formal_name, app_id, app_name)
+        self.author = author
         self.startup = startup
         self.on_exit = on_exit
         self.main_window = FakeWindow()
@@ -239,6 +264,8 @@ class FakeApp:
             self.ended = (hidden, refuses(self.url), [*self.exits])
         else:
             self.quits = self.on_exit(self)
+            hidden = all(shown.hidden for shown in self.windows)
+            self.quit_left = (hidden, refuses(self.url), [*self.exits])
         await reading
 
     def read_page(self) -> None:
@@ -267,6 +294,19 @@ class FakeApp:
 @pytest.fixture
 def opened(monkeypatch: pytest.MonkeyPatch, objc: FakeObjC) -> list[FakeApp]:
     """The apps the window opens, in a Mac app without Sparkle."""
+    monkeypatch.setattr(window, "WINDOWS", False)
+    return opening(monkeypatch)
+
+
+@pytest.fixture
+def opened_on_windows(monkeypatch: pytest.MonkeyPatch) -> list[FakeApp]:
+    """The apps the window opens, in the Windows app."""
+    monkeypatch.setattr(window, "WINDOWS", True)
+    return opening(monkeypatch)
+
+
+def opening(monkeypatch: pytest.MonkeyPatch) -> list[FakeApp]:
+    """Has the window open fake Toga apps, each kept, as it opens, in the list."""
     apps: list[FakeApp] = []
 
     class OpenedApp(FakeApp):
@@ -292,6 +332,14 @@ def exits(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[int]]:
     for running in threading.enumerate():
         if running.name == WINDOW_THREAD:
             running.join()
+
+
+@pytest.fixture(autouse=True)
+def own_instance(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A name of the test's own for the mutex a launch on Windows holds, never the
+    Windows app's: this process holds each it takes until it ends."""
+    mutex = f"Local\\r3trace-test-{secrets.token_hex(8)}"
+    monkeypatch.setattr(window, "INSTANCE_MUTEX", mutex)
 
 
 @pytest.fixture(autouse=True)
@@ -765,3 +813,57 @@ def test_the_server_stops_when_toga_cannot_start(monkeypatch: pytest.MonkeyPatch
     with pytest.raises(RuntimeError):
         window.main()
     assert [thread for thread in threading.enumerate() if thread not in before] == []
+
+
+def test_on_windows_the_window_opens_its_page_with_its_title_bar_and_save_dialog(
+    opened_on_windows: list[FakeApp],
+):
+    window.main()
+    (app,) = opened_on_windows
+    assert (app.page.status_code, app.keys.status_code) == (200, 200)
+    assert [shown.size for shown in app.windows] == [window.WINDOW_SIZE]
+    assert "titlebar" not in launch_of(app)
+    assert launch_of(app)["save"] == ["dialog"]
+
+
+def test_on_windows_the_web_view_has_none_of_a_browsers_controls(
+    opened_on_windows: list[FakeApp],
+):
+    window.main()
+    (app,) = opened_on_windows
+    assert vars(app.webview._impl.settings) == {
+        "AreDevToolsEnabled": False,
+        "AreDefaultContextMenusEnabled": False,
+        "AreBrowserAcceleratorKeysEnabled": False,
+        "IsStatusBarEnabled": False,
+    }
+
+
+def test_on_windows_toga_keeps_the_pages_settings_under_the_projects_author(
+    opened_on_windows: list[FakeApp],
+):
+    config = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
+    [author] = config["project"]["authors"]
+    window.main()
+    (app,) = opened_on_windows
+    assert app.author == window.AUTHOR == author["name"]
+
+
+def test_on_windows_closing_the_window_hides_it_and_stops_the_server_as_it_ends(
+    opened_on_windows: list[FakeApp],
+):
+    window.main()
+    (app,) = opened_on_windows
+    hidden, stopped, exited = app.quit_left
+    assert (hidden, stopped, exited) == (True, True, [0])
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="the mutex a launch holds is Windows'"
+)
+def test_on_windows_a_second_launch_finds_the_first_and_opens_nothing(
+    opened_on_windows: list[FakeApp],
+):
+    window.main()
+    window.main()
+    assert len(opened_on_windows) == 1
