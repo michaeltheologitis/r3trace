@@ -87,6 +87,12 @@ LOAD_DOTENV = True
 # public mode turns it off.
 USER_OVERLAYS = True
 
+# Whether reasoning may take the coding path, which runs code the model writes: when a
+# config asks for it, or the direct path's prompt doesn't fit or its replies don't fit
+# their schema. Turned off, reasoning fails there instead. The app's public mode turns
+# it off.
+RUN_MODEL_CODE = True
+
 # The smallest value of each cap a run can execute under, keyed as in the snapshot.
 _FLOORS: dict[str, int] = {
     "doc_workers": 1,

@@ -89,6 +89,7 @@ from r3trace.documents import _EXTRACTORS, TEXT_SUFFIXES, _PdfNoText, read_docum
 from r3trace.masking import MASK
 from r3trace.runs import run_lock
 from r3trace.settings import CONFIGS_DIR
+from r3trace.stages.reasoning import CODING_AGENT_OFF
 from tests.documents import (
     CERTIFICATE_ENCRYPTION,
     CORRUPT_DOCX,
@@ -3606,6 +3607,59 @@ def test_public_start_deletes_only_leftover_session_folders(
         _server(listener, logs_dir, None, public=True)
     assert sorted(logs_dir.iterdir()) == sorted(
         [*kept, logs_dir / "session-fedcba9876543210"]
+    )
+
+
+@pytest.mark.parametrize("public_mode", [True, False], ids=["public", "launch"])
+def test_only_a_public_server_turns_off_dotenv_overlays_and_code_the_model_writes(
+    socket_folder: Path, logs_dir: Path, public_mode: bool
+):
+    with listen_unix(socket_folder / SOCKET_NAME) as listener:
+        _server(listener, logs_dir, None, public=public_mode)
+    switches = (settings.LOAD_DOTENV, settings.USER_OVERLAYS, settings.RUN_MODEL_CODE)
+    assert switches == (not public_mode,) * 3
+
+
+@pytest.mark.enable_socket
+@pytest.mark.allow_hosts(["127.0.0.1"])
+def test_a_public_run_that_needs_the_coding_agent_fails_plainly_in_reasoning(
+    llm: FakeLLM, logs_dir: Path
+):
+    llm.answers(reasoning="not JSON")
+    url, stop = serve(logs_dir=logs_dir, completion=llm, public=True)
+    try:
+        with httpx2.Client(
+            base_url=url, timeout=GATE_TIMEOUT_SECONDS, trust_env=False
+        ) as http:
+            http.headers.update(new_session(http))
+            run_id = http.post("/api/runs", json=run_body()).json()["run_id"]
+            last = events_in(http.get(f"/api/runs/{run_id}/events").text)[-1]
+    finally:
+        stop()
+    assert (last["type"], last["stage"], last["needs_code"]) == (
+        "run_failed",
+        "reasoning",
+        True,
+    )
+    assert last["error"] == f"CodingAgentOff: {CODING_AGENT_OFF}"
+    reasoning = [
+        request for request in llm.requests if stage_of(request) == "reasoning"
+    ]
+    assert len(reasoning) == settings.REASONING_MAX_ATTEMPTS
+    assert all("response_format" in request for request in reasoning)
+
+
+def test_a_public_run_that_needs_the_coding_agent_is_not_continued(
+    tab: TestClient, llm: FakeLLM, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(settings, "RUN_MODEL_CODE", False)
+    llm.answers(reasoning="not JSON")
+    run_id = start_run(tab)
+    assert run_events(tab, run_id)[-1]["needs_code"] is True
+    response = continue_run(tab, run_id)
+    assert (response.status_code, response.json()) == (
+        409,
+        {"error": UNCONTINUED["needs_code"]},
     )
 
 
