@@ -70,6 +70,8 @@ PARSE_HEADING = re.compile(r"\ADocument ID: (\w+)\n\n")
 # The heading of each piece of evidence a claims or linking request shows.
 EVIDENCE_HEADING = re.compile(r"^### (?:Quote|Document) ID: (\S+)$", re.MULTILINE)
 GATE_TIMEOUT_SECONDS = 10
+# What writing over a folder as over a file raises: Windows says access denied.
+FOLDER_WRITE_ERROR = "PermissionError" if os.name == "nt" else "IsADirectoryError"
 UNSCRIPTED_SHOWN_CHARS = 200
 TWO_LINE_MEMOS = {
     "q3/halloran.txt": "Halloran memo\nThe Halloran memo logs two sites.",
@@ -450,7 +452,7 @@ def skipping(llm: FakeLLM, *unparsed: str) -> None:
 def the_runs_own_files(run_dir: Path) -> dict[str, bytes]:
     """Every file in ``run_dir`` but those under ``asks/``, by path."""
     return {
-        str(path.relative_to(run_dir)): path.read_bytes()
+        path.relative_to(run_dir).as_posix(): path.read_bytes()
         for path in run_dir.rglob("*")
         if path.is_file() and path.relative_to(run_dir).parts[0] != "asks"
     }
@@ -463,12 +465,12 @@ def predating_resume(run_dir: Path) -> None:
 
 def reading_moved_prompts(run_dir: Path) -> None:
     """A ``./prompts`` overlay of the parsing prompt the run read, which shadows it."""
-    manifest = json.loads((run_dir / "manifest.json").read_text())
+    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
     stage = "structuring/parsing"
     read = Path(manifest["sources"]["prompts"][stage])
     overlay = Path("prompts") / stage / read.name
     overlay.parent.mkdir(parents=True)
-    overlay.write_text(read.read_text())
+    overlay.write_bytes(read.read_bytes())
 
 
 def unscripted(request: Request) -> UnscriptedRequest:
@@ -715,9 +717,9 @@ def in_json(name: str, change: Callable[[Any], None]) -> Callable[[Path], None]:
     """Rewrites the JSON file ``name`` of a run folder after ``change``."""
 
     def rewrite(run_dir: Path) -> None:
-        data = json.loads((run_dir / name).read_text())
+        data = json.loads((run_dir / name).read_text(encoding="utf-8"))
         change(data)
-        (run_dir / name).write_text(json.dumps(data))
+        (run_dir / name).write_text(json.dumps(data), encoding="utf-8")
 
     return rewrite
 
@@ -773,7 +775,7 @@ class FileKeyring(KeyringBackend):
 
     def _stored(self) -> dict[str, dict[str, str]]:
         path = Path(os.environ[KEYRING_FILE])
-        return json.loads(path.read_text()) if path.exists() else {}
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
 
     def get_password(self, service: str, username: str) -> str | None:
         return self._stored().get(service, {}).get(username)

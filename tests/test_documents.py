@@ -968,7 +968,8 @@ def write_folder_with_links(root: Path) -> None:
         "hub/snapshot/second.txt": "../blobs/3c4d",
     }
     for name, target in links.items():
-        (root / name).symlink_to(target)
+        # As a Path, in the system's separators: a Windows link's target takes no "/".
+        (root / name).symlink_to(Path(target))
 
 
 @pytest.mark.parametrize(
@@ -1004,14 +1005,20 @@ def test_a_walk_logs_each_file_that_resolves_outside_the_folder(tmp_path, caplog
     assert list(documents.values()) == FOLDER_DOCUMENTS
     assert [
         r.getMessage() for r in caplog.records if r.name == "r3trace.documents"
-    ] == [f"folder/link.txt: resolves outside {tmp_path / 'folder'}; skipping it"]
+    ] == [
+        f"{Path('folder/link.txt')}: resolves outside {tmp_path / 'folder'}; skipping it"
+    ]
 
 
 @pytest.mark.parametrize(
     ("pattern", "skipped"),
     [
         ("folder/*/*.txt", "folder/linkdir/b.txt"),
-        ("folder/*/../../secret.txt", "folder/blobs/../../secret.txt"),
+        # Windows drops a ".." and the part before it without looking: there
+        # "folder/*/../../secret.txt" is secret.txt, a file named directly, and
+        # linkdir/../.. is where blobs/../.. is. So "secre?" keeps this a glob, and
+        # "b*" matches blobs alone.
+        ("folder/b*/../../secre?.txt", "folder/blobs/../../secret.txt"),
     ],
     ids=["through-a-linked-folder", "climbing-out-after-a-wildcard"],
 )
@@ -1023,10 +1030,11 @@ def test_a_glob_that_leaves_its_folder_finds_nothing_and_logs_why(
         caplog.at_level(logging.WARNING, logger="r3trace.documents"),
         pytest.raises(FileNotFoundError, match="No documents found at"),
     ):
-        read_documents(pattern)
+        read = read_documents(pattern)
+        pytest.fail(f"read {read}, having logged {caplog.messages}")
     assert [
         r.getMessage() for r in caplog.records if r.name == "r3trace.documents"
-    ] == [f"{skipped}: resolves outside {tmp_path / 'folder'}; skipping it"]
+    ] == [f"{Path(skipped)}: resolves outside {tmp_path / 'folder'}; skipping it"]
 
 
 def test_a_file_named_directly_is_read_even_through_a_link(tmp_path):

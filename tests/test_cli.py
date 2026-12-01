@@ -707,10 +707,13 @@ def test_a_missing_module_of_r3traces_own_is_raised_not_blamed_on_the_extra(
 def test_the_app_on_a_busy_port_says_so_in_one_line_and_exits_2(capsys):
     with socket.create_server(("127.0.0.1", 0)) as taken:
         port = taken.getsockname()[1]
+        # The system's own words for a port that is taken.
+        with pytest.raises(OSError) as busy:
+            socket.create_server(("127.0.0.1", port))
         assert r3trace("app", "--no-browser", "--port", str(port)) == 2
     err = capsys.readouterr().err
     assert err.startswith(f"r3trace: can't listen on port {port}: ")
-    assert "Address already in use" in err
+    assert busy.value.strerror in err
     assert err.count("\n") == 1
 
 
@@ -786,6 +789,12 @@ def client_of(app: subprocess.Popen[str]) -> httpx2.Client:
     )
 
 
+POSIX_CTRL_C = pytest.mark.skipif(
+    os.name == "nt",
+    reason="Windows sends Ctrl-C only to a whole console, not to one child process",
+)
+
+
 def ctrl_c(app: subprocess.Popen[str]) -> int:
     """Press Ctrl-C in ``app``'s terminal; returns its exit code once it has ended,
     which must be within ``QUIT_BOUND_SECONDS`` (``subprocess.TimeoutExpired``)."""
@@ -816,6 +825,7 @@ def test_r3trace_app_keeps_its_keys_under_r3con_never_the_mac_apps(
     assert saved == {**stored, APP_KEY_SERVICE: {"openai": KEY, "anthropic": KEY}}
 
 
+@POSIX_CTRL_C
 @pytest.mark.enable_socket
 @pytest.mark.allow_hosts(["127.0.0.1"])
 def test_ctrl_c_with_nothing_in_flight_quits_the_app_cleanly_within_its_bound(
@@ -831,6 +841,7 @@ def test_ctrl_c_with_nothing_in_flight_quits_the_app_cleanly_within_its_bound(
     assert "Traceback" not in err
 
 
+@POSIX_CTRL_C
 @pytest.mark.enable_socket
 @pytest.mark.allow_hosts(["127.0.0.1"])
 def test_ctrl_c_quits_the_app_within_its_bound_though_a_model_call_never_returns(

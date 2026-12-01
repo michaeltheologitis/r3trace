@@ -52,6 +52,7 @@ ROUTER_CALLBACKS = (
     "_async_failure_callback",
 )
 TOKEN_DIR_VARIABLES = ("GITHUB_COPILOT_TOKEN_DIR", "CHATGPT_TOKEN_DIR")
+LOOPBACK = "127.0.0.1"
 # keyring's own choice of store, read in each process it starts in.
 KEYRING_BACKEND_VARIABLE = "PYTHON_KEYRING_BACKEND"
 NULL_KEYRING = "keyring.backends.null.Keyring"
@@ -461,6 +462,22 @@ def _no_litellm_sign_in(
 
 
 @pytest.hookimpl(tryfirst=True)
+def pytest_configure(config: pytest.Config) -> None:
+    """On Windows, gives the run a weaker guard, before pytest-socket reads its options:
+    one that refuses a connect through ``socket.socket.connect``, blocking or not, to
+    any host but ``LOOPBACK``, where Linux's and macOS's blocks every network socket
+    and name lookup.
+
+    Python has no native socketpair on Windows, so each asyncio event loop there makes
+    itself a pair of loopback TCP sockets, which the block would refuse. The weaker
+    guard lets through a name lookup, ``connect_ex``, UDP's ``sendto``, a server on any
+    address and the connects of asyncio's proactor loop (``ConnectEx``), so what keeps
+    a test off the network is the block, on Linux and macOS."""
+    if os.name == "nt" and config.getoption("--disable-socket"):
+        config.option.allow_hosts = LOOPBACK
+
+
+@pytest.hookimpl(tryfirst=True)
 def pytest_runtest_setup() -> None:
     """Lifts the last test's pytest-socket guard, as pytest-socket's setup expects."""
     pytest_socket._remove_restrictions()
@@ -485,8 +502,15 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
     thread a test left running may outlive the session."""
     config = session.config
     blocked = config.getoption("--disable-socket", default=False)
-    if blocked and not config.getoption("--force-enable-socket"):
-        pytest_socket.disable_socket(config.getoption("--allow-unix-socket"))
+    if not blocked or config.getoption("--force-enable-socket"):
+        return
+    allow_unix_socket = config.getoption("--allow-unix-socket")
+    if os.name == "nt":
+        # Not the block: litellm makes an event loop as Python exits, which needs its
+        # pair of loopback sockets like any other (pytest_configure).
+        pytest_socket.socket_allow_hosts(LOOPBACK, allow_unix_socket)
+    else:
+        pytest_socket.disable_socket(allow_unix_socket)
 
 
 @pytest.fixture(scope="session")
