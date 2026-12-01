@@ -3060,6 +3060,28 @@ def test_a_connection_the_server_accepts_sends_with_tcp_nodelay(logs_dir: Path):
 
 @pytest.mark.enable_socket
 @pytest.mark.allow_hosts(["127.0.0.1"])
+def test_a_connection_whose_socket_refuses_tcp_nodelay_is_served_all_the_same(
+    logs_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    asked = []
+
+    def refused(self, *option: int) -> None:
+        asked.append(option)
+        raise OSError(errno.EINVAL, "Invalid argument")
+
+    # What a socket answers, on macOS, once its peer has reset the connection.
+    monkeypatch.setattr("asyncio.trsock.TransportSocket.setsockopt", refused)
+    url, stop = serve(logs_dir=logs_dir)
+    try:
+        with http_client(url) as http:
+            assert http.get("/api/keys").status_code == 200
+    finally:
+        stop()
+    assert asked == [(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)]
+
+
+@pytest.mark.enable_socket
+@pytest.mark.allow_hosts(["127.0.0.1"])
 def test_a_shutdown_with_a_stream_open_cancels_its_run_before_closing_the_stream(
     logs_dir: Path, monkeypatch: pytest.MonkeyPatch
 ):

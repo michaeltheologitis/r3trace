@@ -234,6 +234,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
+from uvicorn.protocols.http.h11_impl import H11Protocol
 
 from r3trace import r3trace
 from r3trace.config import (
@@ -1434,13 +1435,23 @@ class _Server(uvicorn.Server):
             await asyncio.sleep(WORKER_POLL_SECONDS)
 
 
+class _NoDelayH11(H11Protocol):
+    """uvicorn's HTTP/1.1 connection, its h11 one even where httptools is installed,
+    with Nagle's algorithm off, so that no response waits out a delayed ACK: asyncio
+    turns it off only on some sockets, and on none that Windows' proactor loop,
+    uvicorn's there, accepts."""
+
+    def connection_made(self, transport: asyncio.Transport) -> None:
+        connection = transport.get_extra_info("socket")
+        # A connection its peer has already reset may refuse the option.
+        with contextlib.suppress(OSError):
+            connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        super().connection_made(transport)
+
+
 def listen(port: int) -> socket.socket:
     """A socket listening on 127.0.0.1 at ``port``, 0 for a free one."""
-    listener = socket.create_server((HOST, port))
-    # asyncio's selector loop sets TCP_NODELAY on accepted sockets only for IPPROTO_TCP.
-    return socket.socket(
-        listener.family, listener.type, socket.IPPROTO_TCP, fileno=listener.detach()
-    )
+    return socket.create_server((HOST, port))
 
 
 def _server(
@@ -1468,6 +1479,7 @@ def _server(
     app = create_app(token=token, port=port, state=state)
     config = uvicorn.Config(
         app,
+        http=_NoDelayH11,
         # Typed int upstream; only asyncio.wait_for reads it, so a float works.
         timeout_graceful_shutdown=SHUTDOWN_GRACE_SECONDS,  # pyright: ignore[reportArgumentType]
     )
