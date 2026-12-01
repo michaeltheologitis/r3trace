@@ -1,3 +1,4 @@
+import codecs
 import json
 import logging
 import os
@@ -11,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from r3trace.documents import read_documents, unique_names
+from r3trace.documents import _no_lone_surrogates, read_documents, unique_names
 from tests.app.bundle_check import encrypted_pdf
 from tests.documents import (
     CORRUPT_DOCX,
@@ -424,6 +425,16 @@ def test_a_web_page_is_read_as_markdown(tmp_path, html, text):
     assert read_documents(page) == {"page.html": text}
 
 
+@pytest.mark.parametrize("line_end", ["\r\n", "\r"], ids=["windows", "classic-mac"])
+def test_a_web_page_reads_the_same_whatever_its_line_ends(tmp_path, line_end: str):
+    html = "<pre>def a():\n    pass\n\n\ndef b():\n    pass</pre>"
+    page = tmp_path / "page.html"
+    page.write_bytes(html.replace("\n", line_end).encode())
+    assert read_documents(page) == {
+        "page.html": "```\ndef a():\n    pass\n\n\ndef b():\n    pass\n```"
+    }
+
+
 @pytest.mark.parametrize(
     ("head", "header"),
     [
@@ -823,6 +834,94 @@ def test_a_recursive_glob_reads_a_file_once_past_a_link_to_its_own_folder(tmp_pa
     assert read_documents("d/**/*.md") == {"a.md": "a memo"}
 
 
+needs_is_junction = pytest.mark.skipif(
+    sys.version_info < (3, 12),
+    reason="Path.is_junction is Python 3.12's: on 3.11, a walk goes into junctions",
+)
+
+
+def write_folder_with_a_junction_to_itself(root: Path) -> None:
+    import _winapi
+
+    (root / "d").mkdir()
+    (root / "d" / "a.md").write_text("a memo", encoding="utf-8")
+    _winapi.CreateJunction(str(root / "d"), str(root / "d" / "loop"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="junctions are Windows'")
+@needs_is_junction
+@pytest.mark.parametrize("source", ["d", "d/**/*.md"], ids=["walk", "recursive-glob"])
+def test_a_walk_or_glob_reads_a_file_once_past_a_junction_to_its_own_folder(
+    tmp_path, source: str
+):
+    write_folder_with_a_junction_to_itself(tmp_path)
+    assert read_documents(source) == {"a.md": "a memo"}
+
+
+@pytest.mark.skipif(os.name != "nt", reason="junctions are Windows'")
+def test_a_glob_with_no_recursive_wildcard_reads_through_a_junction(tmp_path):
+    write_folder_with_a_junction_to_itself(tmp_path)
+    assert read_documents("d/*/a.md") == {"loop/a.md": "a memo"}
+
+
+def say_folders_called_junction_are_junctions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Has the system answer that a folder is a junction if it is called ``junction``."""
+    monkeypatch.setattr(Path, "is_junction", lambda folder: folder.name == "junction")
+
+
+@needs_is_junction
+@pytest.mark.parametrize(
+    ("source", "names"),
+    [
+        ("d", ["a.md", "q3/c.md"]),
+        ("d/**/*.md", ["a.md", "q3/c.md"]),
+        ("d/*/*.md", ["junction/b.md", "q3/c.md"]),
+        ("d/junction", ["b.md"]),
+        ("d/q3/junction/**/*.md", ["q4/e.md"]),
+    ],
+    ids=[
+        "walk",
+        "recursive-glob",
+        "glob-with-no-recursive-wildcard",
+        "walk-of-a-junction",
+        "recursive-glob-rooted-in-a-junction",
+    ],
+)
+def test_only_a_walk_or_a_recursive_glob_skips_what_is_below_a_junction_it_meets(
+    monkeypatch, source: str, names: list[str]
+):
+    write_files(
+        {
+            "d/a.md": "a memo",
+            "d/junction/b.md": "a memo below a junction",
+            "d/q3/c.md": "a memo further down",
+            "d/q3/junction/q4/e.md": "a memo below a junction further down",
+        }
+    )
+    say_folders_called_junction_are_junctions(monkeypatch)
+    assert list(read_documents(source)) == names
+
+
+@needs_is_junction
+@pytest.mark.parametrize("source", ["d", "d/**/*.txt"], ids=["walk", "recursive-glob"])
+def test_a_file_below_a_junction_that_resolves_outside_the_folder_is_logged(
+    tmp_path, monkeypatch, caplog, source: str
+):
+    write_files({"secret.txt": "a secret outside the folder", "d/a.txt": "a memo"})
+    Path("d/junction").mkdir()
+    # As a Path, in the system's separators: a Windows link's target takes no "/".
+    Path("d/junction/link.txt").symlink_to(Path("../../secret.txt"))
+    say_folders_called_junction_are_junctions(monkeypatch)
+    with caplog.at_level(logging.WARNING, logger="r3trace.documents"):
+        documents = read_documents(source)
+    assert documents == {"a.txt": "a memo"}
+    assert [
+        r.getMessage() for r in caplog.records if r.name == "r3trace.documents"
+    ] == [
+        f"{Path('d/junction/link.txt')}: resolves outside {tmp_path / 'd'}; skipping it"
+    ]
+
+
 @pytest.mark.parametrize(
     ("source", "documents"),
     [
@@ -960,11 +1059,74 @@ def test_a_source_that_matches_nothing_is_an_error_not_a_document(source):
         read_documents(source)
 
 
+# Text as Windows' editors and shells save it, its line ends Windows' too.
+MARKED_TEXT = "Zürich — 東京\r\nThe second line."
+
+
+@pytest.mark.parametrize(
+    "saved",
+    [
+        codecs.BOM_UTF8 + MARKED_TEXT.encode("utf-8"),
+        codecs.BOM_UTF16_LE + MARKED_TEXT.encode("utf-16-le"),
+        codecs.BOM_UTF16_BE + MARKED_TEXT.encode("utf-16-be"),
+        codecs.BOM_UTF32_LE + MARKED_TEXT.encode("utf-32-le"),
+        codecs.BOM_UTF32_BE + MARKED_TEXT.encode("utf-32-be"),
+    ],
+    ids=[
+        "utf-8",
+        "utf-16-little-endian",
+        "utf-16-big-endian",
+        "utf-32-little-endian",
+        "utf-32-big-endian",
+    ],
+)
+def test_a_text_file_with_a_byte_order_mark_reads_as_its_text(tmp_path, saved: bytes):
+    (tmp_path / "memo.txt").write_bytes(saved)
+    assert read_documents(tmp_path / "memo.txt") == {
+        "memo.txt": "Zürich — 東京\nThe second line."
+    }
+
+
+def test_a_text_file_that_is_only_a_byte_order_mark_is_empty_and_dropped(tmp_path):
+    (tmp_path / "memo.txt").write_bytes(codecs.BOM_UTF16_LE)
+    assert read_documents(tmp_path / "memo.txt") == {}
+
+
+def test_a_text_files_line_ends_are_read_as_line_feeds(tmp_path):
+    (tmp_path / "memo.txt").write_bytes(b"one\r\ntwo\rthree\n")
+    assert read_documents(tmp_path / "memo.txt") == {"memo.txt": "one\ntwo\nthree\n"}
+
+
 def test_undecodable_bytes_are_replaced_not_fatal(tmp_path):
     (tmp_path / "bad.txt").write_bytes(b"good text \xff\xfe more text")
     [document] = read_documents(tmp_path / "bad.txt").values()
     assert document.startswith("good text ")
     assert document.endswith(" more text")
+
+
+@pytest.mark.parametrize(
+    ("name", "named"),
+    [
+        ("caf\ud83d.txt", "caf\ufffd.txt"),
+        ("\ude00caf.txt", "\ufffdcaf.txt"),
+        ("caf\ud83d", "caf\ufffd"),
+        ("caf\ude00\ud83d.txt", "caf\ufffd\ufffd.txt"),
+        ("caf\ud83d\ude00.txt", "caf\U0001f600.txt"),
+        ("caf\U0001f600.txt", "caf\U0001f600.txt"),
+        ("café.txt", "café.txt"),
+    ],
+    ids=[
+        "high-half-alone",
+        "low-half-alone",
+        "half-at-the-end",
+        "two-halves-the-wrong-way-round",
+        "two-halves-of-a-pair-joined",
+        "whole-pair-kept",
+        "plain-name-kept",
+    ],
+)
+def test_half_a_surrogate_pair_alone_becomes_a_replacement(name: str, named: str):
+    assert _no_lone_surrogates(name) == named
 
 
 @pytest.mark.parametrize(

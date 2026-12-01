@@ -8,7 +8,9 @@ from __future__ import annotations
 import codecs
 import io
 import json
+import os
 import re
+import sys
 import warnings
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -33,6 +35,15 @@ _LOCK_FILE_PREFIX = "~$"
 _MACOS_METADATA_FOLDER = "__MACOSX"
 _GLOB_WILDCARDS = frozenset("*?[")
 _RECURSIVE_WILDCARD = "**"
+# Each byte-order mark with the codec that reads and drops it: UTF-32's first, as its
+# little-endian mark starts with UTF-16's.
+_BYTE_ORDER_MARKS = (
+    (codecs.BOM_UTF32_LE, "utf-32"),
+    (codecs.BOM_UTF32_BE, "utf-32"),
+    (codecs.BOM_UTF8, "utf-8-sig"),
+    (codecs.BOM_UTF16_LE, "utf-16"),
+    (codecs.BOM_UTF16_BE, "utf-16"),
+)
 # The number unique_names gives a name's second document.
 _FIRST_REPEAT = 2
 # How a browser reads a page that declares these (WHATWG's Encoding standard): Latin-1
@@ -123,14 +134,20 @@ def _read_stream(name: str, file: BinaryIO) -> str:
     """The text of a file called ``name``, from a stream of its bytes.
 
     A file whose suffix is in :data:`_EXTRACTORS` is extracted, and an extractor gives
-    ``""`` for a file it can't read; everything else is read as UTF-8, replacing
-    undecodable bytes rather than failing — one bad byte in one document should not
-    sink a run.
+    ``""`` for a file it can't read; everything else is read as UTF-8, or, when it
+    starts with a byte-order mark, as what the mark names, UTF-8, UTF-16 or UTF-32, the
+    mark dropped, replacing undecodable bytes rather than failing — one bad byte in one
+    document should not sink a run.
     """
     extract = _extractor(name)
     if extract is not None:
         return extract(name, file)
-    return io.TextIOWrapper(file, encoding="utf-8", errors="replace").read()
+    data = file.read()
+    marked = (codec for mark, codec in _BYTE_ORDER_MARKS if data.startswith(mark))
+    encoding = next(marked, "utf-8")
+    # Read through TextIOWrapper, which makes every line end a line feed.
+    text = io.TextIOWrapper(io.BytesIO(data), encoding=encoding, errors="replace")
+    return text.read()
 
 
 def _pdf_text(name: str, pdf: BinaryIO) -> str:
@@ -162,8 +179,8 @@ def _pdf_read(name: str, pdf: BinaryIO) -> tuple[str, _PdfNoText | None]:
         )
         return "", "unreadable"
     # pypdf decodes ToUnicode maps with surrogatepass, so a pair can come as two code
-    # units, or half of one alone: UTF-16 joins the pairs and replaces the halves.
-    text = text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+    # units, or half of one alone.
+    text = _no_lone_surrogates(text)
     if text.strip():
         return text, None
     _log.warning(
@@ -179,6 +196,12 @@ def _encrypted(pdf: BinaryIO) -> bool:
     pypdf's reader fails as it is made for encryption it can't undo."""
     pdf.seek(0)
     return _PDF_ENCRYPT_KEY in pdf.read()
+
+
+def _no_lone_surrogates(text: str) -> str:
+    """``text`` as UTF-16 reads it: the two halves of a surrogate pair in a row are the
+    character they make, and half a pair alone is U+FFFD."""
+    return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
 
 
 def _docx_text(name: str, docx: BinaryIO) -> str:
@@ -216,16 +239,18 @@ def _html_text(name: str, html: BinaryIO) -> str:
     """A web page's text as Markdown, from a stream of its bytes; ``name`` is what the
     warnings call it.
 
-    It is decoded as :func:`_page_text` says, and turned into Markdown as a Word file is:
-    headings, lists and tables keep their shape. Scripts, styles, ``<noscript>``,
-    ``<template>``, ``<?xml?>`` and what is ``hidden`` are left out; above what is left
-    go the lines of :func:`_page_header`, which say what the page is. A link keeps its
-    text, not its URL, and an image its alt text, if it has one. A page nested too deep
-    for Markdown is read as its text alone. A file that can't be read gives ``""``, and
-    so does one with no text but its header, which the caller then drops: say so.
+    It is decoded as :func:`_page_text` says, its line ends made line feeds as a browser
+    makes them, and turned into Markdown as a Word file is: headings, lists and tables
+    keep their shape. Scripts, styles, ``<noscript>``, ``<template>``, ``<?xml?>`` and
+    what is ``hidden`` are left out; above what is left go the lines of
+    :func:`_page_header`, which say what the page is. A link keeps its text, not its
+    URL, and an image its alt text, if it has one. A page nested too deep for Markdown
+    is read as its text alone. A file that can't be read gives ``""``, and so does one
+    with no text but its header, which the caller then drops: say so.
     """
     try:
-        soup = BeautifulSoup(_page_text(html.read()), "html.parser")
+        page = _page_text(html.read()).replace("\r\n", "\n").replace("\r", "\n")
+        soup = BeautifulSoup(page, "html.parser")
         for unseen in _unseen(soup):
             unseen.extract()
         header = _page_header(soup)
@@ -580,9 +605,23 @@ def _resolves_inside(path: Path, root: Path) -> bool:
 
 
 def _utf8(name: str) -> str:
-    """``name`` as UTF-8 can write it: each byte of a file's name that is not UTF-8,
-    which Python reads as half a surrogate pair, becomes U+FFFD."""
+    """``name`` as UTF-8 can write it: what Python reads as half a surrogate pair
+    becomes U+FFFD, each byte of a file's name that is not UTF-8, or on Windows each
+    half a pair alone, which NTFS takes in a name."""
+    if os.name == "nt":
+        return _no_lone_surrogates(name)
     return name.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
+def _below_junction(path: Path, parts_below: int) -> bool:
+    """Whether a folder on the way to ``path``, ``parts_below`` parts below where a
+    walk or glob starts, is a junction: Windows' other link to a folder, which pathlib
+    walks into, unlike a symlink to one, so that one pointing back up repeats the
+    folder's files at every level. A volume mounted at a folder is marked as one too."""
+    # Path.is_junction is Python 3.12's: on 3.11, a walk goes into junctions.
+    if sys.version_info < (3, 12):
+        return False
+    return any(folder.is_junction() for folder in path.parents[: parts_below - 1])
 
 
 def _files_at(src: str | Path) -> list[tuple[str, Path]]:
@@ -599,6 +638,7 @@ def _files_at(src: str | Path) -> list[tuple[str, Path]]:
             and _walk_reads(p.name)
             and p.is_file()
             and _resolves_inside(p, root)
+            and not _below_junction(p, len(p.relative_to(path).parts))
         )
         return [(_utf8(p.relative_to(path).as_posix()), p) for p in files]
     if path.is_file():
@@ -607,6 +647,7 @@ def _files_at(src: str | Path) -> list[tuple[str, Path]]:
     pattern, anchor = str(src), path.anchor
     base = Path(*takewhile(_GLOB_WILDCARDS.isdisjoint, path.parts))
     root, below = base.resolve(), len(base.parts)
+    recursive = _RECURSIVE_WILDCARD in path.parts
     files = sorted(
         p
         for p in (
@@ -618,6 +659,7 @@ def _files_at(src: str | Path) -> list[tuple[str, Path]]:
         and _shell_matches(path.parts[below:], p.parts[below:])
         and p.is_file()
         and _resolves_inside(p, root)
+        and not (recursive and _below_junction(p, len(p.parts) - below))
     )
     return [(_utf8("/".join(p.parts[below:])), p) for p in files]
 
@@ -680,7 +722,8 @@ def read_documents(source: str | Path | Iterable[str | Path]) -> dict[str, str]:
     ``b/notes.txt``), and so on until no name clashes but those of documents read from
     one path, as when one file is read twice: they are numbered from the second on
     (``a/notes.txt (2)``, :func:`unique_names`). A byte of a file's name that is not
-    UTF-8 is named U+FFFD (``caf\ufffd.txt``).
+    UTF-8, or on Windows half a surrogate pair alone in it, is named U+FFFD
+    (``caf\ufffd.txt``).
 
     A directory walk picks up only the suffixes in :data:`TEXT_SUFFIXES` — text-ish
     files, PDFs, Word files (``.docx``) and web pages (``.html``, ``.htm``). An explicit
@@ -693,19 +736,24 @@ def read_documents(source: str | Path | Iterable[str | Path]) -> dict[str, str]:
     ``"**/.env"``). Both read only files that resolve inside the folder you named, or
     the glob's part before its first wildcard: a file that a link or a ``..`` takes
     outside it is logged and skipped, so a folder you received can't point r3trace at
-    files elsewhere. What you name, a file or that folder, is taken as named, even if
-    hidden or a link.
+    files elsewhere. A walk and a glob's ``**`` don't go into a folder through a symlink
+    to it, though any other part of a glob does. On Windows, with Python 3.12 or later,
+    a walk and a glob with a ``**`` in it also read nothing below a junction, its other
+    link to a folder, or below a volume mounted at a folder, which is marked as one.
+    What you name, a file or that folder, is taken as named, even if hidden or a link.
 
     PDFs are extracted page by page. A PDF with no text layer — a scan — yields nothing,
     as does one encrypted so that it won't open, as with a password, or one that can't
     be read: each is logged, saying which, and dropped; OCR is outside this package.
     A Word file or a web page is converted to Markdown, its tables included, a web page
     under the title, author, dates and address its metadata gives; one that can't be
-    read, or has no text, is logged and dropped. Everything else is read as UTF-8,
-    replacing undecodable bytes rather than failing: one bad byte in one document should
-    not sink a run. Empty documents are dropped — an empty document contributes nothing
-    and costs a relevance call. A dropped file is not in the mapping, nor counted when
-    names clash.
+    read, or has no text, is logged and dropped. Everything else is read as UTF-8, or,
+    when it starts with a byte-order mark, as what the mark names, the mark dropped:
+    UTF-8, UTF-16, as Notepad's "Unicode" and Windows PowerShell 5.1's ``>`` write it,
+    or UTF-32. Undecodable bytes are replaced rather than failing: one bad byte in one
+    document should not sink a run. Empty documents are dropped — an empty document
+    contributes nothing and costs a relevance call. A dropped file is not in the
+    mapping, nor counted when names clash.
 
     The mapping holds the documents in the order read, and that order is preserved end
     to end (it is what ``Document N`` refers to in the structuring prompts, and
