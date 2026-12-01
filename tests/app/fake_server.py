@@ -16,7 +16,8 @@ its reads counted from the server's start, so that a check reading it whole once
 round, with text of its own, has its note go empty in that round. It refuses a document
 over ``PART_CHARS`` as too long, so that r3trace reads it in parts, judging a resend by
 the part it sends again.
-A question holding ``FAILS`` makes every call raise, and one holding ``HANGS`` makes
+A question holding ``FAILS`` makes every call raise, one holding ``OUT_OF_BUDGET`` raise
+OpenAI's refusal once the account's quota is spent, and one holding ``HANGS`` makes
 every call wait until the server is killed. One holding ``STALLS`` makes every call
 wait until ``check.mjs`` writes ``RELEASE`` into LOGS_DIR, one holding a marker of
 ``BROKEN_STAGES`` makes every call of its stage raise until then.
@@ -29,7 +30,8 @@ never the system's. With ``--save-dialog`` after LOGS_DIR, it saves a tab as the
 app does, through a Save dialog, faked: it saves in LOGS_DIR's ``saved``, under the
 name it suggests, cancels for a name holding ``CANCELS_SAVE``, and picks a folder
 that isn't there for one holding ``NO_ROOM``; and its URL opens the page saying so.
-With ``--public``, it serves public mode, as the live demo does, its URL with no token.
+With ``--public``, it serves public mode, as the live demo does, its URL with no token,
+its default config's model ``PUBLIC_MODEL``.
 """
 
 import os
@@ -43,6 +45,7 @@ if "--public" in sys.argv[2:]:
 
 import contextlib
 import json
+import shutil
 import threading
 import time
 from collections import Counter
@@ -51,13 +54,17 @@ from typing import Any
 
 import keyring
 import litellm
-from litellm.exceptions import ContextWindowExceededError
+import yaml
+from litellm.exceptions import ContextWindowExceededError, RateLimitError
 
+from r3trace import settings
 from r3trace.app import serve
 from r3trace.app.server import SAVE_DIALOG
+from r3trace.config import DEFAULT_CONFIG
 from tests.fakes import (
     PARSE_HEADING,
     SCHEMA_REPLY,
+    SPENT_QUOTA,
     FakeKeyring,
     claims_reply,
     is_later_round,
@@ -71,6 +78,7 @@ from tests.fakes import (
 litellm.suppress_debug_info = True
 
 FAILS = "(the model is down)"
+OUT_OF_BUDGET = "(the demo is out of budget)"
 HANGS = "(the model hangs)"
 STALLS = "(the model stalls)"
 BREAKS = "(the parser breaks)"
@@ -102,6 +110,10 @@ ANSWER = f"{LINKED} {UNLINKED}"
 CITED_PER_VIEW = 2
 SAVE_DIALOG_OPTION = "--save-dialog"
 PUBLIC_OPTION = "--public"
+# The demo's model, not the default config's, so that a check sees the page run the
+# model its session names.
+PUBLIC_MODEL = "openai/gpt-6.1-terra"
+DEMO_CONFIGS = "configs"
 SAVED = "saved"
 CANCELS_SAVE = "cancel-the-save"
 NO_ROOM = "no-room-to-save"
@@ -204,6 +216,14 @@ def scripted_model(**request: Any) -> Any:
     stage = stage_of(request)
     if FAILS in sent:
         raise RuntimeError("the check's model is down")
+    if OUT_OF_BUDGET in sent:
+        spent = RateLimitError(
+            SPENT_QUOTA["error"]["message"],
+            llm_provider="openai",
+            model=request["model"],
+        )
+        spent.body = SPENT_QUOTA["error"]
+        raise spent
     if HANGS in sent:
         never.wait()
     released = Path(sys.argv[1], RELEASE)
@@ -234,14 +254,30 @@ def choose_save_path(name: str) -> Path | None:
     return (saved / NO_ROOM if NO_ROOM in name else saved) / name
 
 
+def ship_demo_configs(folder: Path) -> None:
+    """Have r3trace read its packaged configs from ``folder``, a copy of them whose
+    default runs ``PUBLIC_MODEL``, as the demo's server reads only those."""
+    folder.mkdir(exist_ok=True)
+    for config in settings.CONFIGS_DIR.glob("*.yaml"):
+        shutil.copy(config, folder)
+    default = folder / f"{DEFAULT_CONFIG}.yaml"
+    default.write_text(
+        yaml.safe_dump({**yaml.safe_load(default.read_text()), "model": PUBLIC_MODEL})
+    )
+    settings.CONFIGS_DIR = folder
+
+
 def main() -> None:
     keyring.set_keyring(FakeKeyring())
     dialog = choose_save_path if SAVE_DIALOG_OPTION in sys.argv[2:] else None
+    public = PUBLIC_OPTION in sys.argv[2:]
+    if public:
+        ship_demo_configs(Path(sys.argv[1], DEMO_CONFIGS))
     url, _ = serve(
         logs_dir=Path(sys.argv[1]),
         completion=scripted_model,
         choose_save_path=dialog,
-        public=PUBLIC_OPTION in sys.argv[2:],
+        public=public,
     )
     print(f"{url}&{SAVE_DIALOG}" if dialog else url, flush=True)
     with contextlib.suppress(KeyboardInterrupt):
