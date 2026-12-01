@@ -509,6 +509,20 @@ def test_a_file_name_that_is_not_utf8_reads_with_a_replacement_and_runs(
     assert list(recorded.values()) == names
 
 
+@pytest.mark.skipif(os.name != "nt", reason="NTFS takes half a surrogate pair alone")
+def test_a_file_name_with_half_a_surrogate_pair_reads_with_a_replacement_and_runs(
+    answering_llm, tmp_path
+):
+    Path("memos").mkdir()
+    for name in ["caf\ud83d.txt", "caf\ude00.txt"]:
+        (Path("memos") / name).write_text("A memo.", encoding="utf-8")
+    documents = read_documents("memos")
+    names = ["memos/caf\ufffd.txt", "memos/caf\ufffd.txt (2)"]
+    assert list(documents) == names
+    result = finished_run(answering_llm, tmp_path, documents)
+    assert result.document_names == names
+
+
 @pytest.mark.parametrize(
     ("documents", "names"),
     [(NAMED_DOCS, NAMES), (DOCS, ["0", "1", "2"])],
