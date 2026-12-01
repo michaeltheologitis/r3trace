@@ -2,6 +2,7 @@ import ast
 import datetime
 import json
 import logging
+import os
 import random
 import re
 import threading
@@ -38,6 +39,7 @@ from r3trace.stages.structuring.parsing import SchemaError
 from r3trace.stages.structuring.schema import no_fields_schema
 from tests.fakes import (
     ANSWERING,
+    FOLDER_WRITE_ERROR,
     MERROW_CUT_OFF,
     TWO_LINE_MEMOS,
     Raw,
@@ -135,10 +137,12 @@ def provider_down() -> litellm.APIConnectionError:
 
 
 PROVIDER_DOWN_LINE = "APIConnectionError: litellm.APIConnectionError: provider down"
+# filelock leaves its file once released on POSIX, and deletes it on Windows.
+LOCK_FILES_LEFT = set() if os.name == "nt" else {"run.lock"}
 
 
 def read_json(logger, name: str):
-    return json.loads((logger.dir / f"{name}.json").read_text())
+    return json.loads((logger.dir / f"{name}.json").read_text(encoding="utf-8"))
 
 
 def node(event) -> tuple:
@@ -350,14 +354,13 @@ def test_a_run_answers_and_leaves_every_stages_artifacts(
     assert "class Parse(BaseModel)" in result.schema_code
     assert result.source_docs == {"rows": [0, 1]}
     assert result.run_dir == logger.dir
-    written = {str(p.relative_to(logger.dir)) for p in logger.dir.rglob("*.*")}
-    assert written == {
+    written = {p.relative_to(logger.dir).as_posix() for p in logger.dir.rglob("*.*")}
+    assert written == LOCK_FILES_LEFT | {
         "manifest.json",
         "ids.json",
         "names.json",
         "documents.json",
         "events.jsonl",
-        "run.lock",
         "relevance/calls.json",
         "relevance/result.json",
         "structuring/schema/calls.json",
@@ -1639,7 +1642,7 @@ def test_a_stopped_run_keeps_its_calls_and_splits(answering_llm, tmp_path):
     with pytest.raises(litellm.ContextWindowExceededError) as stop:
         answer(llm, logger, documents=documents, model=QWEN)
     assert "in more parts cannot help in parse-d0" in stop.value.__notes__[0]
-    written = {str(p.relative_to(logger.dir)) for p in logger.dir.rglob("*.*")}
+    written = {p.relative_to(logger.dir).as_posix() for p in logger.dir.rglob("*.*")}
     assert {
         "relevance/result.json",
         "structuring/schema/result.json",
@@ -1952,7 +1955,7 @@ def test_a_run_whose_events_file_cannot_be_written_still_finishes(
     assert (events[0]["type"], events[-1]["type"]) == ("run_started", "run_finished")
     [warning] = caplog.records
     assert warning.getMessage() == (
-        f"writing {logger.dir / 'events.jsonl'} raised IsADirectoryError on a "
+        f"writing {logger.dir / 'events.jsonl'} raised {FOLDER_WRITE_ERROR} on a "
         "run_started event; the run goes on"
     )
 
@@ -2022,7 +2025,7 @@ def checked_ask(llm, built, question="Who else?", **overrides):
 
 
 def files_in(folder: Path) -> set[str]:
-    return {str(path.relative_to(folder)) for path in folder.rglob("*.*")}
+    return {path.relative_to(folder).as_posix() for path in folder.rglob("*.*")}
 
 
 def test_an_answerable_ask_is_answered_with_its_check_in_its_own_folder(
@@ -2140,7 +2143,8 @@ def test_a_run_that_pins_no_answerable_prompt_is_checked_with_the_packaged_pin(
     assert asked is not None
     manifest = json.loads((asked.run_dir / "manifest.json").read_text())
     assert manifest["config"]["prompts"]["answerable"] == "v1"
-    assert manifest["sources"]["prompts"]["answerable"].endswith("answerable/v1.yaml")
+    pinned = Path(manifest["sources"]["prompts"]["answerable"])
+    assert pinned.parts[-2:] == ("answerable", "v1.yaml")
 
 
 def test_a_run_that_pins_its_own_answerable_version_is_checked_with_it(

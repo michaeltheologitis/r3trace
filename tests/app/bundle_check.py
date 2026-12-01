@@ -61,6 +61,9 @@ BUNDLED = (
     # keyring's Keychain calls, which load the Security framework.
     "keyring.backends.macOS.api",
 )
+# On Windows pycryptodome gives each of its plain libraries a PyInit that returns NULL,
+# so those are loaded, not imported.
+WINDOWS_PLAIN_LIBRARIES = ("Crypto.",)
 TIMEOUT_SECONDS = 10
 KEYCHAIN_SECONDS = 30
 # Not the app's service, so that the check never touches a key the app saved.
@@ -98,9 +101,11 @@ def compiled(packages: Path) -> dict[str, Path]:
 def loads(name: str, path: Path, resources: Path) -> None:
     """Load compiled file ``path``, as fails for one built for another platform, and
     import it as module ``name`` if it is a Python extension. Others, such as
-    pycryptodome's, are plain libraries their package loads with ctypes."""
+    pycryptodome's, are plain libraries their package loads with ctypes
+    (``WINDOWS_PLAIN_LIBRARIES``)."""
     library = ctypes.CDLL(str(path))
-    if hasattr(library, f"PyInit_{name.rpartition('.')[2]}"):
+    plain = sys.platform == "win32" and name.startswith(WINDOWS_PLAIN_LIBRARIES)
+    if hasattr(library, f"PyInit_{name.rpartition('.')[2]}") and not plain:
         imported(name, resources)
 
 
