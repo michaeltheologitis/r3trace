@@ -2503,7 +2503,8 @@
   const SAVED_TAB_ID = 'r3con-tab';
   const SAVED_VERSION = 2;
   // The page's files as r3trace app serves them, which a saved tab's file holds inline, and where it links the last two.
-  const PAGE_FILES = ['/', '/app.css', '/app.js'];
+  // Every path the page requests is relative to where it is served, so that it works under a prefix such as /app/.
+  const PAGE_FILES = ['./', 'app.css', 'app.js'];
   const PAGE_CHARSET = '<meta charset="utf-8">';
   const PAGE_STYLE = '<link rel="stylesheet" href="app.css">';
   const PAGE_SCRIPT = '<script src="app.js"></script>';
@@ -3067,7 +3068,7 @@
   /** @param {Stream} stream */
   async function sendCancel(stream) {
     try {
-      await api(`/api/${stream.kind}s/${stream.job.id}/cancel`, { method: 'POST' });
+      await api(`api/${stream.kind}s/${stream.job.id}/cancel`, { method: 'POST' });
     } catch (error) {
       // A refusal that comes back once the job has ended has nothing left to stop.
       if (!state.streams.has(stream)) return;
@@ -6427,7 +6428,7 @@
   async function streamRun(tab, narr) {
     const { question, model, endpoint } = tab.run.answers[0];
     const body = { question, model, endpoint, ...documentsOf(tab.run), summary_rounds: tab.run.rounds.length, evidence_level: tab.run.evidence, ...capped(tab.run.cap) };
-    await playLive(tab, narr, '/api/runs', body, 'failed');
+    await playLive(tab, narr, 'api/runs', body, 'failed');
   }
 
   // No cap sends nothing, so r3trace runs as it would without the setting.
@@ -6455,7 +6456,7 @@
     try {
       const started = await api(path, { method: 'POST', body });
       jobStarted(stream, (await started.json()).run_id);
-      const last = await follow(`/api/runs/${run.id}/events`, (event) => {
+      const last = await follow(`api/runs/${run.id}/events`, (event) => {
         if (event.type === 'run_failed' && event.code) refuse(event.error);
         else drawEvent(tab, narr, event);
       });
@@ -6497,7 +6498,7 @@
     tab.run.pruned.clear();
     narr.restart(CONTINUING);
     tabStatus(tab, `running · ${CONTINUING}`);
-    await playLive(tab, narr, `/api/runs/${tab.run.id}/continue`, documentsOf(tab.run), NOT_CONTINUED);
+    await playLive(tab, narr, `api/runs/${tab.run.id}/continue`, documentsOf(tab.run), NOT_CONTINUED);
   }
 
   // An ask first has r3trace check whether the run can answer it. If it can, the ask runs only reasoning, over what the
@@ -6562,9 +6563,9 @@
       }
     };
     try {
-      const asked = await api(`/api/runs/${run.id}/asks`, { method: 'POST', body: { question, model, endpoint, ...capped(cap) } });
+      const asked = await api(`api/runs/${run.id}/asks`, { method: 'POST', body: { question, model, endpoint, ...capped(cap) } });
       jobStarted(stream, (await asked.json()).ask_id);
-      await follow(`/api/asks/${ask.id}/events`, onEvent);
+      await follow(`api/asks/${ask.id}/events`, onEvent);
     } catch (error) {
       rerunning = false;
       failed({ outcome: 'failed', error: explain(error, /** @type {Error} */ (error).message, 'the ask stopped') });
@@ -8206,7 +8207,7 @@
   /** @param {RunTab} tab @returns {Promise<SavedTab>} */
   async function savedTab(tab) {
     const { files, run } = tab;
-    const representation = await (await api(`/api/runs/${run.id}/representation`)).json();
+    const representation = await (await api(`api/runs/${run.id}/representation`)).json();
     // An ask that never landed has no answer to show.
     const answers = run.answers.filter((a) => a.text !== null).map(({ question, model, text, provenance, totals, claims }) => ({ question, model, text, provenance, totals, claims: claims ?? null }));
     return {
@@ -8262,7 +8263,7 @@
       const name = savedName(tab.run.answers[0].question);
       const page = await savedPage(await savedTab(tab));
       if (!saveDialog) download(name, page);
-      else await api(`/api/saves?name=${encodeURIComponent(name)}`, { method: 'POST', body: new Blob([page], { type: 'text/html' }) });
+      else await api(`api/saves?name=${encodeURIComponent(name)}`, { method: 'POST', body: new Blob([page], { type: 'text/html' }) });
     } catch (error) {
       errorStatus(explain(error, CANT_SAVE));
     }
@@ -8512,7 +8513,7 @@
   async function importTab(name, block, from, fill) {
     try {
       const opened = await readSaved(block);
-      const imported = await api('/api/imports', { method: 'POST', body: opened.representation });
+      const imported = await api('api/imports', { method: 'POST', body: opened.representation });
       opened.run.id = (await imported.json()).run_id;
       const empty = fill && !from.files.length && !from.run && from.reading === 1 && state.tabs.includes(from);
       const tab = empty ? from : openTab(newTab([]));
@@ -8593,12 +8594,12 @@
   const liveMode = {
     note: '',
     nextRun: () => pickedModel(),
-    runsOnServer: async (model) => (await (await api(`/api/models/place?model=${encodeURIComponent(model)}`)).json()).server,
+    runsOnServer: async (model) => (await (await api(`api/models/place?model=${encodeURIComponent(model)}`)).json()).server,
     refuseFiles: unreadableFiles,
     async extract(file) {
       try {
         /** @type {Extracted} */
-        const { text, reason } = await inTurn(async () => (await api(`/api/documents/text?name=${encodeURIComponent(file.name)}`, { method: 'POST', body: file })).json());
+        const { text, reason } = await inTurn(async () => (await api(`api/documents/text?name=${encodeURIComponent(file.name)}`, { method: 'POST', body: file })).json());
         return text.trim() ? { text } : { why: noTextWhy(reason) };
       } catch (error) {
         return { why: `Couldn't get the text: ${explain(error, /** @type {Error} */ (error).message, "couldn't get a file's text")}.` };
@@ -8608,7 +8609,7 @@
     async unzip(file) {
       try {
         /** @type {{ files: ({ name: string, size: number } & Extracted)[], skipped: number }} */
-        const { files, skipped } = await inTurn(async () => (await api(`/api/documents/zip?name=${encodeURIComponent(file.name)}`, { method: 'POST', body: file })).json());
+        const { files, skipped } = await inTurn(async () => (await api(`api/documents/zip?name=${encodeURIComponent(file.name)}`, { method: 'POST', body: file })).json());
         if (!files.length) return oneDocument(file, { why: noDocuments(skipped) });
         return { docs: files.map((f) => (f.text.trim() ? f : { name: f.name, size: f.size, why: noTextWhy(f.reason) })), skipped };
       } catch (error) {
@@ -8620,11 +8621,11 @@
     runGoing: (tab) => streaming('run', tab),
     stop: (tab) => toStop(tab).forEach(stopJob),
     ask: askOver,
-    saveKey: async (provider, key) => (await api('/api/keys', { method: 'POST', body: { provider, key } })).json(),
-    saveServer: async (endpoint, key) => (await api('/api/keys', { method: 'POST', body: { provider: 'other', endpoint, key: key || undefined } })).json(),
-    forgetKey: async (provider) => (await api('/api/keys', { method: 'DELETE', body: { provider } })).json(),
-    forgetServer: async (endpoint) => (await api('/api/keys', { method: 'DELETE', body: { provider: 'other', endpoint } })).json(),
-    readKeys: async () => (await api('/api/keys')).json(),
+    saveKey: async (provider, key) => (await api('api/keys', { method: 'POST', body: { provider, key } })).json(),
+    saveServer: async (endpoint, key) => (await api('api/keys', { method: 'POST', body: { provider: 'other', endpoint, key: key || undefined } })).json(),
+    forgetKey: async (provider) => (await api('api/keys', { method: 'DELETE', body: { provider } })).json(),
+    forgetServer: async (endpoint) => (await api('api/keys', { method: 'DELETE', body: { provider: 'other', endpoint } })).json(),
+    readKeys: async () => (await api('api/keys')).json(),
   };
 
   // r3trace refuses a blank document, so a run with one is not sent.
