@@ -138,6 +138,7 @@
    * @property {number | null} [cap] a live run's token cap, as sent, null for none
    * @property {boolean} [rerun] whether it runs a question its tab's previous run couldn't answer, in that run's place
    * @property {Totals} [checked] for a rerun, what the check over the run before it spent, which its totals include
+   * @property {string} [rerunOf] for a live rerun, the server's id of the ask whose check found the run couldn't answer
    */
   /**
    * @typedef {object} RecordedRun
@@ -2449,6 +2450,7 @@
   const STALE_TOKEN = "this page's launch token is missing or stale; reopen it from the r3trace app terminal";
   const LOST_CONNECTION = 'lost the connection to r3trace app';
   const PAYLOAD_TOO_LARGE = 413;
+  const TOO_MANY_REQUESTS = 429;
   const TOO_BIG = "That's more than R3Trace takes at once: send fewer or smaller files.";
   // Public mode's, the live demo's, in which each tab is a session of its own.
   const SESSION_HEADER = 'X-R3trace-Session';
@@ -2458,6 +2460,8 @@
   /** @param {string} model */
   const publicNote = (model) => `demo · ${model} on our OpenAI key · your files go to OpenAI and are deleted from here when this tab closes · `;
   const GET_R3TRACE = 'get R3Trace';
+  // How the demo's limit of questions a day names R3Trace, as its server says it.
+  const DOWNLOAD_IT = 'download it';
   const README_URL = 'https://github.com/michaeltheologitis/r3trace#readme';
   const OUT_OF_BUDGET = `The demo is out of budget for now: come back later, or ${GET_R3TRACE} to run it on your own key.`;
   const NEEDS_CODE = `This question needs R3Trace's coding agent, which the demo doesn't run: ask about fewer documents, or ${GET_R3TRACE}.`;
@@ -3005,6 +3009,8 @@
 
   async function startSession() {
     const response = await fetch('api/sessions', { method: 'POST' });
+    // A visitor whose tabs all run something is refused one more, saying so.
+    if (response.status === TOO_MANY_REQUESTS) throw new ServerError((await response.json()).error, undefined, response.status);
     if (!response.ok) throw lostConnection();
     /** @type {{ session: string, model: string, max_body_bytes: number }} */
     const started = await response.json();
@@ -3028,9 +3034,10 @@
         headers: json ? { ...headers, 'Content-Type': 'application/json' } : headers,
         body: sent,
       });
-    } catch {
-      if (!reconnecting) connectionProblem = LOST;
-      throw lostConnection();
+    } catch (error) {
+      const refused = error instanceof ServerError && error.status === TOO_MANY_REQUESTS;
+      if (!reconnecting) connectionProblem = refused ? error.message : LOST;
+      throw refused ? error : lostConnection();
     }
     if (response.status === UNAUTHORIZED) {
       connectionProblem = isPublic ? SESSION_ENDED : STALE_TOKEN;
@@ -5759,12 +5766,15 @@
     if (error) narr.error = narr.say('main', h('span', { class: 'err' }, linkingR3Trace(error)));
   }
 
-  const readmeLink = () => h('a', { href: README_URL, target: '_blank', rel: 'noopener', 'aria-label': `${GET_R3TRACE} (opens in a new tab)` }, GET_R3TRACE);
-  // In the demo, "get R3Trace" in a line links to R3Trace's README.
+  /** @param {string} text */
+  const readmeLink = (text = GET_R3TRACE) => h('a', { href: README_URL, target: '_blank', rel: 'noopener', 'aria-label': `${text} (opens in a new tab)` }, text);
+  // In the demo, "get R3Trace" or "download it" in a line links to R3Trace's README.
   /** @param {string} text @returns {Child[]} */
   function linkingR3Trace(text) {
-    const [before, ...after] = text.split(GET_R3TRACE);
-    return isPublic && after.length ? [before, readmeLink(), after.join(GET_R3TRACE)] : [text];
+    const phrase = [GET_R3TRACE, DOWNLOAD_IT].find((linked) => text.includes(linked));
+    if (!isPublic || !phrase) return [text];
+    const [before, ...after] = text.split(phrase);
+    return [before, readmeLink(phrase), after.join(phrase)];
   }
   /** @param {Run} run */
   const doneLine = (run) => [h('span', { class: run.simulated ? 'flag' : 'ok' }, '● '), `done · ${runSummary(run)}`];
@@ -6530,7 +6540,9 @@
   /** @param {RunTab} tab @param {Narrator} narr */
   async function streamRun(tab, narr) {
     const { question, model, endpoint } = tab.run.answers[0];
-    const body = { question, model, endpoint, ...documentsOf(tab.run), summary_rounds: tab.run.rounds.length, evidence_level: tab.run.evidence, ...capped(tab.run.cap) };
+    // The demo counts a rerun's question once, as the ask's it reruns.
+    const rerunOf = tab.run.rerunOf ? { rerun_of: tab.run.rerunOf } : {};
+    const body = { question, model, endpoint, ...documentsOf(tab.run), summary_rounds: tab.run.rounds.length, evidence_level: tab.run.evidence, ...capped(tab.run.cap), ...rerunOf };
     await playLive(tab, narr, 'api/runs', jsonBlob(body), 'failed');
   }
 
@@ -6693,7 +6705,7 @@
       }
       if (stopped && tab === state.shown && !stopping(tab)) errorStatus(stopped);
     }
-    if (rerunning) rerun(tab, question, picked, ask.totals ?? undefined);
+    if (rerunning) rerun(tab, question, picked, ask.totals ?? undefined, ask.id ?? undefined);
   }
 
   /** @param {Tab} tab */
@@ -6740,14 +6752,14 @@
   // A question its tab's run can't answer runs afresh in that tab, over its files, with what was picked when it was
   // asked, as if asked in a fresh tab: the old run, its answers and its chat give way to the new run, under a note that
   // says why, and the new run's totals include what the check spent. The old run's folder stays.
-  /** @param {RunTab} tab @param {string} question @param {Picks} picked @param {Totals} [checked] */
-  function rerun(tab, question, picked, checked) {
+  /** @param {RunTab} tab @param {string} question @param {Picks} picked @param {Totals} [checked] @param {string} [rerunOf] */
+  function rerun(tab, question, picked, checked, rerunOf) {
     const at = docPositions(tab);
     tab.chat.replaceChildren();
     tab.chatAnswer = null;
     tellChat(tab, RERUN_NOTE);
     tellChat(tab, `Loaded ${fileCount(tab.files)}.`);
-    const run = { ...mode.newRun(question, tab.files, picked), lit: null, rerun: true, checked };
+    const run = { ...mode.newRun(question, tab.files, picked), lit: null, rerun: true, checked, rerunOf };
     Object.assign(tab, { run, turn: addTurn(tab, question) });
     if (tab === state.shown) renderFiles();
     playRun(tab, at);
