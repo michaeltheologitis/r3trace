@@ -254,15 +254,6 @@ def build_parser() -> argparse.ArgumentParser:
     app_cmd.add_argument(
         "--no-browser", action="store_true", help="Print the URL, but don't open it."
     )
-    app_cmd.add_argument(
-        "--public",
-        type=Path,
-        default=None,
-        metavar="SOCKET",
-        help="Serve the live demo to a proxy, on a Unix socket at SOCKET: each tab a "
-        "session of its own, deleted as it ends, on the default model with the key in "
-        "the environment, and no .env read.",
-    )
     return p
 
 
@@ -454,22 +445,13 @@ def _app(args: argparse.Namespace) -> int:
             raise
         _error(APP_EXTRA_HINT)
         return EXIT_FAILED
-    public = args.public is not None
-    where = args.public if public else f"port {args.port}"
     try:
-        listener = (
-            server.listen_unix(args.public) if public else server.listen(args.port)
-        )
+        listener = server.listen(args.port)
     except (OSError, OverflowError) as error:
-        _error(f"can't listen on {where}: {error}")
+        _error(f"can't listen on port {args.port}: {error}")
         return EXIT_REFUSED
     logs_dir = args.logs_dir or os.environ.get("R3TRACE_LOGS_DIR") or server.LOGS_DIR
-    browser = not (args.no_browser or public)
-    try:
-        server.launch(listener, logs_dir=Path(logs_dir), browser=browser, public=public)
-    except ValueError as refused:
-        _error(str(refused))
-        return EXIT_REFUSED
+    server.launch(listener, logs_dir=Path(logs_dir), browser=not args.no_browser)
     return 0
 
 
@@ -491,13 +473,11 @@ def _error(text: str) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
     # An application may load the user's .env; a library may not (importing r3trace must
     # not mutate the environment). usecwd=True searches from the user's working
-    # directory rather than from this file, which lives in site-packages. Public mode
-    # loads none (r3trace.app.server's module docstring says why).
-    if getattr(args, "public", None) is None:
-        load_dotenv(find_dotenv(usecwd=True))
+    # directory rather than from this file, which lives in site-packages.
+    load_dotenv(find_dotenv(usecwd=True))
+    args = build_parser().parse_args(argv)
     command = {"run": _run, "resume": _resume, "ask": _ask, "app": _app}[args.command]
     try:
         return command(args)

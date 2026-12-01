@@ -2,8 +2,6 @@
 // The live area serves it with tests/app/fake_server.py, through uv.
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
-import { createServer, request as httpRequest } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join } from 'node:path';
@@ -217,51 +215,7 @@ const FAKE_SERVER = ['run', 'python', '-m', 'tests.app.fake_server'];
 const KEY_VARIABLES = ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY'];
 // A first uv run may have to build the environment.
 const SERVER_START_MS = 120_000;
-const HOST = '127.0.0.1';
-// Where the live demo serves the page.
-const PREFIX = '/app/';
 const LIVE_RUN_MS = 30_000;
-// Where endEventStreams cuts a stream: inside a run's first round.
-const CUT_AFTER_EVENTS = 3;
-// A proxy's timeout, and a stall well past the 7 s the page waits out tries that can't open a stream.
-const STREAM_CUT_MS = 500;
-const STALL_MS = 10_000;
-const UNAVAILABLE_LOG = 'Failed to load resource: the server responded with a status of 503';
-const TOO_BIG = "That's more than R3Trace takes at once: send fewer or smaller files.";
-const TOO_BIG_LOG = 'Failed to load resource: the server responded with a status of 413';
-// Public mode's, in which fake_server.py serves the page as the live demo does.
-const PUBLIC_OPTION = '--public';
-// fake_server.py's PUBLIC_MODEL, as the demo names it.
-const PUBLIC_MODEL = 'gpt-6.1-terra';
-const PUBLIC_DONE = /^● done · gpt-6\.1-terra · [\d,]+ tokens · \$[\d.]+$/;
-const PUBLIC_NOTE = `demo · ${PUBLIC_MODEL} on our OpenAI key · your files go to OpenAI and are deleted from here when this tab closes · get R3Trace`;
-const DEMO_UNREACHABLE = "● the demo can't be reached right now: try again in a minute";
-const README_URL = 'https://github.com/michaeltheologitis/r3trace#readme';
-const SESSION_HEADER = 'x-r3trace-session';
-const SESSION_ENDED = 'This demo session ended and its files were deleted: reload the page to start again.';
-const OUT_OF_BUDGET_MARKER = '(the demo is out of budget)';
-const DAILY_LIMIT = "That's the demo's limit for today: please download it so you can put your own API keys!";
-const TOO_MANY_LOG = 'Failed to load resource: the server responded with a status of 429';
-const TABS_ALL_RUNNING = 'This network has the demo open in 10 tabs, each running a question: close one, or try again once one has finished.';
-const OUT_OF_BUDGET = 'The demo is out of budget for now: come back later, or get R3Trace to run it on your own key.';
-const UNFIT_ANSWER = '(its answer never fits)';
-const NEEDS_CODE = "This question needs R3Trace's coding agent, which the demo doesn't run: ask about fewer documents, or get R3Trace.";
-// What the demo never asks for: keys, model places, saves, imports and representations.
-const NOT_PUBLIC = /^\/api\/(keys|models\/place|saves|imports)|\/representation$/;
-const HEARTBEAT_MS = 30_000;
-const SESSION_FOLDER = /^session-[0-9a-f]{16}$/;
-// Past fake_server.py's sweep of ended sessions, every 15 s.
-const REAPED_MS = 25_000;
-// Below the sample memos' run body.
-const OVER_CAP_BYTES = 1_000;
-const POLL_MS = 200;
-// A body past V8's longest string, the case a Blob of parts is for, would take 512 MiB in the page; one past
-// MAX_SAVED_TEXT_BYTES, r3trace app's own cap, is enough to see a body sent in parts arrive whole.
-const LARGE_FILES = 3;
-const LARGE_FILE_BYTES = 27 * 2 ** 20;
-const LARGE_LINE = 'All quiet on site, nothing to report.\n';
-// A saved tab's file, which the demo reads as the web page it is.
-const SAVED_TAB_PAGE = ['saved-tab.html', '<h1>A memo saved as a tab.</h1>\n<script type="application/json" id="r3con-tab">{}</script>\n'];
 // What fake_server.py's model does: the markers it obeys, its answer, and what it cites.
 const FAILS = '(the model is down)';
 const HANGS = '(the model hangs)';
@@ -333,8 +287,6 @@ const STALE_TOKEN = "this page's launch token is missing or stale; reopen it fro
 const LOST_CONNECTION = '● lost the connection to r3trace app';
 const UNAUTHORIZED_LOG = 'Failed to load resource: the server responded with a status of 401';
 const CUT_STREAM_LOG = 'Failed to load resource: net::ERR_INCOMPLETE_CHUNKED_ENCODING';
-// What each try to open a cut stream again logs once its server has gone.
-const RECONNECT_LOG = 'Failed to load resource: net::ERR_CONNECTION_REFUSED';
 const REFUSED_LOG = 'Failed to load resource: the server responded with a status of 422';
 const ABORTED_LOG = 'Failed to load resource: net::ERR_FAILED';
 const SERVER_ERROR_LOG = 'Failed to load resource: the server responded with a status of 500';
@@ -497,7 +449,6 @@ function scriptedParse(text) {
 
 let browser;
 let failures = 0;
-let visitors = 0;
 let documents;
 
 function check(area, name, pass, detail = '') {
@@ -516,17 +467,7 @@ function savedTheme([key, theme]) {
   };
 }
 
-// In-page, before the page's own script: Playwright can't read a body sent as a Blob, as the page sends a run's, so a
-// check's page sends a JSON Blob's text instead, which reads the same.
-function jsonBlobsAsText() {
-  const realFetch = window.fetch;
-  window.fetch = async (input, init) => {
-    if (!(init?.body instanceof Blob) || init.body.type !== 'application/json') return realFetch(input, init);
-    return realFetch(input, { ...init, headers: { ...init.headers, 'Content-Type': init.body.type }, body: await init.body.text() });
-  };
-}
-
-async function withPage(area, { layout = LAYOUTS.desktop, url = PAGE_URL, sample = true, memos = false, question = memos, expectedErrors = [], blobs = false, before }, body) {
+async function withPage(area, { layout = LAYOUTS.desktop, url = PAGE_URL, sample = true, memos = false, question = memos, expectedErrors = [], before }, body) {
   const messages = [];
   let context;
   try {
@@ -536,9 +477,6 @@ async function withPage(area, { layout = LAYOUTS.desktop, url = PAGE_URL, sample
     page.on('console', (m) => messages.push({ type: m.type(), text: m.text() }));
     page.on('pageerror', (e) => messages.push({ type: 'error', text: e.message }));
     if (layout.theme) await page.addInitScript(savedTheme, [THEME_KEY, layout.theme]);
-    // As the demo's proxy names each visitor, who may ask so many questions a day.
-    if (area === 'public') await page.setExtraHTTPHeaders({ 'X-R3trace-Visitor': `198.51.100.${(visitors += 1)}` });
-    if (!blobs) await page.addInitScript(jsonBlobsAsText);
     await before?.(page);
     await page.goto(url);
     const theme = await page.evaluate(() => document.documentElement.dataset.theme);
@@ -1097,44 +1035,6 @@ function cutEventStreams(size) {
   };
 }
 
-// Ends each event stream the page opens from its start after its first `frames` events, as a proxy that cuts a
-// connection would; a stream opened again from an event, with ?from=, runs on.
-function endEventStreams(frames) {
-  const realFetch = window.fetch;
-  window.fetch = async (...args) => {
-    const response = await realFetch(...args);
-    const fromStart = !new URL(response.url).searchParams.has('from');
-    if (!response.headers.get('content-type')?.startsWith('text/event-stream') || !fromStart) return response;
-    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-    let text = '';
-    const sent = () => text.split('\n\n').filter((frame) => frame.startsWith('data:'));
-    for (let chunk = await reader.read(); !chunk.done && sent().length <= frames; chunk = await reader.read()) text += chunk.value;
-    reader.cancel();
-    const kept = sent().slice(0, frames).map((frame) => `${frame}\n\n`).join('');
-    return new Response(kept, { status: response.status, headers: response.headers });
-  };
-}
-
-// Ends each event stream the page opens `ms` after it opens, whatever it has brought, as a proxy's fixed timeout does.
-function endEventStreamsAfter(ms) {
-  const realFetch = window.fetch;
-  window.fetch = async (...args) => {
-    const response = await realFetch(...args);
-    if (!response.headers.get('content-type')?.startsWith('text/event-stream')) return response;
-    const reader = response.body.getReader();
-    const ending = new Promise((resolve) => setTimeout(resolve, ms, { done: true }));
-    const body = new ReadableStream({
-      async pull(controller) {
-        const { value, done } = await Promise.race([reader.read(), ending]);
-        if (!done) return controller.enqueue(value);
-        reader.cancel();
-        controller.close();
-      },
-    });
-    return new Response(body, { status: response.status, headers: response.headers });
-  };
-}
-
 // Keeps each event the server streams to the page in window.events, as it arrives, whatever the page holds back.
 function recordEvents() {
   window.events = [];
@@ -1149,7 +1049,7 @@ function recordEvents() {
       for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
         const frames = (buffer + chunk.value).split('\n\n');
         buffer = frames.pop();
-        for (const frame of frames.filter((f) => f.startsWith('data: '))) window.events.push(JSON.parse(frame.slice('data: '.length)));
+        for (const frame of frames) window.events.push(JSON.parse(frame.slice('data: '.length)));
       }
     })();
     return new Response(read, { status: response.status, headers: response.headers });
@@ -1176,7 +1076,7 @@ function holdAskEnd() {
   const wait = () => new Promise((resolve) => setTimeout(resolve, 50));
   window.fetch = async (...args) => {
     const response = await realFetch(...args);
-    if (!response.headers.get('content-type')?.startsWith('text/event-stream') || !new URL(response.url).pathname.startsWith('/api/asks/')) return response;
+    if (!response.headers.get('content-type')?.startsWith('text/event-stream') || !String(args[0]).startsWith('/api/asks/')) return response;
     const reader = response.body.getReader();
     const body = new ReadableStream({
       async pull(controller) {
@@ -7153,134 +7053,6 @@ async function liveCutStream(url) {
     const cutName = 'a stream read one byte at a time, every frame split across reads, draws the same run';
     check('live', cutName, whole, `${nodes} nodes; ${await page.textContent('#run-status')}`);
   });
-
-  const opened = [];
-  const ended = (page) => {
-    page.on('request', (request) => request.url().includes('/events') && opened.push(new URL(request.url()).search));
-    return page.addInitScript(endEventStreams, CUT_AFTER_EVENTS);
-  };
-  await withPage('live', { url, sample: false, memos: true, before: ended }, async (page) => {
-    await page.click('#run-btn');
-    const done = await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
-    const nodes = await count(page, '.node');
-    const reopened = isDeepStrictEqual(opened, ['', `?from=${CUT_AFTER_EVENTS}`]);
-    const name = 'a stream cut after its first events is opened again from the events seen, and draws the same run';
-    check('live', name, done && reopened && nodes === SAMPLE_COUNTS.nodes, `${nodes} nodes; opened ${opened.join(' ')}; ${await page.textContent('#run-status')}`);
-  });
-
-  // As Apache answers while the server's workers are busy.
-  const refusedOnce = async (page) => {
-    await page.addInitScript(endEventStreams, CUT_AFTER_EVENTS);
-    let refused = false;
-    await page.route(reopening, (route) => {
-      if (refused) return route.continue();
-      refused = true;
-      return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'the demo is restarting' }) });
-    });
-  };
-  await withPage('live', { url, sample: false, memos: true, before: refusedOnce, expectedErrors: [UNAVAILABLE_LOG] }, async (page) => {
-    await page.click('#run-btn');
-    const done = await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
-    const nodes = await count(page, '.node');
-    const name = "a cut stream's reopening that a proxy refuses with a 503 is tried again, and the run draws whole";
-    check('live', name, done && nodes === SAMPLE_COUNTS.nodes, `${nodes} nodes; ${await page.textContent('#run-status')}`);
-  });
-
-  let release;
-  const released = new Promise((resolve) => (release = resolve));
-  let waiting;
-  const held = new Promise((resolve) => (waiting = resolve));
-  const lostThenHeld = async (page) => {
-    await page.addInitScript(endEventStreams, CUT_AFTER_EVENTS);
-    let tries = 0;
-    await page.route(reopening, async (route) => {
-      tries += 1;
-      if (tries === 1) return route.abort();
-      waiting();
-      await released;
-      return route.continue();
-    });
-  };
-  await withPage('live', { url, sample: false, memos: true, before: lostThenHeld, expectedErrors: [ABORTED_LOG] }, async (page) => {
-    await page.click('#run-btn');
-    await held;
-    await page.click('#new-tab-btn');
-    const meanwhile = await page.textContent('#run-status');
-    release();
-    await page.locator('.run-tab').first().click();
-    const done = await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
-    await page.locator('.run-tab').nth(1).click();
-    const after = await page.textContent('#run-status');
-    const name = "a stream's reopening lost on the way leaves no connection problem on another tab while it is tried again, or after";
-    check('live', name, done && ![meanwhile, after].includes(LOST_CONNECTION), `${meanwhile}; then ${after}`);
-  });
-}
-
-// Holds its server's model while a proxy cuts every stream after STREAM_CUT_MS, opened again each time with no event.
-async function liveReconnectsThroughAStall(url, server) {
-  const before = (page) => page.addInitScript(endEventStreamsAfter, STREAM_CUT_MS);
-  await withPage('live', { url, sample: false, memos: true, before }, async (page) => {
-    await send(page, `Which site logged the most incidents? ${STALLS}`);
-    const working = await becomes(page, roundOneWorking, null, LIVE_RUN_MS);
-    await page.waitForTimeout(STALL_MS);
-    const going = await page.textContent('#run-status');
-    server.release();
-    const done = await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
-    const name = `a stream a proxy cuts every ${STREAM_CUT_MS} ms, while the model stalls for ${STALL_MS / 1000} s, is opened again each time, and the run finishes`;
-    check('live', name, working && going.startsWith('running') && done, `${going}; then ${await page.textContent('#run-status')}`);
-  });
-}
-
-// A reopening of a cut stream, at ?from=.
-const reopening = (url) => url.pathname.endsWith('/events') && url.searchParams.has('from');
-
-// Serves `url`'s server under PREFIX, as the live demo's doorway does: streaming each answer as it comes, naming the
-// server as the host, and forwarding no Origin.
-async function underPrefix(url) {
-  const target = new URL(url);
-  const proxy = createServer((request, response) => {
-    if (!request.url.startsWith(PREFIX)) return response.writeHead(404).end();
-    const { origin, ...headers } = request.headers;
-    const path = request.url.slice(PREFIX.length - 1);
-    const sent = httpRequest({ host: target.hostname, port: target.port, method: request.method, path, headers: { ...headers, host: target.host } }, (answer) => {
-      response.writeHead(answer.statusCode, answer.headers);
-      answer.pipe(response);
-    });
-    sent.on('error', () => response.destroy());
-    request.pipe(sent);
-  });
-  await new Promise((resolve) => proxy.listen(0, HOST, resolve));
-  const close = () => {
-    proxy.closeAllConnections();
-    return new Promise((resolve) => proxy.close(resolve));
-  };
-  return { url: `http://${HOST}:${proxy.address().port}${PREFIX}${target.hash}`, close };
-}
-
-// Each of the page's kinds of request, served under PREFIX: its files, a run stopped, continued, asked over, and saved.
-async function liveUnderPrefix(url, server) {
-  const proxied = await underPrefix(url);
-  const paths = [];
-  const before = (page) => page.on('request', (request) => paths.push(new URL(request.url()).pathname));
-  try {
-    await withPage('live', { url: proxied.url, sample: false, memos: true, before }, async (page) => {
-      const runId = await stoppedRun(page, server);
-      await page.click(CONTINUE_BUTTON);
-      const continued = await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
-      await askOverRun(page, 'Which memo is the registry?');
-      const asked = await becomes(page, lastTurnSays, [SCRIPTED_ANSWER], LIVE_RUN_MS);
-      const saved = savedBlockOf(await savedHtml(page));
-      const outside = paths.filter((path) => !path.startsWith(PREFIX));
-      const kinds = [PREFIX, `${PREFIX}app.js`, `${PREFIX}api/keys`, `${PREFIX}api/runs`, `${PREFIX}api/runs/${runId}/cancel`, `${PREFIX}api/runs/${runId}/continue`];
-      const missing = kinds.filter((path) => !paths.includes(path));
-      const sent = ['/asks', '/representation'].every((end) => paths.some((path) => path.endsWith(end)));
-      const name = `served under ${PREFIX}, the page loads, runs, stops, continues, asks and saves there, every request it makes under ${PREFIX}`;
-      const whole = continued && asked && saved.version === SAVED_VERSION && sent && !missing.length && !outside.length;
-      check('live', name, whole, `${await page.textContent('#run-status')}; missing: ${missing.join(' ')}; outside: ${outside.join(' ')}`);
-    });
-  } finally {
-    await proxied.close();
-  }
 }
 
 async function liveParts(url) {
@@ -9542,7 +9314,7 @@ async function liveStaleToken(url) {
 
 // Stops the server it is given: its own.
 async function liveGoingThenLost(url, server) {
-  await withPage('live', { url, sample: false, memos: true, expectedErrors: [CUT_STREAM_LOG, RECONNECT_LOG] }, async (page) => {
+  await withPage('live', { url, sample: false, memos: true, expectedErrors: [CUT_STREAM_LOG] }, async (page) => {
     const posts = postsOf(page);
     await page.fill('#question', `Which site logged the most incidents? ${HANGS}`);
     await page.click('#run-btn');
@@ -9933,7 +9705,7 @@ async function liveContinueStopEarly(url, server) {
 
 // The server goes away while a continue goes.
 async function liveContinueLost(url, server) {
-  await withPage('live', { url, sample: false, memos: true, expectedErrors: [CUT_STREAM_LOG, RECONNECT_LOG] }, async (page) => {
+  await withPage('live', { url, sample: false, memos: true, expectedErrors: [CUT_STREAM_LOG] }, async (page) => {
     await stoppedRun(page, server);
     server.hold();
     await page.click(CONTINUE_BUTTON);
@@ -10686,321 +10458,12 @@ async function liveClaimsFailed(url) {
   });
 }
 
-// A body over the server's cap, which r3trace app, or Apache in front of the live demo, answers 413 in plain text.
-async function tooBigRun(area, url) {
-  const before = (page) => page.route('**/api/runs', (route) => route.fulfill({ status: 413, contentType: 'text/plain', body: 'Request Entity Too Large' }));
-  await withPage(area, { url, sample: false, memos: true, before, expectedErrors: [TOO_BIG_LOG] }, async (page) => {
-    await page.click('#run-btn');
-    const said = await becomes(page, lastTurnSays, [TOO_BIG]);
-    check(area, 'a run too big for the server says so plainly: send fewer or smaller files', said, (await page.evaluate(logOf)).after.join(' | '));
-  });
-}
-
-// ---------- public: served by r3trace app in public mode, as the live demo ----------
-
-// In-page: what the demo hides of the page that it shows, and what it shows in their place.
-function publicLook() {
-  const shown = (selector) => document.querySelector(selector).checkVisibility();
-  const note = document.getElementById('mode-note');
-  return {
-    shown: ['#settings-btn', '#model-pick', '#model-hint', '#save-btn'].filter(shown),
-    name: shown('#model-name') ? document.getElementById('model-name').textContent : null,
-    note: shown('#mode-note') ? note.textContent : null,
-    link: note.querySelector('a')?.href ?? null,
-  };
-}
-
-const PUBLIC_LOOK = { shown: [], name: `model ${PUBLIC_MODEL}`, note: PUBLIC_NOTE, link: README_URL };
-
-// Holds the run's last event, so its nodes are seen drawn before it.
-async function publicRun(url) {
-  const requests = [];
-  const before = async (page) => {
-    page.on('request', (request) => {
-      const { pathname } = new URL(request.url());
-      if (pathname.startsWith('/api/')) requests.push({ path: pathname, method: request.method(), headers: request.headers() });
-    });
-    await page.addInitScript(holdFrom, 'run_finished');
-  };
-  await withPage('public', { url, sample: false, memos: true, before }, async (page) => {
-    const look = await page.evaluate(publicLook);
-    check('public', 'the demo hides the settings, the model picker, its hint and save, names its one model, and notes where files go, linking to R3Trace', isDeepStrictEqual(look, PUBLIC_LOOK), JSON.stringify(look));
-    await page.click('#run-btn');
-    const drawn = await becomes(page, (n) => document.querySelectorAll('#world .node').length === n, SAMPLE_COUNTS.nodes, LIVE_RUN_MS);
-    const held = await page.textContent('#run-status');
-    await page.evaluate(() => (window.release = true));
-    const done = await becomes(page, statusMatches, PUBLIC_DONE.source, LIVE_RUN_MS);
-    check('public', 'a demo run draws its nodes as its events come, before it has finished', drawn && !PUBLIC_DONE.test(held) && done, `${held}; then ${await page.textContent('#run-status')}`);
-    const after = await page.evaluate(publicLook);
-    check('public', 'a finished demo run offers no save', isDeepStrictEqual(after, PUBLIC_LOOK), JSON.stringify(after));
-    const [first, ...rest] = requests;
-    const started = first?.method === 'POST' && first.path === '/api/sessions';
-    const named = rest.every(({ headers }) => headers[SESSION_HEADER] && !headers.authorization);
-    const unasked = requests.filter(({ path }) => NOT_PUBLIC.test(path)).map(({ path }) => path);
-    const name = "the demo's first request starts its session, every other names it, never a launch token, and none asks for keys, places, saves, imports or representations";
-    check('public', name, started && named && rest.length > 0 && unasked.length === 0, `${requests.map(({ method, path }) => `${method} ${path}`).join(', ')}`);
-  });
-}
-
-// fake_server.py's model answers the marked question as OpenAI does once the account's quota is spent.
-async function publicOutOfBudget(url) {
-  await withPage('public', { url, sample: false, memos: true }, async (page) => {
-    await page.fill('#question', `Which site logged the most incidents? ${OUT_OF_BUDGET_MARKER}`);
-    await page.click('#run-btn');
-    const said = await becomes(page, lastTurnSays, [OUT_OF_BUDGET], LIVE_RUN_MS);
-    const links = await page.$$eval('.transcript:not([hidden]) .turn:last-child .err a', (els) => els.map((a) => [a.textContent, a.href]));
-    const name = 'a demo run stopped by a spent quota says the demo is out of budget, linking to R3Trace to run it on your own key, and offers no continue';
-    const plain = said && isDeepStrictEqual(links, [['get R3Trace', README_URL]]) && (await count(page, CONTINUE_BUTTON)) === 0;
-    check('public', name, plain, `${await page.textContent('#run-status')}; ${JSON.stringify(links)}`);
-  });
-}
-
-// fake_server.py's model answers the marked question's reasoning with replies that miss their schema, so it would need
-// the coding agent, which the demo doesn't run.
-async function publicNeedsCode(url) {
-  await withPage('public', { url, sample: false, memos: true }, async (page) => {
-    await page.fill('#question', `Which site logged the most incidents? ${UNFIT_ANSWER}`);
-    await page.click('#run-btn');
-    const said = await becomes(page, lastTurnSays, [NEEDS_CODE], LIVE_RUN_MS);
-    const status = await page.textContent('#run-status');
-    const links = await page.$$eval('.transcript:not([hidden]) .turn:last-child .err a', (els) => els.map((a) => [a.textContent, a.href]));
-    const name = "a demo run whose question needs the coding agent fails in reasoning, saying the demo doesn't run it, linking to R3Trace, and offers no continue";
-    const plain = said && status === `● failed in reasoning · ${NEEDS_CODE}` && isDeepStrictEqual(links, [['get R3Trace', README_URL]]) && (await count(page, CONTINUE_BUTTON)) === 0;
-    check('public', name, plain, `${status}; ${JSON.stringify(links)}`);
-  });
-}
-
-// Its visitor's questions: a run, an ask it can't answer, which the page runs afresh as the same question, and one more.
-async function publicDailyLimit(url) {
-  await withPage('public', { url, sample: false, memos: true, expectedErrors: [TOO_MANY_LOG] }, async (page) => {
-    const posts = postsOf(page);
-    await page.click('#run-btn');
-    await becomes(page, statusMatches, PUBLIC_DONE.source, LIVE_RUN_MS);
-    await askOverRun(page, `Which memo is longest? ${UNANSWERABLE}`);
-    const rerun = await becomes(page, (note) => [...document.querySelectorAll('.transcript:not([hidden]) .line .t')].some((el) => el.textContent === note), RERUN_NOTE, LIVE_RUN_MS);
-    const done = await becomes(page, statusMatches, PUBLIC_DONE.source, LIVE_RUN_MS);
-    await askOverRun(page, 'Which memo mentions the storm?');
-    const said = await becomes(page, lastTurnSays, [DAILY_LIMIT], LIVE_RUN_MS);
-    const links = await page.$$eval('.transcript:not([hidden]) .turn:last-child .err a', (els) => els.map((a) => [a.textContent, a.href]));
-    const name = "a visitor's question rerun after an ask counts once, and a third question of the day is refused with the demo's limit, linking to download it";
-    const counted = rerun && done && posts.filter((path) => path === '/api/runs').length === 2;
-    check('public', name, counted && said && isDeepStrictEqual(links, [['download it', README_URL]]), `${posts.join(' ')}; ${JSON.stringify(links)}`);
-  });
-}
-
-async function publicHeartbeat(url) {
-  await withPage('public', { url, sample: false, before: (page) => page.clock.install() }, async (page) => {
-    const beat = page.waitForRequest((request) => new URL(request.url()).pathname === '/api/sessions/heartbeat');
-    await page.clock.fastForward(HEARTBEAT_MS);
-    const request = await beat.catch(() => null);
-    check('public', "an open demo tab sends a heartbeat every 30 s, naming its session", request?.method() === 'POST' && Boolean(request.headers()[SESSION_HEADER]), request?.url() ?? 'none');
-  });
-}
-
-// Ends the page's session from the side, as the server does once it has been idle.
-async function publicEnded(url) {
-  let started;
-  const before = (page) => {
-    started = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/sessions');
-  };
-  await withPage('public', { url, sample: false, memos: true, before, expectedErrors: [UNAUTHORIZED_LOG] }, async (page) => {
-    const { session } = await (await started).json();
-    await fetch(new URL('api/sessions/end', url), { method: 'POST', body: session });
-    await page.click('#run-btn');
-    const said = await becomes(page, lastTurnSays, [SESSION_ENDED]);
-    const status = await page.textContent('#run-status');
-    check('public', 'a run in a tab whose session has ended says the session ended, its files deleted, and to reload', said && status === `● ${SESSION_ENDED}`, status);
-  });
-}
-
-async function gone(path, ms) {
-  const until = Date.now() + ms;
-  while (existsSync(path) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, POLL_MS));
-  return !existsSync(path);
-}
-
-async function publicClosed(url, server) {
-  const sessionFolders = () => readdirSync(server.logsDir).filter((name) => SESSION_FOLDER.test(name));
-  await withPage('public', { url, sample: false, memos: true }, async (page) => {
-    const before = sessionFolders();
-    await page.click('#run-btn');
-    await becomes(page, statusMatches, PUBLIC_DONE.source, LIVE_RUN_MS);
-    const made = sessionFolders().filter((name) => !before.includes(name));
-    await page.close({ runBeforeUnload: true });
-    const deleted = made.length === 1 && (await gone(join(server.logsDir, made[0]), REAPED_MS));
-    check('public', "closing a demo tab deletes its session's folder, its run and all, by the server's next sweep", deleted, made.join(' '));
-  });
-}
-
-async function publicSavedTab(url) {
-  await withPage('public', { url, sample: false }, async (page) => {
-    const posts = postsOf(page);
-    await page.evaluate(dropItems, { on: 'panel', items: [SAVED_TAB_PAGE] });
-    const added = await becomes(page, () => document.querySelectorAll('.node.doc').length === 1);
-    check('public', "a saved tab's file dropped on the demo is read as the web page it is, never imported", added && isDeepStrictEqual(posts, ['/api/documents/text']), posts.join(' '));
-  });
-}
-
-// Files whose text the demo can't get: one too big for it, then one after the session has ended.
-async function publicExtractionRefused(url) {
-  let started;
-  const before = async (page) => {
-    started = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/sessions');
-    await page.route('**/api/documents/text?*', (route) => (route.request().url().includes('too-big') ? route.fulfill({ status: 413, contentType: 'text/plain', body: 'Request Entity Too Large' }) : route.continue()));
-  };
-  await withPage('public', { url, sample: false, before, expectedErrors: [TOO_BIG_LOG, UNAUTHORIZED_LOG] }, async (page) => {
-    await page.click('#tab-files');
-    await page.setInputFiles('#file-input', [{ ...HTML_PAGE, name: 'too-big.html' }]);
-    const said = (text) => document.getElementById('files-error').textContent === text;
-    const tooBig = await becomes(page, said, `Not added: too-big.html. Couldn't get the text: ${TOO_BIG}`);
-    const { session } = await (await started).json();
-    await fetch(new URL('api/sessions/end', url), { method: 'POST', body: session });
-    await page.setInputFiles('#file-input', [HTML_PAGE]);
-    const ended = await becomes(page, said, `Not added: ${HTML_PAGE.name}. Couldn't get the text: ${SESSION_ENDED}`);
-    const name = "a file too big for the demo, or sent once its session has ended, says why in one sentence, its full stop once";
-    check('public', name, tooBig && ended, await filesError(page));
-  });
-}
-
-// The doorway refuses the session at first, then the server takes it, once the tab is looked at again.
-async function publicUnreachable(url) {
-  let refusing = true;
-  const before = (page) => page.route('**/api/sessions', (route) => (refusing ? route.fulfill({ status: 503, contentType: 'application/json', body: '{"error": "the demo is restarting"}' }) : route.continue()));
-  await withPage('public', { url, sample: false, before, expectedErrors: [UNAVAILABLE_LOG] }, async (page) => {
-    const refused = await becomes(page, statusIs, DEMO_UNREACHABLE);
-    refusing = false;
-    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
-    const back = await becomes(page, statusIs, NO_FILES);
-    const look = await page.evaluate(publicLook);
-    const name = "a demo whose session is refused says it can't be reached, and recovers once the tab is looked at again";
-    check('public', name, refused && back && look.name === `model ${PUBLIC_MODEL}`, `${await page.textContent('#run-status')}; ${look.name}`);
-  });
-}
-
-// A session refused as its visitor's tabs all run something says so in the server's words, and recovers.
-async function publicTabsAllRunning(url) {
-  let refusing = true;
-  const refusal = JSON.stringify({ error: TABS_ALL_RUNNING });
-  const before = (page) => page.route('**/api/sessions', (route) => (refusing ? route.fulfill({ status: 429, contentType: 'application/json', body: refusal }) : route.continue()));
-  await withPage('public', { url, sample: false, before, expectedErrors: [TOO_MANY_LOG] }, async (page) => {
-    const refused = await becomes(page, statusIs, `● ${TABS_ALL_RUNNING}`);
-    refusing = false;
-    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
-    const back = await becomes(page, statusIs, NO_FILES);
-    const name = "a demo session refused as the visitor's tabs all run something says so in the server's words, and recovers once one is free";
-    check('public', name, refused && back, await page.textContent('#run-status'));
-  });
-}
-
-// The session's reply caps a run's body below the memos: the page refuses the run without sending it.
-async function publicOverCap(url) {
-  const posts = [];
-  const before = async (page) => {
-    page.on('request', (request) => request.method() === 'POST' && posts.push(new URL(request.url()).pathname));
-    await page.route('**/api/sessions', async (route) => {
-      const response = await route.fetch();
-      await route.fulfill({ response, json: { ...(await response.json()), max_body_bytes: OVER_CAP_BYTES } });
-    });
-  };
-  await withPage('public', { url, sample: false, memos: true, before }, async (page) => {
-    await page.click('#run-btn');
-    const said = await becomes(page, lastTurnSays, [TOO_BIG]);
-    check('public', "a run over the session's body cap is refused before it is sent", said && !posts.includes('/api/runs'), posts.join(' '));
-  });
-}
-
-// A page the browser keeps to come back to keeps its session; one it lets go of ends it.
-async function publicKeptPage(url) {
-  let started;
-  const before = (page) => {
-    started = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/sessions');
-  };
-  await withPage('public', { url, sample: false, before }, async (page) => {
-    const { session } = await (await started).json();
-    const alive = async () => (await fetch(new URL('api/sessions/heartbeat', url), { method: 'POST', headers: { 'X-R3trace-Session': session } })).status;
-    const hide = (persisted) => page.evaluate((kept) => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: kept })), persisted);
-    await hide(true);
-    const kept = await alive();
-    await hide(false);
-    let ended = await alive();
-    for (let tries = 0; ended !== 401 && tries < 20; tries += 1) ended = await new Promise((resolve) => setTimeout(resolve, POLL_MS)).then(alive);
-    check('public', "a page the browser keeps for its back button keeps its session, and one it lets go of ends it", kept === 204 && ended === 401, `${kept}, then ${ended}`);
-  });
-}
-
-// Runs LARGE_FILES files written to a folder of their own, their model failing at its first call, once the run has
-// recorded what it read.
-async function publicLargeRun(url, server) {
-  const dir = mkdtempSync(join(tmpdir(), 'r3trace-large-'));
-  const texts = Array.from({ length: LARGE_FILES }, (_, i) => `Large memo ${i + 1}.\n${LARGE_LINE.repeat(Math.ceil(LARGE_FILE_BYTES / LARGE_LINE.length))}`);
-  const paths = texts.map((text, i) => {
-    const path = join(dir, `large-${i + 1}.txt`);
-    writeFileSync(path, text);
-    return path;
-  });
-  try {
-    await withPage('public', { url, sample: false, question: false, blobs: true }, async (page) => {
-      await page.setInputFiles('#file-input', paths);
-      await becomes(page, (n) => document.querySelectorAll('.node.doc').length === n, LARGE_FILES, LIVE_RUN_MS);
-      await page.fill('#question', `Which memo is largest? ${FAILS}`);
-      const [posted] = await Promise.all([startedJob(page, '/api/runs'), page.click('#run-btn')]);
-      const recorded = await documentsRecorded(server.logsDir, LIVE_RUN_MS);
-      const sha256 = (text) => createHash('sha256').update(text).digest('hex');
-      const bytes = texts.reduce((sum, text) => sum + text.length, 0);
-      // The page adds each file as its read finishes, so their order may differ from the files'.
-      const intact = isDeepStrictEqual(recorded?.toSorted(), texts.map(sha256).toSorted());
-      const name = `a run of ${Math.round(bytes / 2 ** 20)} MiB, over r3trace app's own cap, reaches the demo whole: each document as the page read it`;
-      check('public', name, posted.status() === 202 && intact, `${posted.status()}; ${JSON.stringify(recorded)}`);
-    });
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-}
-
-// The fingerprints the first run in a session's folder of `logsDir` records of its documents, once it has.
-async function documentsRecorded(logsDir, ms) {
-  const until = Date.now() + ms;
-  for (;;) {
-    const found = readdirSync(logsDir)
-      .filter((name) => SESSION_FOLDER.test(name))
-      .flatMap((session) => readdirSync(join(logsDir, session)).map((run) => join(logsDir, session, run, 'documents.json')))
-      .find((path) => existsSync(path));
-    if (found || Date.now() > until) return found ? Object.values(JSON.parse(readFileSync(found, 'utf8'))) : null;
-    await new Promise((resolve) => setTimeout(resolve, POLL_MS));
-  }
-}
-
-async function publicArea() {
-  await withFakeServer(
-    async (url, server) => {
-      await publicRun(url);
-      await publicOutOfBudget(url);
-      await publicNeedsCode(url);
-      await publicDailyLimit(url);
-      await publicHeartbeat(url);
-      await publicEnded(url);
-      await publicSavedTab(url);
-      await tooBigRun('public', url);
-      await publicExtractionRefused(url);
-      await publicUnreachable(url);
-      await publicTabsAllRunning(url);
-      await publicOverCap(url);
-      await publicKeptPage(url);
-      await publicClosed(url, server);
-    },
-    {},
-    [PUBLIC_OPTION],
-  );
-  await withFakeServer(publicLargeRun, {}, [PUBLIC_OPTION]);
-}
-
 // A check that leaves state on its server, a key or a hanging call, gets a server of its own.
 async function live() {
   await withFakeServer(async (url) => {
     await liveStart(url);
     await liveFirstRead(url);
     await liveCutStream(url);
-    await tooBigRun('live', url);
     await liveAnswers(url);
     await liveAskChecked(url);
     await liveRerunSaved(url);
@@ -11049,7 +10512,7 @@ async function live() {
     await liveRefusalsThenFailure(url);
     await liveTitleBar(url);
   });
-  const stateful = [liveUnderPrefix, liveReconnectsThroughAStall, livePruned, liveFromRound1, liveSaved, liveImport, liveSession, liveKeySaves, liveLoadProblem, liveAskGoing, liveRerunSettings, liveGoingThenLost, liveStop, liveStopEarly, liveStopAsk, liveStopUnsent, liveContinueFailed, liveContinueStopped, liveContinueRefused, liveContinueFixable, liveContinueRedrawn, liveContinueStopEarly, liveContinueLost, liveFolds, liveFoldsStopped, liveFoldsJoined, liveSkips, liveContinueOlderEvents];
+  const stateful = [livePruned, liveFromRound1, liveSaved, liveImport, liveSession, liveKeySaves, liveLoadProblem, liveAskGoing, liveRerunSettings, liveGoingThenLost, liveStop, liveStopEarly, liveStopAsk, liveStopUnsent, liveContinueFailed, liveContinueStopped, liveContinueRefused, liveContinueFixable, liveContinueRedrawn, liveContinueStopEarly, liveContinueLost, liveFolds, liveFoldsStopped, liveFoldsJoined, liveSkips, liveContinueOlderEvents];
   for (const body of stateful) await withFakeServer(body);
   await withFakeServer(liveKeyStates, { GEMINI_API_KEY: ENVIRONMENT_KEY });
   await withFakeServer(liveServers);
@@ -11061,7 +10524,7 @@ async function live() {
 try {
   documents = writeDocuments(DOCUMENT_SPECS);
   browser = await require('playwright').chromium.launch();
-  const areas = [load, beforeRun, folds, folders, folderQuotes, sampleReplay, chatLog, arrange, runView, filesNotText, filesAddFails, removeArea, trashArea, removeAllArea, answers, asksArea, tabs, tabFiles, dropArea, stopArea, settings, popupArea, popupWords, popupHuge, quotesArea, claimsArea, skipsArea, gestures, scale, chatWidthArea, prototypeSaves, prototypeImports, live, publicArea];
+  const areas = [load, beforeRun, folds, folders, folderQuotes, sampleReplay, chatLog, arrange, runView, filesNotText, filesAddFails, removeArea, trashArea, removeAllArea, answers, asksArea, tabs, tabFiles, dropArea, stopArea, settings, popupArea, popupWords, popupHuge, quotesArea, claimsArea, skipsArea, gestures, scale, chatWidthArea, prototypeSaves, prototypeImports, live];
   for (const area of areas) await area();
 } catch (error) {
   check('setup', firstLine(error), false);
