@@ -1,6 +1,7 @@
 import asyncio
 import concurrent.futures
 import contextlib
+import datetime
 import errno
 import itertools
 import json
@@ -40,9 +41,11 @@ from r3trace.app.server import (
     CONTINUE_FAILED,
     CONTINUE_REFUSALS,
     CONTINUES_PER_RUN,
+    DAILY_LIMIT,
     DEFAULT_RUN_ONLY,
     DEFAULT_SUMMARY_ROUNDS,
     DEMO_BUSY,
+    DEMO_DAY,
     DIRECT_ONLY,
     ENCRYPTED_ZIP,
     EXTRACTIONS_AT_ONCE,
@@ -57,6 +60,7 @@ from r3trace.app.server import (
     MAX_ZIP_ENTRIES,
     NO_MORE_CONTINUES,
     NO_SAVE_DIALOG,
+    NO_VISITOR,
     NOT_ONE_INDEX_EACH,
     PUBLIC_MAX_BODY_BYTES,
     REPRESENTATION_FILES,
@@ -65,6 +69,8 @@ from r3trace.app.server import (
     SESSION_ENDED,
     SESSION_HEADER,
     SESSION_IDLE_SECONDS,
+    SESSIONS_PER_VISITOR,
+    TABS_ALL_RUNNING,
     TOO_MANY_BYTES,
     TOO_MANY_ENTRIES,
     TOO_MUCH_TEXT,
@@ -74,6 +80,7 @@ from r3trace.app.server import (
     UNREADABLE_ZIP,
     UNWRITABLE_IMPORT,
     UNWRITABLE_SAVE,
+    VISITOR_HEADER,
     WORD_TOO_BIG,
     ZIP_ENCRYPTED_FLAG,
     ChooseSavePath,
@@ -3301,6 +3308,11 @@ NOT_PUBLIC = [
 ]
 REAP_SECONDS = 0.05
 SOCKET_NAME = "server.sock"
+# Documentation's addresses: one per tab's visitor, past those the tests name.
+VISITORS = itertools.count(10)
+A_VISITOR = {VISITOR_HEADER: "198.51.100.1"}
+SEATTLE_LATE = datetime.datetime(2026, 12, 1, 23, 59, tzinfo=DEMO_DAY)
+SEATTLE_EARLY = SEATTLE_LATE + datetime.timedelta(minutes=2)
 SMALL_CAP = 1_000
 SLOW_EXTRACTIONS = 6
 # Where a .env above a public server would send the key, if loaded.
@@ -3349,11 +3361,18 @@ def public(public_state: ServerState) -> Iterator[TestClient]:
         yield client
 
 
-def new_session(client: httpx2.Client) -> dict[str, str]:
-    """The header that names a new session, which a tab sends with each request."""
-    response = client.post("/api/sessions")
+def new_session(client: httpx2.Client, visitor: str | None = None) -> dict[str, str]:
+    """The headers a new tab sends with each request: its session's, and its visitor's
+    address, as the demo's proxy adds it, by default one of its own."""
+    visitor = visitor or f"198.51.100.{next(VISITORS)}"
+    response = client.post("/api/sessions", headers={VISITOR_HEADER: visitor})
     assert response.status_code == 201, response.text
-    return {SESSION_HEADER: response.json()["session"]}
+    return {SESSION_HEADER: response.json()["session"], VISITOR_HEADER: visitor}
+
+
+def asked(client: httpx2.Client, run_id: str, **fields: Any) -> httpx2.Response:
+    """The answer to an ask over the run ``run_id``, with ``fields``."""
+    return client.post(f"/api/runs/{run_id}/asks", json={**ASK, **fields})
 
 
 @pytest.fixture
@@ -3384,7 +3403,8 @@ def test_public_mode_serves_the_pages_files_as_they_are(public: TestClient, name
 def test_a_session_is_issued_without_a_token_with_the_model_and_body_cap(
     public: TestClient,
 ):
-    first, second = public.post("/api/sessions"), public.post("/api/sessions")
+    first = public.post("/api/sessions", headers=A_VISITOR)
+    second = public.post("/api/sessions", headers=A_VISITOR)
     assert first.status_code == second.status_code == 201
     assert first.json()["session"] != second.json()["session"]
     assert first.json()["model"] == MODEL
@@ -3701,7 +3721,7 @@ def test_a_public_server_listens_on_a_socket_only_its_user_can_reach(
         transport = httpx2.HTTPTransport(uds=str(path))
         # A proxy names whatever host it likes: no browser reaches a Unix socket.
         with httpx2.Client(transport=transport, base_url="http://demo") as http:
-            response = http.post("/api/sessions")
+            response = http.post("/api/sessions", headers=A_VISITOR)
     finally:
         server.should_exit = True
         serving.join(GATE_TIMEOUT_SECONDS)
@@ -3914,7 +3934,7 @@ def test_public_mode_answers_busy_past_its_live_sessions(
     monkeypatch.setattr("r3trace.app.server.MAX_SESSIONS", 2)
     for _ in range(2):
         new_session(public)
-    refused = public.post("/api/sessions")
+    refused = public.post("/api/sessions", headers=A_VISITOR)
     assert (refused.status_code, refused.json()) == (503, {"error": DEMO_BUSY})
 
 
@@ -3931,6 +3951,7 @@ def test_a_public_server_reads_only_the_configs_and_prompts_r3trace_ships(
     url, stop = serve(logs_dir=logs_dir, completion=llm, public=True)
     try:
         with http_client(url) as http:
+            http.headers.update(A_VISITOR)
             started = http.post("/api/sessions").json()
             http.headers[SESSION_HEADER] = started["session"]
             run_id = http.post("/api/runs", json=run_body()).json()["run_id"]
@@ -4077,3 +4098,195 @@ def test_a_public_run_is_continued_at_most_its_cap_from_any_of_its_ids(
     for _ in range(CONTINUES_PER_RUN + 1):
         launched = continued_id(client, launched)
         run_events(client, launched)
+
+
+def test_a_visitor_asks_two_questions_a_day_and_is_refused_a_third(tab: TestClient):
+    for _ in range(2):
+        finished_run(tab)
+    refused = tab.post("/api/runs", json=run_body())
+    assert (refused.status_code, refused.json()) == (429, {"error": DAILY_LIMIT})
+
+
+def test_an_ask_counts_as_a_question_and_a_continue_doesnt(
+    tab: TestClient, llm: FakeLLM
+):
+    run_id, _ = failed_run(tab, llm)
+    assert run_events(tab, continued_id(tab, run_id))[-1]["type"] == "run_finished"
+    assert asked(tab, run_id).status_code == 202
+    assert asked(tab, run_id).status_code == 429
+
+
+def test_a_refused_run_or_ask_counts_no_question(tab: TestClient):
+    for _ in range(3):
+        refused = tab.post("/api/runs", json=run_body(model=OTHER_MODEL))
+        assert refused.status_code == 422
+    run_id = finished_run(tab)
+    assert asked(tab, run_id, model=OTHER_MODEL).status_code == 422
+    assert asked(tab, run_id).status_code == 202
+
+
+def test_a_run_asking_afresh_what_an_ask_found_unanswerable_counts_once(
+    tab: TestClient, llm: FakeLLM
+):
+    run_id = finished_run(tab)
+    llm.answers(answerable=UNANSWERABLE)
+    ask_id = asked(tab, run_id).json()["ask_id"]
+    assert events_of(tab, f"/api/asks/{ask_id}/events")[-1]["type"] == "ask_finished"
+    rerun = run_body(question=ASK["question"], rerun_of=ask_id)
+    answers = [tab.post("/api/runs", json=rerun).status_code for _ in range(2)]
+    other = tab.post("/api/runs", json={**rerun, "question": QUESTION})
+    assert (answers, other.status_code) == ([202, 429], 429)
+
+
+def test_a_visitors_count_starts_again_at_seattle_midnight(
+    llm: FakeLLM, logs_dir: Path
+):
+    times = [SEATTLE_LATE]
+    state = ServerState(
+        logs_dir=logs_dir, completion=llm, public=True, now=lambda: times[-1]
+    )
+    with public_client_for(state) as public:
+        public.headers.update(new_session(public))
+        for _ in range(2):
+            start_run(public)
+        late = public.post("/api/runs", json=run_body())
+        times.append(SEATTLE_EARLY.astimezone(datetime.UTC))
+        early = public.post("/api/runs", json=run_body())
+    assert (late.status_code, early.status_code) == (429, 202)
+
+
+@pytest.mark.parametrize(
+    ("other", "shared"),
+    [
+        ("2001:db8::ffff", True),
+        ("2001:db8:0:ff::1", True),
+        ("2001:db8:0:100::1", False),
+        ("198.51.100.1", False),
+    ],
+    ids=["same-64", "same-56", "other-56", "ipv4"],
+)
+def test_ipv6_visitors_in_one_56_share_their_count(
+    public: TestClient, other: str, shared: bool
+):
+    first = new_session(public, "2001:db8::1")
+    for _ in range(2):
+        assert (
+            public.post("/api/runs", json=run_body(), headers=first).status_code == 202
+        )
+    then = public.post("/api/runs", json=run_body(), headers=new_session(public, other))
+    assert then.status_code == (429 if shared else 202)
+
+
+@pytest.mark.parametrize("visitor", [None, "", "not an address"])
+def test_a_public_question_without_a_visitors_address_is_refused(
+    public: TestClient, visitor: str | None
+):
+    public.headers.update(new_session(public))
+    run_id = finished_run(public)
+    if visitor is None:
+        del public.headers[VISITOR_HEADER]
+    else:
+        public.headers[VISITOR_HEADER] = visitor
+    refused = [public.post("/api/runs", json=run_body()), asked(public, run_id)]
+    answers = [(response.status_code, response.json()) for response in refused]
+    assert answers == [(400, {"error": NO_VISITOR})] * 2
+
+
+def test_a_run_naming_another_sessions_unanswerable_ask_counts_as_a_question(
+    public: TestClient, llm: FakeLLM
+):
+    public.headers.update(new_session(public))
+    run_id = finished_run(public)
+    llm.answers(answerable=UNANSWERABLE)
+    ask_id = asked(public, run_id).json()["ask_id"]
+    assert events_of(public, f"/api/asks/{ask_id}/events")[-1]["type"] == "ask_finished"
+    public.headers.update(new_session(public))
+    finished_run(public)
+    rerun = run_body(question=ASK["question"], rerun_of=ask_id)
+    answers = [public.post("/api/runs", json=rerun).status_code for _ in range(2)]
+    assert answers == [202, 429]
+
+
+def test_a_visitor_keeps_its_newest_sessions_up_to_the_cap(public: TestClient):
+    visitor = "198.51.100.2"
+    sessions = [new_session(public, visitor) for _ in range(SESSIONS_PER_VISITOR + 1)]
+    others = new_session(public, "198.51.100.3")
+    beats = [
+        public.post("/api/sessions/heartbeat", headers=session).status_code
+        for session in [*sessions, others]
+    ]
+    assert beats == [401] + [204] * (SESSIONS_PER_VISITOR + 1)
+
+
+def test_a_visitors_session_cap_holds_past_seattle_midnight(
+    llm: FakeLLM, logs_dir: Path, two_tabs_each: None
+):
+    times = [SEATTLE_LATE]
+    state = ServerState(
+        logs_dir=logs_dir, completion=llm, public=True, now=lambda: times[-1]
+    )
+    with public_client_for(state) as public:
+        tabs = [new_session(public, A_VISITOR[VISITOR_HEADER]) for _ in range(2)]
+        times.append(SEATTLE_EARLY.astimezone(datetime.UTC))
+        tabs.append(new_session(public, A_VISITOR[VISITOR_HEADER]))
+        beats = [beat(public, tab) for tab in tabs]
+    assert beats == [401, 204, 204]
+
+
+def beat(client: TestClient, session: dict[str, str]) -> int:
+    """The answer to a heartbeat of ``session``: 204 while it lives, 401 once ended."""
+    return client.post("/api/sessions/heartbeat", headers=session).status_code
+
+
+@pytest.fixture
+def two_tabs_each(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A visitor keeps two sessions, as many as it may ask questions a day."""
+    monkeypatch.setattr("r3trace.app.server.SESSIONS_PER_VISITOR", 2)
+
+
+def test_a_new_session_ends_the_visitors_least_recently_seen_one_that_runs_nothing(
+    held_llm: FakeLLM, logs_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("r3trace.app.server.SESSIONS_PER_VISITOR", 3)
+    state = ServerState(logs_dir=logs_dir, completion=held_llm, public=True)
+    with public_client_for(state) as public:
+        tabs = [new_session(public, A_VISITOR[VISITOR_HEADER]) for _ in range(3)]
+        public.post("/api/runs", json=run_body(), headers=tabs[0])
+        assert held_llm.called.wait(GATE_TIMEOUT_SECONDS)
+        for tab in tabs[1:]:
+            beat(public, tab)
+        tabs.append(new_session(public, A_VISITOR[VISITOR_HEADER]))
+        beats = [beat(public, tab) for tab in tabs]
+        held_llm.gate.set()
+    assert beats == [204, 401, 204, 204]
+
+
+def test_a_visitor_whose_sessions_all_run_something_is_refused_another(
+    held_llm: FakeLLM, logs_dir: Path, two_tabs_each: None
+):
+    state = ServerState(logs_dir=logs_dir, completion=held_llm, public=True)
+    with public_client_for(state) as public:
+        tabs = [new_session(public, A_VISITOR[VISITOR_HEADER]) for _ in range(2)]
+        for tab in tabs:
+            assert (
+                public.post("/api/runs", json=run_body(), headers=tab).status_code
+                == 202
+            )
+        refused = public.post("/api/sessions", headers=A_VISITOR)
+        beats = [beat(public, tab) for tab in tabs]
+        held_llm.gate.set()
+    assert (refused.status_code, refused.json()) == (429, {"error": TABS_ALL_RUNNING})
+    assert beats == [204, 204]
+
+
+@pytest.mark.parametrize("visitor", [{}, {VISITOR_HEADER: "not an address"}])
+def test_a_session_is_refused_without_a_visitors_address(
+    public: TestClient, visitor: dict[str, str]
+):
+    refused = public.post("/api/sessions", headers=visitor)
+    assert (refused.status_code, refused.json()) == (400, {"error": NO_VISITOR})
+
+
+def test_a_launch_counts_no_questions(client: TestClient):
+    for _ in range(3):
+        finished_run(client)

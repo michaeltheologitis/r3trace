@@ -207,8 +207,12 @@ in is a session of its own:
 
 - ``POST /api/sessions`` answers ``{session, model, max_body_bytes}``: a new session's
   id; the model of its runs and asks, the default config's, read at start; and the
-  largest body a run takes, ``PUBLIC_MAX_BODY_BYTES``. Past ``MAX_SESSIONS`` live
-  sessions, it answers 503. Every other request, but those for the page
+  largest body a run takes, ``PUBLIC_MAX_BODY_BYTES``. It is refused (400) without
+  ``VISITOR_HEADER``, below. A visitor keeps ``SESSIONS_PER_VISITOR`` live sessions:
+  starting one more ends the one heard from least recently that runs nothing, or is
+  refused (429) if each of them runs something, so that someone else behind the same
+  address can't cancel a run. Past ``MAX_SESSIONS`` live sessions in all, it
+  answers 503. Every other request, but those for the page
   and its two files and ``POST /api/sessions/end``, must carry a live session's id as
   ``SESSION_HEADER``, in place of a launch's token (401 otherwise), and keeps it alive.
 - ``POST /api/sessions/heartbeat`` answers 204. ``POST /api/sessions/end``, whose body
@@ -223,6 +227,16 @@ in is a session of its own:
   this every ``REAP_SECONDS``, trying again a folder it couldn't delete, and as it
   stops, for the sessions whose runs have ended. As it starts, it deletes every folder
   of that name in the logs dir, and nothing else there.
+- A visitor may ask ``QUESTIONS_PER_DAY`` questions a day, by Seattle's calendar: a run
+  or an ask that the server would start counts as one, and one past them is refused
+  (429) with ``DAILY_LIMIT``; a continue doesn't count, and neither does a run that asks
+  afresh, once, the question of an ask its check found the run couldn't answer, which
+  names the ask as ``rerun_of``. The proxy names the visitor's address in
+  ``VISITOR_HEADER``, which a run or an ask without is refused (400). The count is kept
+  in memory only, under an HMAC of the address (of its /56, for IPv6, as a home or
+  office is given) with a salt made each day, never the address itself; a session's
+  visitor is kept the same way, but with a salt made at start, so that its cap holds
+  past midnight.
 - It takes only the default run, on the default config's model, summary rounds and
   evidence level, on no server and with no token cap; any other run or ask is refused
   (422), and so is a question longer than ``MAX_PUBLIC_QUESTION_CHARS`` or a
@@ -241,8 +255,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import datetime
+import hashlib
 import hmac
 import io
+import ipaddress
 import json
 import lzma
 import os
@@ -256,6 +273,7 @@ import time
 import webbrowser
 import zipfile
 import zlib
+import zoneinfo
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
@@ -366,6 +384,12 @@ DEFAULT_RUN_ONLY = "The demo runs only its own model, as it is set up."
 # A session's id, as sendBeacon sends it, with room to spare.
 SESSION_END_BYTES = 128
 MAX_SESSIONS = 10_000
+# One visitor's tabs, so that one alone can't take every session.
+SESSIONS_PER_VISITOR = 10
+TABS_ALL_RUNNING = (
+    f"This network has the demo open in {SESSIONS_PER_VISITOR} tabs, each running a "
+    "question: close one, or try again once one has finished."
+)
 PUBLIC_BYTES_IN_FLIGHT = 4 * 1024 * 1024 * 1024
 DEMO_BUSY = "The demo is busy: try again in a minute."
 # A person's question and file names fit in these; each event a run sends carries them.
@@ -382,13 +406,24 @@ UNCONTINUED = {
     ),
 }
 # What a run, an ask and a continue may differ in: the rest must be the default run's.
-FREE_FIELDS = {"question", "documents", "names"}
+FREE_FIELDS = {"question", "documents", "names", "rerun_of"}
 LITELLM_LOADS_DOTENV = (
     "Public mode needs LITELLM_MODE set to other than DEV, or litellm loads a .env as "
     "it is imported."
 )
 # Of the documents sent for their text, those read at once: a slow one holds a thread.
 EXTRACTIONS_AT_ONCE = 4
+# The visitor's address, as the demo's proxy names it: a visitor can't send it.
+VISITOR_HEADER = "X-R3trace-Visitor"
+QUESTIONS_PER_DAY = 2
+DEMO_DAY = zoneinfo.ZoneInfo("America/Los_Angeles")
+# An IPv6 visitor's addresses are counted together, as the one network a site is given.
+IPV6_VISITOR_PREFIX = 56
+DAILY_LIMIT = (
+    "That's the demo's limit for today: please download it so you can put your own API "
+    "keys!"
+)
+NO_VISITOR = "This demo takes questions only through its own website."
 # A dropped zip is outside input: these bound what unpacking one can cost.
 MAX_ZIP_ENTRIES = 1_000
 MAX_ZIP_MEGABYTES = 100
@@ -585,6 +620,8 @@ class RunRequest(BaseModel):
     )
     evidence_level: EvidenceLevel | None = None
     max_tokens: TokenCap | None = None
+    # In public mode: the ask whose check found the run couldn't answer this question.
+    rerun_of: str | None = None
     _one_name_each = field_validator("names")(_one_per_document)
 
 
@@ -756,6 +793,23 @@ class Job:
     worker: threading.Thread | None = None
     # The session that started it, in public mode.
     session: str | None = None
+    # An ask's question, and whether a run has asked it afresh as its rerun_of.
+    question: str | None = None
+    rerun: bool = False
+
+
+@dataclass
+class Questions:
+    """Public mode's questions on ``day``: how many each visitor has asked, by an HMAC
+    of its address with ``salt``, made that day."""
+
+    day: datetime.date | None = None
+    salt: bytes = b""
+    asked: dict[str, int] = field(default_factory=dict)
+
+
+def _seattle_now() -> datetime.datetime:
+    return datetime.datetime.now(DEMO_DAY)
 
 
 @dataclass
@@ -765,6 +819,8 @@ class Session:
 
     folder: Path
     seen: float
+    # Its visitor's address, as an HMAC with the server's session_salt.
+    visitor: str = ""
     # How many times each of its runs, by its folder, has been continued.
     continues: Counter[Path] = field(default_factory=Counter)
 
@@ -795,6 +851,12 @@ class ServerState:
     # Each ended session's folder, to delete once the workers that may write it exit.
     ended: list[tuple[Path, list[threading.Thread]]] = field(default_factory=list)
     bytes_in_flight: int = 0
+    questions: Questions = field(default_factory=Questions)
+    # What a session's visitor is kept under: unlike the day's, it lasts the process.
+    session_salt: bytes = field(
+        default_factory=lambda: secrets.token_bytes(TOKEN_BYTES)
+    )
+    now: Callable[[], datetime.datetime] = _seattle_now
     extracting: asyncio.Semaphore = field(
         default_factory=lambda: asyncio.Semaphore(EXTRACTIONS_AT_ONCE)
     )
@@ -1030,14 +1092,17 @@ def _start(
     kind: Kind,
     call: Callable[..., Any],
     job: Job | None = None,
+    visitor: str | None = None,
 ) -> str:
     """Run ``call`` on a thread of its own, its events landing in ``job``, a new job of
-    ``kind`` by default, of the request's session; returns the job's id. Refused once
-    the server is stopping, or the session has ended."""
+    ``kind`` by default, of the request's session, counting it as a question of
+    ``visitor``, if given; returns the job's id. Refused once the server is stopping,
+    the session has ended, or the visitor has asked all its questions today."""
     state = _state(request)
     if state.stopping:
         raise HTTPException(503, "The server is stopping.")
     _session(request)
+    _count_question(state, visitor)
     job_id = secrets.token_hex(ID_BYTES)
     state.jobs[kind][job_id] = job = job or Job()
     job.session = _session_id(request)
@@ -1096,11 +1161,14 @@ def _public_page_file(name: str, media_type: str) -> Callable[[Request], Any]:
 
 async def start_session(request: Request) -> Response:
     state = _state(request)
+    address = cast(str, _visitor(request)).encode()
+    visitor = hmac.new(state.session_salt, address, hashlib.sha256).hexdigest()
+    _make_room(state, visitor)
     if len(state.sessions) >= MAX_SESSIONS:
         raise HTTPException(503, DEMO_BUSY)
     session_id = secrets.token_urlsafe(TOKEN_BYTES)
     folder = state.logs_dir / f"{SESSION_PREFIX}{secrets.token_hex(ID_BYTES)}"
-    state.sessions[session_id] = Session(folder, time.monotonic())
+    state.sessions[session_id] = Session(folder, time.monotonic(), visitor)
     model = cast(RunConfig, state.default_run).model
     body = {
         "session": session_id,
@@ -1119,6 +1187,36 @@ async def end_session(request: Request) -> Response:
     # navigator.sendBeacon sends no header of the page's, so the id is the body.
     _end_session(_state(request), (await _body(request)).decode(errors="replace"))
     return Response(status_code=204)
+
+
+def _make_room(state: ServerState, visitor: str) -> None:
+    """Make room for one more of ``visitor``'s sessions within ``SESSIONS_PER_VISITOR``:
+    end the one heard from least recently that runs nothing; refused (429) if each of
+    them runs something."""
+    theirs = [
+        (session.seen, session_id)
+        for session_id, session in state.sessions.items()
+        if session.visitor == visitor
+    ]
+    if len(theirs) < SESSIONS_PER_VISITOR:
+        return
+    idle = [
+        (seen, session_id)
+        for seen, session_id in theirs
+        if not _runs(state, session_id)
+    ]
+    if not idle:
+        raise HTTPException(429, TABS_ALL_RUNNING)
+    _end_session(state, min(idle)[1])
+
+
+def _runs(state: ServerState, session_id: str) -> bool:
+    """Whether the session ``session_id`` has a run or ask that hasn't ended."""
+    return any(
+        job.session == session_id and not _ended(job)
+        for jobs in state.jobs.values()
+        for job in jobs.values()
+    )
 
 
 def _end_session(state: ServerState, session_id: str) -> None:
@@ -1411,6 +1509,58 @@ def _capped_ask(
     return ask_if_answerable(built, config, task=question, **options)
 
 
+def _visitor(request: Request) -> str | None:
+    """In public mode, the address the request's questions are counted under: the
+    visitor's, or its /56 for IPv6; refused if the proxy named none."""
+    if not _state(request).public:
+        return None
+    try:
+        address = ipaddress.ip_address(request.headers.get(VISITOR_HEADER, ""))
+    except ValueError:
+        raise HTTPException(400, NO_VISITOR) from None
+    if not isinstance(address, ipaddress.IPv6Address):
+        return str(address)
+    if address.ipv4_mapped is not None:
+        return str(address.ipv4_mapped)
+    network = ipaddress.IPv6Network((address, IPV6_VISITOR_PREFIX), strict=False)
+    return str(network.network_address)
+
+
+def _visitor_key(state: ServerState, visitor: str) -> str:
+    """``visitor``'s address, from :func:`_visitor`, as public mode keeps it: an HMAC
+    with today's salt. A new day forgets the counts and their salt."""
+    questions = state.questions
+    today = state.now().astimezone(DEMO_DAY).date()
+    if questions.day != today:
+        state.questions = questions = Questions(today, secrets.token_bytes(TOKEN_BYTES))
+    return hmac.new(questions.salt, visitor.encode(), hashlib.sha256).hexdigest()
+
+
+def _count_question(state: ServerState, visitor: str | None) -> None:
+    """Count a question of ``visitor``, if public mode names one, today; refused past
+    ``QUESTIONS_PER_DAY``."""
+    if visitor is None:
+        return
+    key = _visitor_key(state, visitor)
+    questions = state.questions
+    if questions.asked.get(key, 0) >= QUESTIONS_PER_DAY:
+        raise HTTPException(429, DAILY_LIMIT)
+    questions.asked[key] = questions.asked.get(key, 0) + 1
+
+
+def _rerun_of(request: Request, body: RunRequest) -> Job | None:
+    """The ask the run ``body`` asks afresh, if it names one of its session's that
+    asked this question and found the run couldn't answer it, and no run has yet."""
+    ask = _state(request).jobs["ask"].get(body.rerun_of or "")
+    if ask is None or ask.rerun or ask.session != _session_id(request):
+        return None
+    unanswerable = any(
+        event["type"] == "answerable_finished" and not event["answerable"]
+        for event in ask.events
+    )
+    return ask if unanswerable and ask.question == body.question else None
+
+
 def _refuse_unless_default(state: ServerState, body: RunRequest | AskRequest) -> None:
     """In public mode, refuse a run or ask but the default config's: on its model, on
     no server, with no token cap, and for a run, its summary rounds and evidence
@@ -1436,6 +1586,7 @@ def _refuse_unless_default(state: ServerState, body: RunRequest | AskRequest) ->
 
 async def start_run(request: Request) -> Response:
     state = _state(request)
+    visitor = _visitor(request)
     taken = PublicRunRequest if state.public else RunRequest
     body = await _read(request, taken.model_validate_json)
     _refuse_unless_default(state, body)
@@ -1452,7 +1603,11 @@ async def start_run(request: Request) -> Response:
         logs_dir=_logs_dir(request),
         **_model_options(state, body.model, body.endpoint),
     )
-    run_id = _start(request, "run", run, Job(endpoint=body.endpoint))
+    asked = _rerun_of(request, body)
+    counted = None if asked else visitor
+    run_id = _start(request, "run", run, Job(endpoint=body.endpoint), counted)
+    if asked:
+        asked.rerun = True
     return JSONResponse({"run_id": run_id}, status_code=202)
 
 
@@ -1633,6 +1788,7 @@ async def import_run(request: Request) -> Response:
 
 async def start_ask(request: Request) -> Response:
     state = _state(request)
+    visitor = _visitor(request)
     run_dir = _run_dir(request, request.path_params["run_id"])
     taken = PublicAskRequest if state.public else AskRequest
     body = await _read(request, taken.model_validate_json)
@@ -1645,7 +1801,8 @@ async def start_ask(request: Request) -> Response:
         max_tokens=body.max_tokens,
         **_model_options(state, body.model, body.endpoint),
     )
-    return JSONResponse({"ask_id": _start(request, "ask", ask)}, status_code=202)
+    ask_id = _start(request, "ask", ask, Job(question=body.question), visitor)
+    return JSONResponse({"ask_id": ask_id}, status_code=202)
 
 
 def _representation(run_dir: Path) -> dict[str, Any]:

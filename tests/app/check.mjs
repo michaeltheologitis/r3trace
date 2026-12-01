@@ -240,6 +240,9 @@ const README_URL = 'https://github.com/michaeltheologitis/r3trace#readme';
 const SESSION_HEADER = 'x-r3trace-session';
 const SESSION_ENDED = 'This demo session ended and its files were deleted: reload the page to start again.';
 const OUT_OF_BUDGET_MARKER = '(the demo is out of budget)';
+const DAILY_LIMIT = "That's the demo's limit for today: please download it so you can put your own API keys!";
+const TOO_MANY_LOG = 'Failed to load resource: the server responded with a status of 429';
+const TABS_ALL_RUNNING = 'This network has the demo open in 10 tabs, each running a question: close one, or try again once one has finished.';
 const OUT_OF_BUDGET = 'The demo is out of budget for now: come back later, or get R3Trace to run it on your own key.';
 const UNFIT_ANSWER = '(its answer never fits)';
 const NEEDS_CODE = "This question needs R3Trace's coding agent, which the demo doesn't run: ask about fewer documents, or get R3Trace.";
@@ -494,6 +497,7 @@ function scriptedParse(text) {
 
 let browser;
 let failures = 0;
+let visitors = 0;
 let documents;
 
 function check(area, name, pass, detail = '') {
@@ -532,6 +536,8 @@ async function withPage(area, { layout = LAYOUTS.desktop, url = PAGE_URL, sample
     page.on('console', (m) => messages.push({ type: m.type(), text: m.text() }));
     page.on('pageerror', (e) => messages.push({ type: 'error', text: e.message }));
     if (layout.theme) await page.addInitScript(savedTheme, [THEME_KEY, layout.theme]);
+    // As the demo's proxy names each visitor, who may ask so many questions a day.
+    if (area === 'public') await page.setExtraHTTPHeaders({ 'X-R3trace-Visitor': `198.51.100.${(visitors += 1)}` });
     if (!blobs) await page.addInitScript(jsonBlobsAsText);
     await before?.(page);
     await page.goto(url);
@@ -10764,6 +10770,24 @@ async function publicNeedsCode(url) {
   });
 }
 
+// Its visitor's questions: a run, an ask it can't answer, which the page runs afresh as the same question, and one more.
+async function publicDailyLimit(url) {
+  await withPage('public', { url, sample: false, memos: true, expectedErrors: [TOO_MANY_LOG] }, async (page) => {
+    const posts = postsOf(page);
+    await page.click('#run-btn');
+    await becomes(page, statusMatches, PUBLIC_DONE.source, LIVE_RUN_MS);
+    await askOverRun(page, `Which memo is longest? ${UNANSWERABLE}`);
+    const rerun = await becomes(page, (note) => [...document.querySelectorAll('.transcript:not([hidden]) .line .t')].some((el) => el.textContent === note), RERUN_NOTE, LIVE_RUN_MS);
+    const done = await becomes(page, statusMatches, PUBLIC_DONE.source, LIVE_RUN_MS);
+    await askOverRun(page, 'Which memo mentions the storm?');
+    const said = await becomes(page, lastTurnSays, [DAILY_LIMIT], LIVE_RUN_MS);
+    const links = await page.$$eval('.transcript:not([hidden]) .turn:last-child .err a', (els) => els.map((a) => [a.textContent, a.href]));
+    const name = "a visitor's question rerun after an ask counts once, and a third question of the day is refused with the demo's limit, linking to download it";
+    const counted = rerun && done && posts.filter((path) => path === '/api/runs').length === 2;
+    check('public', name, counted && said && isDeepStrictEqual(links, [['download it', README_URL]]), `${posts.join(' ')}; ${JSON.stringify(links)}`);
+  });
+}
+
 async function publicHeartbeat(url) {
   await withPage('public', { url, sample: false, before: (page) => page.clock.install() }, async (page) => {
     const beat = page.waitForRequest((request) => new URL(request.url()).pathname === '/api/sessions/heartbeat');
@@ -10853,6 +10877,21 @@ async function publicUnreachable(url) {
   });
 }
 
+// A session refused as its visitor's tabs all run something says so in the server's words, and recovers.
+async function publicTabsAllRunning(url) {
+  let refusing = true;
+  const refusal = JSON.stringify({ error: TABS_ALL_RUNNING });
+  const before = (page) => page.route('**/api/sessions', (route) => (refusing ? route.fulfill({ status: 429, contentType: 'application/json', body: refusal }) : route.continue()));
+  await withPage('public', { url, sample: false, before, expectedErrors: [TOO_MANY_LOG] }, async (page) => {
+    const refused = await becomes(page, statusIs, `● ${TABS_ALL_RUNNING}`);
+    refusing = false;
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    const back = await becomes(page, statusIs, NO_FILES);
+    const name = "a demo session refused as the visitor's tabs all run something says so in the server's words, and recovers once one is free";
+    check('public', name, refused && back, await page.textContent('#run-status'));
+  });
+}
+
 // The session's reply caps a run's body below the memos: the page refuses the run without sending it.
 async function publicOverCap(url) {
   const posts = [];
@@ -10937,12 +10976,14 @@ async function publicArea() {
       await publicRun(url);
       await publicOutOfBudget(url);
       await publicNeedsCode(url);
+      await publicDailyLimit(url);
       await publicHeartbeat(url);
       await publicEnded(url);
       await publicSavedTab(url);
       await tooBigRun('public', url);
       await publicExtractionRefused(url);
       await publicUnreachable(url);
+      await publicTabsAllRunning(url);
       await publicOverCap(url);
       await publicKeptPage(url);
       await publicClosed(url, server);
