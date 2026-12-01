@@ -64,6 +64,14 @@ env:
   # The name Azure validated Michael under: the subject of the certificate it signs
   # with must hold it.
   SIGNER: Michail Theologitis
+  # The publishers whose signatures the app's files come with and keep, by the exact
+  # common name of the signer, a name to a line: Python's files, WebView2's, and
+  # Microsoft's C++ runtime's. A file that holds anyone else's signature stops the
+  # build and the check, so that taking another publisher's is a change made here.
+  KEPT_SIGNERS: |
+    Python Software Foundation
+    Microsoft Corporation
+    Microsoft Windows Software Compatibility Publisher
   # For each call of signtool, and one call signs all the app's code; the signing
   # action's own limit is 300.
   SIGNING_SECONDS: "1200"
@@ -137,12 +145,14 @@ jobs:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-      # Every .exe, .dll and .pyd that holds no valid signature of its own: Smart App
-      # Control blocks an unsigned .pyd. One that holds one keeps it, as Python's and
-      # Microsoft's files do, whatever a catalogue of Windows also says of the file
-      # (own_signature.ps1). The three kinds are all that this list and the check job's
-      # signature check cover. An unsigned run lists too, to show what a signed run
-      # would sign and whose signatures it would keep.
+      # Every .exe, .dll and .pyd that holds no signature at all: Smart App Control
+      # blocks an unsigned .pyd. One that holds a signature is never signed over: it
+      # keeps it, if signtool verifies it with no warning and its signer is one of
+      # KEPT_SIGNERS, whatever a catalogue of Windows also says of the file
+      # (own_signature.ps1), and else it stops the build. So does a good signature that
+      # only this runner can't verify, which signing over would pass off as the app's.
+      # The three kinds are all that this list and the check job's signature check
+      # cover. An unsigned run lists too, and so shows what a signed run would sign.
       - name: List the app's code to sign
         id: unsigned
         shell: pwsh
@@ -151,11 +161,22 @@ jobs:
           $bundle = (Resolve-Path $env:BUNDLE).Path
           $code = Get-ChildItem $bundle -Recurse -File -Include *.exe, *.dll, *.pyd
           $signatures = @($code | ForEach-Object { Get-OwnSignature $_.FullName })
-          $unsigned = @($signatures | Where-Object Verdict -eq $NotVerified)
-          $signatures | Where-Object Verdict -ne $NotVerified | Group-Object { $_.Signer.Subject ?? "a signer that couldn't be read" } |
+          $unsigned = @($signatures | Where-Object { $_.Verdict -eq $NotVerified -and -not $_.Signer })
+          $holding = @($signatures | Where-Object { $_.Verdict -ne $NotVerified -or $_.Signer })
+          foreach ($own in $holding) {
+            $own.Problems = @(
+              Get-VerdictProblems $own
+              if ($KeptSigners -cnotcontains (CommonName $own.Signer)) { "a signer whose common name is none of KEPT_SIGNERS" }
+            )
+          }
+          $holding | Where-Object { -not $_.Problems } | Group-Object { $_.Signer.Subject } |
             ForEach-Object { "$($_.Count) keep the signature of $($_.Name)" }
-          $signatures | Where-Object Verdict -eq $Warned |
-            ForEach-Object { "Kept, though signtool warns of its signature, as it does of one with no timestamp: $($_.Path)" }
+          $bad = @($holding | Where-Object Problems)
+          $bad | ForEach-Object { Show-Problems $_ }
+          if ($bad) {
+            Write-Output "::error::$($bad.Count) of the app's $($code.Count) files hold a signature that the build may neither keep nor sign over."
+            exit 1
+          }
           "$($unsigned.Count) of $($code.Count) to sign"
           "files=$($unsigned.Path -join ',')" >> $env:GITHUB_OUTPUT
           "relative=$(($unsigned | ForEach-Object { [IO.Path]::GetRelativePath($bundle, $_.Path) }) -join ',')" >> $env:GITHUB_OUTPUT
@@ -249,9 +270,9 @@ jobs:
           "APP=$app" >> $env:GITHUB_ENV
       # As installed, and the .msi it came in: each must hold a valid signature of its
       # own, with a timestamp, whatever a catalogue of Windows also says of the file
-      # (own_signature.ps1), and, if the build signed it, one by SIGNER and as the .msi
-      # is. The rest keep their own signers. The code is each .exe, .dll and .pyd: what
-      # the build's list of code to sign covers, and no other kind of file.
+      # (own_signature.ps1): by SIGNER and as the .msi is, if the build signed it, and
+      # else by one of KEPT_SIGNERS. The code is each .exe, .dll and .pyd: what the
+      # build's list of code to sign covers, and no other kind of file.
       - name: Check that the app's code and its .msi are signed
         if: inputs.sign
         id: signed
@@ -269,49 +290,31 @@ jobs:
           }
           $ours = $built + $msi
           $code = @(Get-ChildItem $env:APP -Recurse -File -Include *.exe, *.dll, *.pyd | ForEach-Object FullName) + $msi
-          # A subject's common name, CN, by its object identifier: the whole of it must be
-          # SIGNER, where a subject that only holds SIGNER somewhere could be another's.
-          $commonNameId = "2.5.4.3"
-          function CommonName($certificate) {
-            if (-not $certificate) { return }
-            $names = $certificate.SubjectName.EnumerateRelativeDistinguishedNames() |
-              Where-Object { -not $_.HasMultipleElements -and $_.GetSingleElementType().Value -eq $commonNameId } |
-              ForEach-Object { $_.GetSingleElementValue() }
-            $names -join " + "
-          }
           # By subject, not by certificate: Azure renews the certificate daily, so the
           # .msi's may be the next one.
           $msiSigner = (Get-EmbeddedSigner $msi).Subject
           $signatures = foreach ($file in $code) {
             $own = Get-OwnSignature $file
-            $signer = $own.Signer.Subject ?? "nobody"
-            $problems = @(
-              if ($own.Verdict -eq $NotVerified) { "no valid signature of its own" }
-              if ($own.Verdict -eq $Warned) { "a warning of its own signature, as for no timestamp" }
+            $own.Problems = @(
+              Get-VerdictProblems $own
               if ($ours -contains $file) {
                 if ((CommonName $own.Signer) -cne $env:SIGNER) { "not signed by $env:SIGNER" }
-                if ($msiSigner -and $signer -cne $msiSigner) { "not signed as the .msi is" }
-              }
+                if ($msiSigner -and $own.Signer.Subject -cne $msiSigner) { "not signed as the .msi is" }
+              } elseif ($KeptSigners -cnotcontains (CommonName $own.Signer)) { "a signer whose common name is none of KEPT_SIGNERS" }
             )
-            [pscustomobject]@{ File = $file; Problems = $problems -join ", "; Signer = $signer; Said = $own.Said }
+            $own
           }
-          $signatures | Group-Object Signer | ForEach-Object { "$($_.Count) signed by $($_.Name)" }
+          $signatures | Group-Object { $_.Signer.Subject ?? "nobody" } | ForEach-Object { "$($_.Count) signed by $($_.Name)" }
           $bad = @($signatures | Where-Object Problems)
-          foreach ($one in $bad) {
-            "$($one.Problems): $($one.File): its own signer is $($one.Signer)"
-            $one.Said -split "\r?\n" | ForEach-Object { "    signtool: $_" }
-            # Which may be of a catalogue's signature, and not of the file's own.
-            $windows = Get-AuthenticodeSignature -LiteralPath $one.File
-            "    Windows, with its catalogues: status $($windows.Status) ($($windows.StatusMessage)), type $($windows.SignatureType), signer $($windows.SignerCertificate.Subject ?? "nobody"), timestamp by $($windows.TimeStamperCertificate.Subject ?? "nobody")"
-          }
+          $bad | ForEach-Object { Show-Problems $_ }
           $missing = @($ours | Where-Object { $code -notcontains $_ })
           $missing | ForEach-Object { "Signed by the build, but not installed: $_" }
           if ($bad -or $missing) {
             Write-Output "::error::Of the app's code and its .msi, $($code.Count) files, $($bad.Count) are not signed as they must be, and $($missing.Count) that the build signed are not installed."
             exit 1
           }
-          "All $($code.Count) hold a valid signature of their own, with a timestamp: the $($ours.Count) the build signed, by $env:SIGNER"
-          "signer=$(($signatures | Where-Object File -eq $msi).Signer)" >> $env:GITHUB_OUTPUT
+          "All $($code.Count) hold a valid signature of their own, with a timestamp: the $($ours.Count) the build signed, by $env:SIGNER, and the rest by KEPT_SIGNERS"
+          "signer=$msiSigner" >> $env:GITHUB_OUTPUT
       # The app has no python.exe, so this is the runner's own Python of the app's
       # version: it holds the installed packages to uv.lock, and loads the app's code
       # and each compiled file from where the .msi put them. It is not the app's
