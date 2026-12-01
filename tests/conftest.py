@@ -7,6 +7,8 @@ os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 import json
 import logging
 import re
+import shutil
+import tempfile
 import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -29,6 +31,7 @@ from r3trace import settings
 from r3trace.config import normalize_model_name
 from tests.fakes import (
     ANSWERING,
+    FAKE_OPENAI_KEY,
     FakeKeyring,
     FakeLLM,
     Request,
@@ -379,6 +382,29 @@ def waits(monkeypatch: pytest.MonkeyPatch) -> list[float]:
         "r3trace.runtime.llm._sleep", lambda seconds, cancel: recorded.append(seconds)
     )
     return recorded
+
+
+@pytest.fixture
+def fake_openai() -> Iterator[str]:
+    """tests.app.fake_openai's base URL, served from this process until the test ends,
+    taking only ``FAKE_OPENAI_KEY``."""
+    # Here: the fake needs the app extra, which most tests don't.
+    from tests.app.fake_openai import Server, base_url
+
+    server = Server(0, FAKE_OPENAI_KEY)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield base_url(server)
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.fixture
+def socket_folder() -> Iterator[Path]:
+    """A folder of its own for a Unix socket, short enough for macOS's 104-byte socket
+    paths, which a test's ``tmp_path`` can pass."""
+    folder = Path(tempfile.mkdtemp(dir="/tmp"))
+    yield folder
+    shutil.rmtree(folder, ignore_errors=True)
 
 
 @pytest.fixture

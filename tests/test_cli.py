@@ -30,10 +30,13 @@ from r3trace.cli import EXIT_REFUSED, build_parser, main
 from r3trace.config import PROMPT_STAGES, load_config
 from r3trace.documents import read_documents
 from r3trace.runs import run_lock
+from tests.app.fake_server import ANSWER as SCRIPTED_ANSWER
+from tests.app.fake_server import OUT_OF_BUDGET
 from tests.fakes import (
     ANSWERING,
     CAFETERIA,
     EASTFIELD,
+    FAKE_OPENAI_KEY,
     KEYRING_FILE,
     NORTHGATE,
     RIVERSIDE,
@@ -691,14 +694,14 @@ def demo_environment(monkeypatch):
 
 @pytest.mark.parametrize("mode", [None, "DEV"], ids=["unset", "dev"])
 def test_a_public_app_wont_start_while_litellm_would_load_a_dotenv(
-    tmp_path, monkeypatch, mode
+    socket_folder, monkeypatch, mode
 ):
     if mode is None:
         monkeypatch.delenv("LITELLM_MODE", raising=False)
     else:
         monkeypatch.setenv("LITELLM_MODE", mode)
     refused = subprocess.run(
-        [*CLI, "app", "--public", str(tmp_path / SOCKET)],
+        [*CLI, "app", "--public", str(socket_folder / SOCKET)],
         capture_output=True,
         text=True,
         timeout=LAUNCH_SECONDS,
@@ -712,7 +715,7 @@ def test_a_public_app_wont_start_while_litellm_would_load_a_dotenv(
 @pytest.mark.allow_hosts(["127.0.0.1"])
 @pytest.mark.usefixtures("demo_environment")
 def test_a_public_app_prints_no_key_for_a_failed_start_or_run(
-    tmp_path, monkeypatch, httpserver
+    socket_folder, monkeypatch, httpserver
 ):
     refusal = {
         "message": f"Incorrect API key provided: {KEY}.",
@@ -723,7 +726,7 @@ def test_a_public_app_prints_no_key_for_a_failed_start_or_run(
     )
     monkeypatch.setenv("OPENAI_API_KEY", KEY)
     monkeypatch.setenv("OPENAI_BASE_URL", httpserver.url_for("/v1"))
-    unlistened = tmp_path / "no-such-folder" / SOCKET
+    unlistened = socket_folder / "no-such-folder" / SOCKET
     unstarted = subprocess.run(
         [*CLI, "app", "--public", str(unlistened)],
         capture_output=True,
@@ -731,10 +734,10 @@ def test_a_public_app_prints_no_key_for_a_failed_start_or_run(
         timeout=LAUNCH_SECONDS,
         check=False,
     )
-    public = ["--public", str(tmp_path / SOCKET)]
-    with started_app(*CLI, logs_dir=tmp_path / "runs", flags=public) as app:
+    public = ["--public", str(socket_folder / SOCKET)]
+    with started_app(*CLI, logs_dir=socket_folder / "runs", flags=public) as app:
         app.stdout.readline(), app.stdout.readline()
-        last = failed_public_run(tmp_path / SOCKET)
+        [*_, last] = public_run(socket_folder / SOCKET, "Which site?", [ANSWER])
         app.terminate()
         out, err = app.communicate(timeout=LAUNCH_SECONDS)
     assert unstarted.returncode == EXIT_REFUSED
@@ -744,17 +747,44 @@ def test_a_public_app_prints_no_key_for_a_failed_start_or_run(
     assert [text for text in printed if KEY in text] == []
 
 
-def failed_public_run(socket_path: Path) -> dict[str, Any]:
-    """The last event of a run by the public app listening at ``socket_path``."""
+def public_run(
+    socket_path: Path, question: str, documents: list[str]
+) -> list[dict[str, Any]]:
+    """The events of a run of ``question`` over ``documents``, in a session of its own,
+    by the public app listening at ``socket_path``, as a proxy reaches it."""
     transport = httpx2.HTTPTransport(uds=str(socket_path))
     with httpx2.Client(
         transport=transport, base_url="http://demo", timeout=LAUNCH_SECONDS
     ) as http:
         http.headers[SESSION_HEADER] = http.post("/api/sessions").json()["session"]
-        run = {"question": "Which site?", "model": DEMO_MODEL, "documents": [ANSWER]}
+        run = {"question": question, "model": DEMO_MODEL, "documents": documents}
         run_id = http.post("/api/runs", json=run).json()["run_id"]
         stream = http.get(f"/api/runs/{run_id}/events").text
-    return json.loads(stream.strip().splitlines()[-1].removeprefix("data: "))
+    return [
+        json.loads(line.removeprefix("data: "))
+        for line in stream.splitlines()
+        if line.startswith("data: ")
+    ]
+
+
+@pytest.mark.enable_socket
+@pytest.mark.allow_hosts(["127.0.0.1"])
+@pytest.mark.usefixtures("demo_environment")
+def test_a_public_app_runs_the_memos_on_openai_and_says_when_its_quota_is_spent(
+    socket_folder, monkeypatch, fake_openai
+):
+    monkeypatch.setenv("OPENAI_API_KEY", FAKE_OPENAI_KEY)
+    monkeypatch.setenv("OPENAI_BASE_URL", fake_openai)
+    memos = list(read_documents(MEMOS).values())
+    socket_path = socket_folder / SOCKET
+    public = ["--public", str(socket_path)]
+    with started_app(*CLI, logs_dir=socket_folder / "runs", flags=public) as app:
+        app.stdout.readline(), app.stdout.readline()
+        ran = public_run(socket_path, "Which site?", memos)
+        spent = public_run(socket_path, f"Which site? {OUT_OF_BUDGET}", memos)
+    [answered] = [event for event in ran if event["type"] == "reasoning_finished"]
+    assert (ran[-1]["type"], answered["answer"]) == ("run_finished", SCRIPTED_ANSWER)
+    assert (spent[-1]["type"], spent[-1].get("quota_spent")) == ("run_failed", True)
 
 
 @pytest.mark.skipif(not Path("/proc/self/status").exists(), reason="reads /proc")
@@ -763,10 +793,10 @@ def failed_public_run(socket_path: Path) -> dict[str, Any]:
 )
 @pytest.mark.usefixtures("demo_environment")
 def test_a_public_app_takes_sigchld_back_from_a_starter_that_ignored_it(
-    tmp_path, public, ignored
+    socket_folder, public, ignored
 ):
-    flags = ["--public", str(tmp_path / SOCKET)] if public else []
-    with started_app(*IGNORING_SIGCHLD, logs_dir=tmp_path, flags=flags) as app:
+    flags = ["--public", str(socket_folder / SOCKET)] if public else []
+    with started_app(*IGNORING_SIGCHLD, logs_dir=socket_folder, flags=flags) as app:
         app.stdout.readline(), app.stdout.readline()
         status = Path(f"/proc/{app.pid}/status").read_text()
     ignoring = int(re.search(r"^SigIgn:\s*(\w+)$", status, re.MULTILINE)[1], 16)

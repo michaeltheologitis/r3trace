@@ -3589,7 +3589,7 @@ def test_a_session_not_heard_from_for_its_idle_time_ends_and_one_heard_from_does
 
 
 def test_public_start_deletes_only_leftover_session_folders(
-    tmp_path: Path, logs_dir: Path
+    socket_folder: Path, logs_dir: Path
 ):
     (logs_dir / "session-0123456789abcdef" / "20260101T000000Z_abcd1234").mkdir(
         parents=True
@@ -3602,7 +3602,7 @@ def test_public_start_deletes_only_leftover_session_folders(
     for folder in kept:
         folder.mkdir()
     (logs_dir / "session-fedcba9876543210").write_text("a file, not a folder")
-    with listen_unix(tmp_path / SOCKET_NAME) as listener:
+    with listen_unix(socket_folder / SOCKET_NAME) as listener:
         _server(listener, logs_dir, None, public=True)
     assert sorted(logs_dir.iterdir()) == sorted(
         [*kept, logs_dir / "session-fedcba9876543210"]
@@ -3610,10 +3610,10 @@ def test_public_start_deletes_only_leftover_session_folders(
 
 
 def test_a_public_server_reads_no_stored_key_and_logs_no_request(
-    tmp_path: Path, logs_dir: Path, credential_store: FakeKeyring
+    socket_folder: Path, logs_dir: Path, credential_store: FakeKeyring
 ):
     credential_store.set_password(APP_KEY_SERVICE, "openai", OPENAI_KEY)
-    with listen_unix(tmp_path / SOCKET_NAME) as listener:
+    with listen_unix(socket_folder / SOCKET_NAME) as listener:
         server, _ = _server(listener, logs_dir, None, public=True)
     assert server.app_state.keys == {}
     assert server.config.access_log is False
@@ -3634,9 +3634,9 @@ def test_only_public_mode_takes_bodies_up_to_its_own_cap(
 
 
 def test_a_public_server_listens_on_a_socket_only_its_user_can_reach(
-    tmp_path: Path, logs_dir: Path
+    socket_folder: Path, logs_dir: Path
 ):
-    path = tmp_path / SOCKET_NAME
+    path = socket_folder / SOCKET_NAME
     stale = listen_unix(path)
     stale.close()
     listener = listen_unix(path)
@@ -3656,8 +3656,8 @@ def test_a_public_server_listens_on_a_socket_only_its_user_can_reach(
     assert response.status_code == 201
 
 
-def test_a_public_socket_never_replaces_a_file_that_isnt_one(tmp_path: Path):
-    path = tmp_path / SOCKET_NAME
+def test_a_public_socket_never_replaces_a_file_that_isnt_one(socket_folder: Path):
+    path = socket_folder / SOCKET_NAME
     path.write_text("not a socket")
     with pytest.raises(OSError, match="in use"):
         listen_unix(path)
@@ -3758,14 +3758,17 @@ def test_a_big_body_is_read_off_the_event_loop_so_the_page_still_loads(
 
 @pytest.mark.parametrize("mode", [None, "DEV"], ids=["unset", "dev"])
 def test_a_public_server_wont_start_while_litellm_would_load_a_dotenv(
-    tmp_path: Path, logs_dir: Path, monkeypatch: pytest.MonkeyPatch, mode: str | None
+    socket_folder: Path,
+    logs_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str | None,
 ):
     if mode is None:
         monkeypatch.delenv("LITELLM_MODE")
     else:
         monkeypatch.setenv("LITELLM_MODE", mode)
     with (
-        listen_unix(tmp_path / SOCKET_NAME) as listener,
+        listen_unix(socket_folder / SOCKET_NAME) as listener,
         pytest.raises(ValueError, match="LITELLM_MODE"),
     ):
         _server(listener, logs_dir, None, public=True)

@@ -1,7 +1,6 @@
 import subprocess
 import sys
 import threading
-from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -11,28 +10,18 @@ from litellm.exceptions import AuthenticationError, BadRequestError, RateLimitEr
 from r3trace import r3trace, read_documents
 from r3trace.pipeline import Answer
 from r3trace.runtime.llm import is_temporary, litellm_chat_completion
-from tests.app.fake_openai import HOST, OUT_OF_BUDGET, Server, base_url
-from tests.app.fake_server import ANSWER, PART_CHARS
+from tests.app.fake_openai import HOST
+from tests.app.fake_server import ANSWER, OUT_OF_BUDGET, PART_CHARS
+from tests.fakes import FAKE_OPENAI_KEY
 
 pytestmark = pytest.mark.allow_hosts(["127.0.0.1"])
 
 ROOT = Path(__file__).resolve().parents[2]
 MEMOS = ROOT / "examples" / "memos"
-KEY = "sk-fake-demo-key"
 MODEL = "openai/gpt-6-luna"
 QUESTION = "Who logged which sites?"
 LONG_MEMO = "Long memo\n" + "".join(f"Line {n} of a routine log.\n" for n in range(150))
 START_SECONDS = 30
-
-
-@pytest.fixture
-def fake_openai() -> Iterator[str]:
-    """The fake's base URL, served from this process until the test ends."""
-    server = Server(0, KEY)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield base_url(server)
-    server.shutdown()
-    server.server_close()
 
 
 def run_over(
@@ -44,7 +33,7 @@ def run_over(
         documents,
         model=MODEL,
         api_base=url,
-        api_key=KEY,
+        api_key=FAKE_OPENAI_KEY,
         save_artifacts=False,
         **options,
     )
@@ -52,7 +41,7 @@ def run_over(
 
 def test_python_m_serves_a_run_over_the_memos_through_to_the_scripted_answer():
     with subprocess.Popen(
-        [sys.executable, "-m", "tests.app.fake_openai", "0", KEY],
+        [sys.executable, "-m", "tests.app.fake_openai", "0", FAKE_OPENAI_KEY],
         cwd=ROOT,
         stdout=subprocess.PIPE,
         text=True,
@@ -90,7 +79,7 @@ def test_a_request_it_has_no_reply_for_is_refused_not_resent(fake_openai):
             user_prompt="u",
             model=MODEL,
             api_base=fake_openai,
-            api_key=KEY,
+            api_key=FAKE_OPENAI_KEY,
         )
     assert not is_temporary(refused.value)
 

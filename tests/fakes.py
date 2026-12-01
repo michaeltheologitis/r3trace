@@ -42,6 +42,8 @@ Content = str | dict[str, Any] | Raw
 Reply = Content | BaseException | Callable[[Request], Content]
 USAGE = {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30}
 FINGERPRINT = "fp_fake"
+# The only key tests.app.fake_openai takes in the tests, which no real service does.
+FAKE_OPENAI_KEY = "sk-fake-demo-key"
 SPENT_QUOTA = {
     "error": {
         "message": "You exceeded your current quota, please check your plan.",
