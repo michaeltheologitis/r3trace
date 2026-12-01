@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 import shutil
 import threading
 from pathlib import Path
@@ -967,7 +968,8 @@ def test_a_resume_refuses_a_claims_prompt_that_now_resolves_elsewhere(
     quoting_llm, tmp_path
 ):
     run_dir = failed_with_its_claims_prompt_shadowed(quoting_llm, tmp_path)
-    with pytest.raises(ValueError, match=r"claims now reads \S+/prompts/claims/v3"):
+    v3 = re.escape(str(Path("/prompts/claims/v3")))
+    with pytest.raises(ValueError, match=rf"claims now reads \S+{v3}"):
         resume(run_dir, TWO_LINE_MEMOS, completion=quoting_llm)
 
 

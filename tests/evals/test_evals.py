@@ -435,7 +435,7 @@ def test_limit_and_workers_must_be_positive_integers(argv):
 
 def test_a_download_is_kept_only_when_its_checksum_matches(tmp_path):
     source = tmp_path / "source.jsonl"
-    source.write_text("{}\n")
+    source.write_bytes(b"{}\n")
     target = tmp_path / "cache" / "tasks.jsonl"
 
     with pytest.raises(ValueError, match="SHA-256"):

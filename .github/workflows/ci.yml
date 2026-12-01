@@ -63,6 +63,31 @@ jobs:
           enable-cache: true
       - run: uv run --locked pytest --cov=r3trace --cov-report=term-missing:skip-covered
 
+  # One Python, to keep CI's time down. Its guard is weaker than the Linux jobs' block
+  # on every network socket: asyncio needs loopback sockets on Windows, so there
+  # tests/conftest.py refuses only a connect through socket.socket.connect to a host
+  # other than 127.0.0.1.
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.14"
+          enable-cache: true
+      # litellm's Windows wheel ships them with CRLF line ends, which tiktoken would
+      # download again (.github/windows/lf_tokenizers.py).
+      - name: LF copies of litellm's tiktoken files
+        run: |
+          litellm=$(uv run --locked python -c "import importlib.util; print(importlib.util.find_spec('litellm').submodule_search_locations[0])")
+          uv run --locked python .github/windows/lf_tokenizers.py "$litellm/litellm_core_utils/tokenizers" "$RUNNER_TEMP/tiktoken"
+          echo "CUSTOM_TIKTOKEN_CACHE_DIR=$RUNNER_TEMP/tiktoken" >> "$GITHUB_ENV"
+      - run: uv run --locked pytest -rfEs
+
   lowest:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -99,7 +124,7 @@ jobs:
 
   live:
     if: inputs.live
-    needs: [checks, test, lowest, wheel]
+    needs: [checks, test, windows, lowest, wheel]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -128,7 +153,7 @@ jobs:
 
   experiment:
     if: inputs.experiment
-    needs: [checks, test, lowest, wheel]
+    needs: [checks, test, windows, lowest, wheel]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -157,7 +182,7 @@ jobs:
 
   eval:
     if: inputs.eval
-    needs: [checks, test, lowest, wheel]
+    needs: [checks, test, windows, lowest, wheel]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

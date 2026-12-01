@@ -70,6 +70,7 @@ from tests.documents import (
     write_zip,
 )
 from tests.fakes import (
+    FOLDER_WRITE_ERROR,
     GATE_TIMEOUT_SECONDS,
     SCHEMA_REPLY,
     FakeKeyring,
@@ -1013,7 +1014,7 @@ def test_a_stored_key_is_in_no_response_event_or_file(
     assert all(OPENAI_KEY not in response.text for response in responses)
     files = [path for path in logs_dir.rglob("*") if path.is_file()]
     assert files
-    assert all(OPENAI_KEY not in path.read_text() for path in files)
+    assert all(OPENAI_KEY not in path.read_text(encoding="utf-8") for path in files)
 
 
 @pytest.mark.parametrize("held", ["stored", "environment"])
@@ -1110,7 +1111,7 @@ def test_a_key_from_the_store_is_sent_and_masked_like_any_other(
     assert OPENAI_KEY not in caplog.text
     files = [path for path in logs_dir.rglob("*") if path.is_file()]
     assert files
-    assert all(OPENAI_KEY not in path.read_text() for path in files)
+    assert all(OPENAI_KEY not in path.read_text(encoding="utf-8") for path in files)
 
 
 def test_forgetting_a_key_removes_it_from_the_store(
@@ -1489,7 +1490,7 @@ def test_an_ask_its_run_cannot_answer_ends_with_its_check_and_sends_nothing_more
     assert [event["type"] for event in events] == UNANSWERED_EVENTS
     assert events[2]["answerable"] is False
     assert [stage_of(request) for request in llm.requests[sent:]] == ["answerable"]
-    assert sorted(str(p.relative_to(folder)) for p in folder.rglob("*.*")) == [
+    assert sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*.*")) == [
         "answerable/calls.json",
         "answerable/result.json",
         "events.jsonl",
@@ -2002,7 +2003,9 @@ def test_a_saved_runs_representation_imports_as_a_new_run_asked_like_any_other(
     before = run_folders(logs_dir)
     run_id = imported(client, saved)
     run_dir = Path(run_events(client, run_id)[0]["run_dir"])
-    written = sorted(str(path.relative_to(run_dir)) for path in run_dir.rglob("*.*"))
+    written = sorted(
+        path.relative_to(run_dir).as_posix() for path in run_dir.rglob("*.*")
+    )
     events = ask_events(client, run_id)
     assert [event["type"] for event in events] == ASK_EVENTS
     assert run_dir.parent == logs_dir and run_dir.name not in before
@@ -2312,7 +2315,7 @@ def test_a_save_over_the_body_limit_is_refused_before_any_dialog(
 # "folder" stands for a file the save would replace, and must leave as it was.
 @pytest.mark.parametrize(
     ("chosen", "error"),
-    [(f"gone/{CHOSEN_NAME}", "FileNotFoundError"), ("folder", "IsADirectoryError")],
+    [(f"gone/{CHOSEN_NAME}", "FileNotFoundError"), ("folder", FOLDER_WRITE_ERROR)],
 )
 def test_a_save_where_the_file_cannot_be_written_is_refused_and_logged(
     llm: FakeLLM,

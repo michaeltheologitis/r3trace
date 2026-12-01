@@ -583,8 +583,13 @@ def test_a_refused_connection_is_resent(httpserver, monkeypatch, waits):
     monkeypatch.setattr(settings, "LLM_TEMPORARY_ERROR_RETRIES", 2)
     with socket.socket() as unused:
         unused.bind(("127.0.0.1", 0))
-        refusing = f"http://127.0.0.1:{unused.getsockname()[1]}/v1"
-        with pytest.raises(openai.APIError, match="Connection refused"):
+        port = unused.getsockname()[1]
+        refusing = f"http://127.0.0.1:{port}/v1"
+        # The system's own words for a refused connection.
+        with pytest.raises(ConnectionRefusedError) as refused:
+            socket.create_connection(("127.0.0.1", port))
+        match = re.escape(refused.value.strerror)
+        with pytest.raises(openai.APIError, match=match):
             ask_server(httpserver, api_base=refusing)
     assert len(waits) == 2
 

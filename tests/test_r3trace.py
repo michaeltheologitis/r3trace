@@ -156,7 +156,11 @@ def what_each_call_records(calls: list[dict[str, Any]]) -> set[tuple]:
 def files_holding(text: str, folder: Path) -> list[str]:
     """The files under ``folder`` that hold ``text``, by path."""
     files = [path for path in folder.rglob("*") if path.is_file()]
-    return [str(path.relative_to(folder)) for path in files if text in path.read_text()]
+    return [
+        path.relative_to(folder).as_posix()
+        for path in files
+        if text in path.read_text(encoding="utf-8")
+    ]
 
 
 def snippets_without_provenance(result: dict) -> None:
@@ -694,7 +698,7 @@ def test_each_ask_writes_a_folder_of_its_own_and_leaves_the_runs_files_as_they_w
     ask(result, "Who else?", completion=answering_llm)
     ask(result, "Who else?", model=QWEN, completion=answering_llm)
     folders = list((result.run_dir / "asks").iterdir())
-    assert [{str(p.relative_to(f)) for p in f.rglob("*.*")} for f in folders] == [
+    assert [{p.relative_to(f).as_posix() for p in f.rglob("*.*")} for f in folders] == [
         ASK_FILES,
         ASK_FILES,
     ]
@@ -1944,7 +1948,10 @@ def untouched(run_dir: Path, stages) -> dict[str, tuple]:
     """Each file of ``stages``' folders, by path, with its bytes and when it was last
     written."""
     return {
-        str(path.relative_to(run_dir)): (path.read_bytes(), path.stat().st_mtime_ns)
+        path.relative_to(run_dir).as_posix(): (
+            path.read_bytes(),
+            path.stat().st_mtime_ns,
+        )
         for stage in stages
         for path in (run_dir / stage).iterdir()
     }

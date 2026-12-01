@@ -12,7 +12,16 @@ REPO = Path(__file__).resolve().parents[1]
 LOCAL_HOST = "127.0.0.1"
 # Loopback too, so a connection the guard failed to refuse would not leave the machine.
 OTHER_LOCAL_HOST = "127.0.0.2"
+# Discard's: any port does for a connection that is refused before it is tried.
+DISCARD_PORT = 9
 SESSION_TIMEOUT_SECONDS = 120
+# The run's guard is weaker on Windows: tests/conftest.py's pytest_configure says how.
+UNDER_THE_BLOCK = pytest.mark.skipif(
+    os.name == "nt", reason="Windows' guard blocks no socket"
+)
+UNDER_WINDOWS_GUARD = pytest.mark.skipif(
+    os.name != "nt", reason="the weaker guard is Windows'"
+)
 # A conftest.py for a session of its own. Outside any test, it tries to open a network
 # socket, as a thread a test left running might, and logs each try to outcomes.txt.
 OUTSIDE_TESTS = """\
@@ -48,6 +57,13 @@ def pytest_sessionfinish():
 def pytest_unconfigure():
     try_a_network_socket("once the session is over")
 """
+# The same on Windows, where what the guard refuses is a connection to another host.
+OUTSIDE_TESTS_ON_WINDOWS = OUTSIDE_TESTS.replace(
+    "SocketBlockedError", "SocketConnectBlockedError"
+).replace(
+    "socket.socket(socket.AF_INET, socket.SOCK_STREAM).close()",
+    f"socket.create_connection(({OTHER_LOCAL_HOST!r}, {DISCARD_PORT})).close()",
+)
 # Its tests: a blocked one, then a last one that allows sockets.
 TESTS = """\
 import pytest
@@ -102,6 +118,7 @@ def local_connections_at_teardown() -> Iterator[None]:
             socket.create_connection((OTHER_LOCAL_HOST, port))
 
 
+@UNDER_THE_BLOCK
 @pytest.mark.usefixtures("network_socket_at_teardown")
 def test_a_fixtures_teardown_cannot_open_a_network_socket():
     pass
@@ -113,10 +130,24 @@ def test_a_fixtures_teardown_reaches_only_the_hosts_its_test_allows():
     pass
 
 
-def test_sockets_stay_blocked_between_tests_and_once_the_session_ends(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@UNDER_WINDOWS_GUARD
+@pytest.mark.usefixtures("local_connections_at_teardown")
+def test_on_windows_a_fixtures_teardown_connects_to_127_0_0_1_and_no_other_host():
+    pass
+
+
+@pytest.mark.parametrize(
+    "outside_tests",
+    [
+        pytest.param(OUTSIDE_TESTS, marks=UNDER_THE_BLOCK),
+        pytest.param(OUTSIDE_TESTS_ON_WINDOWS, marks=UNDER_WINDOWS_GUARD),
+    ],
+    ids=["sockets-blocked", "on-windows-other-hosts-refused"],
+)
+def test_the_runs_guard_stays_up_between_tests_and_once_the_session_ends(
+    outside_tests: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    (tmp_path / "conftest.py").write_text(OUTSIDE_TESTS)
+    (tmp_path / "conftest.py").write_text(outside_tests)
     module = tmp_path / "test_session.py"
     module.write_text(TESTS)
     monkeypatch.setenv("PYTHONPATH", str(REPO), prepend=os.pathsep)

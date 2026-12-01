@@ -1,0 +1,3 @@
+# Every file checks out with LF line ends, as committed, so that Windows reads what the
+# other systems read.
+* text=auto eol=lf
