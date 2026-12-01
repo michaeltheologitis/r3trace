@@ -137,24 +137,28 @@ jobs:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-      # Every .exe, .dll and .pyd that isn't signed for good already: in the file itself,
-      # validly, with a timestamp. Smart App Control blocks an unsigned .pyd. Those
-      # Microsoft or Python signed so keep theirs. The three kinds are all that this
-      # list and the check job's signature check cover.
+      # Every .exe, .dll and .pyd that holds no valid signature of its own: Smart App
+      # Control blocks an unsigned .pyd. One that holds one keeps it, as Python's and
+      # Microsoft's files do, whatever a catalogue of Windows also says of the file
+      # (own_signature.ps1). The three kinds are all that this list and the check job's
+      # signature check cover. An unsigned run lists too, to show what a signed run
+      # would sign and whose signatures it would keep.
       - name: List the app's code to sign
-        if: inputs.sign
         id: unsigned
         shell: pwsh
         run: |
+          . .github/windows/own_signature.ps1
           $bundle = (Resolve-Path $env:BUNDLE).Path
           $code = Get-ChildItem $bundle -Recurse -File -Include *.exe, *.dll, *.pyd
-          $unsigned = @($code | Where-Object {
-            $signature = Get-AuthenticodeSignature -LiteralPath $_.FullName
-            $signature.Status -ne "Valid" -or $signature.SignatureType -ne "Authenticode" -or -not $signature.TimeStamperCertificate
-          })
+          $signatures = @($code | ForEach-Object { Get-OwnSignature $_.FullName })
+          $unsigned = @($signatures | Where-Object Verdict -eq $NotVerified)
+          $signatures | Where-Object Verdict -ne $NotVerified | Group-Object { $_.Signer.Subject ?? "a signer that couldn't be read" } |
+            ForEach-Object { "$($_.Count) keep the signature of $($_.Name)" }
+          $signatures | Where-Object Verdict -eq $Warned |
+            ForEach-Object { "Kept, though signtool warns of its signature, as it does of one with no timestamp: $($_.Path)" }
           "$($unsigned.Count) of $($code.Count) to sign"
-          "files=$($unsigned.FullName -join ',')" >> $env:GITHUB_OUTPUT
-          "relative=$(($unsigned | ForEach-Object { [IO.Path]::GetRelativePath($bundle, $_.FullName) }) -join ',')" >> $env:GITHUB_OUTPUT
+          "files=$($unsigned.Path -join ',')" >> $env:GITHUB_OUTPUT
+          "relative=$(($unsigned | ForEach-Object { [IO.Path]::GetRelativePath($bundle, $_.Path) }) -join ',')" >> $env:GITHUB_OUTPUT
       # cache-dependencies: by default the action restores its tools (its PowerShell
       # module, signtool, the signing client) from this repository's Actions cache, by
       # version alone and unchecked, where any job that runs on main could have put
@@ -243,11 +247,11 @@ jobs:
             exit 1
           }
           "APP=$app" >> $env:GITHUB_ENV
-      # As installed, and the .msi it came in: each signed in the file itself (a match
-      # in a catalogue of Windows' wouldn't travel with it), validly, with a timestamp,
-      # and, if the build signed it, by SIGNER and as the .msi is. The rest keep their
-      # own signers. The code is each .exe, .dll and .pyd: what the build's list of code
-      # to sign covers, and no other kind of file.
+      # As installed, and the .msi it came in: each must hold a valid signature of its
+      # own, with a timestamp, whatever a catalogue of Windows also says of the file
+      # (own_signature.ps1), and, if the build signed it, one by SIGNER and as the .msi
+      # is. The rest keep their own signers. The code is each .exe, .dll and .pyd: what
+      # the build's list of code to sign covers, and no other kind of file.
       - name: Check that the app's code and its .msi are signed
         if: inputs.sign
         id: signed
@@ -255,6 +259,7 @@ jobs:
         env:
           SIGNED_BY_THE_BUILD: ${{ needs.build.outputs.signed }}
         run: |
+          . .github/windows/own_signature.ps1
           $msi = (Resolve-Path dist\R3Trace.msi).Path
           $built = @($env:SIGNED_BY_THE_BUILD -split ',' | Where-Object { $_ } | ForEach-Object { Join-Path $env:APP $_ })
           # Else the signer would be required of the .msi alone, or be anyone.
@@ -276,36 +281,36 @@ jobs:
           }
           # By subject, not by certificate: Azure renews the certificate daily, so the
           # .msi's may be the next one.
-          $msiSigner = (Get-AuthenticodeSignature -LiteralPath $msi).SignerCertificate.Subject
+          $msiSigner = (Get-EmbeddedSigner $msi).Subject
           $signatures = foreach ($file in $code) {
-            $signature = Get-AuthenticodeSignature -LiteralPath $file
-            $signer = $signature.SignerCertificate.Subject ?? "nobody"
+            $own = Get-OwnSignature $file
+            $signer = $own.Signer.Subject ?? "nobody"
             $problems = @(
-              if ($signature.Status -ne "Valid") { "not valid" }
-              if ($signature.SignatureType -ne "Authenticode") { "not signed in the file" }
-              if (-not $signature.TimeStamperCertificate) { "no timestamp" }
+              if ($own.Verdict -eq $NotVerified) { "no valid signature of its own" }
+              if ($own.Verdict -eq $Warned) { "a warning of its own signature, as for no timestamp" }
               if ($ours -contains $file) {
-                if ((CommonName $signature.SignerCertificate) -cne $env:SIGNER) { "not signed by $env:SIGNER" }
+                if ((CommonName $own.Signer) -cne $env:SIGNER) { "not signed by $env:SIGNER" }
                 if ($msiSigner -and $signer -cne $msiSigner) { "not signed as the .msi is" }
               }
             )
-            [pscustomobject]@{
-              File = $file
-              Problems = $problems -join ", "
-              Signer = $signer
-              Details = "status $($signature.Status) ($($signature.StatusMessage)), type $($signature.SignatureType), signer $signer, timestamp by $($signature.TimeStamperCertificate.Subject ?? "nobody")"
-            }
+            [pscustomobject]@{ File = $file; Problems = $problems -join ", "; Signer = $signer; Said = $own.Said }
           }
           $signatures | Group-Object Signer | ForEach-Object { "$($_.Count) signed by $($_.Name)" }
           $bad = @($signatures | Where-Object Problems)
-          $bad | ForEach-Object { "$($_.Problems): $($_.File): $($_.Details)" }
+          foreach ($one in $bad) {
+            "$($one.Problems): $($one.File): its own signer is $($one.Signer)"
+            $one.Said -split "\r?\n" | ForEach-Object { "    signtool: $_" }
+            # Which may be of a catalogue's signature, and not of the file's own.
+            $windows = Get-AuthenticodeSignature -LiteralPath $one.File
+            "    Windows, with its catalogues: status $($windows.Status) ($($windows.StatusMessage)), type $($windows.SignatureType), signer $($windows.SignerCertificate.Subject ?? "nobody"), timestamp by $($windows.TimeStamperCertificate.Subject ?? "nobody")"
+          }
           $missing = @($ours | Where-Object { $code -notcontains $_ })
           $missing | ForEach-Object { "Signed by the build, but not installed: $_" }
           if ($bad -or $missing) {
             Write-Output "::error::Of the app's code and its .msi, $($code.Count) files, $($bad.Count) are not signed as they must be, and $($missing.Count) that the build signed are not installed."
             exit 1
           }
-          "All $($code.Count) are signed in the file, validly, with a timestamp: the $($ours.Count) the build signed, by $env:SIGNER"
+          "All $($code.Count) hold a valid signature of their own, with a timestamp: the $($ours.Count) the build signed, by $env:SIGNER"
           "signer=$(($signatures | Where-Object File -eq $msi).Signer)" >> $env:GITHUB_OUTPUT
       # The app has no python.exe, so this is the runner's own Python of the app's
       # version: it holds the installed packages to uv.lock, and loads the app's code
