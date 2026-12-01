@@ -35,6 +35,7 @@ quitting does on the Mac, without WinForms' own teardown.
 # No `from __future__ import annotations`: rubicon needs hitTest_'s real annotations.
 import asyncio
 import json
+import ntpath
 import os
 import sys
 from concurrent.futures import CancelledError, Future
@@ -316,8 +317,9 @@ def bring_to_front() -> bool:
 
 
 def _program(process_id: int) -> str | None:
-    """The path of the program the Windows process ``process_id`` runs, or None for
-    one Windows won't open to ask, as one that has ended."""
+    """The path of the program the Windows process ``process_id`` runs, its case
+    folded, since Windows reads a path the same in any case, or None for a process
+    Windows won't open to ask, as one that has ended."""
     if sys.platform != "win32":
         return None
     import ctypes
@@ -334,7 +336,8 @@ def _program(process_id: int) -> str | None:
     length = wintypes.DWORD(LONGEST_PATH)
     named = kernel32.QueryFullProcessImageNameW(process, 0, path, ctypes.byref(length))
     kernel32.CloseHandle(process)
-    return path.value if named else None
+    # ntpath by name, which os.path is on Windows: its rule where Windows is faked too.
+    return ntpath.normcase(path.value) if named else None
 
 
 def fit_screen(app: toga.App, **kwargs: Any) -> None:

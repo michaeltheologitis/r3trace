@@ -80,11 +80,16 @@ TOGA_WONT_HIDE = {
     WindowState.FULLSCREEN,
     WindowState.PRESENTATION,
 }
-# Screens, in CSS pixels: one with room for the window, a small laptop's, and one
-# the window's size fits but not its title bar and the taskbar too.
+# Screens, in CSS pixels: one with room for the window, a small laptop's, one the
+# window's size fits but not its title bar and the taskbar too, and one on its side,
+# tall enough but too narrow; then the width and height of the smallest that fits the
+# window, its title bar and the taskbar.
 ROOMY_SCREEN = (1920, 1080)
 SMALL_SCREEN = (1366, 768)
 TIGHT_SCREEN = (1536, 864)
+NARROW_SCREEN = (1080, 1920)
+SNUG_WIDTH = window.WINDOW_SIZE[0]
+SNUG_HEIGHT = window.WINDOW_SIZE[1] + window.TITLE_BAR_AND_TASKBAR
 # WebView2's settings that Toga 0.5.7 turns on, as a browser has them.
 TOGA_TURNS_ON = (
     "AreDevToolsEnabled",
@@ -1038,6 +1043,19 @@ def test_a_window_toga_wont_hide_is_left_and_the_server_still_stops_before_the_e
     assert (hidden, stopped, exited) == (False, True, [0])
 
 
+def test_what_else_stops_a_window_hiding_is_raised_and_the_server_still_stops(
+    opened: list[FakeApp], monkeypatch: pytest.MonkeyPatch
+):
+    def fail(shown: FakeWindow) -> None:
+        raise RuntimeError("the window's backend couldn't hide it")
+
+    monkeypatch.setattr(FakeWindow, "hide", fail)
+    with pytest.raises(RuntimeError, match="couldn't hide it"):
+        window.main()
+    (app,) = opened
+    assert refuses(app.url)
+
+
 def test_quitting_with_a_model_call_in_flight_ends_the_process_without_waiting_for_it(
     opened: list[FakeApp],
     exits: list[int],
@@ -1111,8 +1129,20 @@ def test_on_windows_the_window_opens_its_page_with_its_title_bar_and_save_dialog
         (ROOMY_SCREEN, WindowState.NORMAL),
         (SMALL_SCREEN, WindowState.MAXIMIZED),
         (TIGHT_SCREEN, WindowState.MAXIMIZED),
+        (NARROW_SCREEN, WindowState.MAXIMIZED),
+        ((SNUG_WIDTH, SNUG_HEIGHT), WindowState.NORMAL),
+        ((SNUG_WIDTH - 1, SNUG_HEIGHT), WindowState.MAXIMIZED),
+        ((SNUG_WIDTH, SNUG_HEIGHT - 1), WindowState.MAXIMIZED),
     ],
-    ids=["roomy", "small", "tight"],
+    ids=[
+        "roomy",
+        "small",
+        "tight",
+        "narrow",
+        "snug",
+        "a pixel narrow",
+        "a pixel short",
+    ],
 )
 def test_on_windows_the_window_opens_maximized_on_a_screen_too_small_for_its_size(
     opened_on_windows: list[FakeApp],
@@ -1195,14 +1225,18 @@ def test_on_windows_the_first_launch_takes_the_apps_name_and_a_later_one_finds_i
     assert system.mutexes == {window.INSTANCE_MUTEX}
 
 
+@pytest.mark.parametrize(
+    "spelled", [APP_PROGRAM, APP_PROGRAM.upper()], ids=["alike", "in another case"]
+)
 def test_on_windows_a_second_launch_restores_the_apps_window_and_no_other_of_its_title(
     opened_on_windows: list[FakeApp],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    spelled: str,
 ):
     # In front, File Explorer on the folder the app is installed in.
     folder = FakeTopWindow(window.FORMAL_NAME, FILE_EXPLORER, minimized=True)
-    first = FakeTopWindow(window.FORMAL_NAME, APP_PROGRAM, minimized=True)
+    first = FakeTopWindow(window.FORMAL_NAME, spelled, minimized=True)
     system = FakeWin32(folder, first)
     system.mutexes.add(window.INSTANCE_MUTEX)
     monkeypatch.setenv("R3TRACE_LOG_LEVEL", "INFO")
