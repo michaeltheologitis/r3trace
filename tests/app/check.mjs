@@ -2,6 +2,7 @@
 // The live area serves it with tests/app/fake_server.py, through uv.
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { createServer, request as httpRequest } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -249,6 +250,11 @@ const REAPED_MS = 25_000;
 // Below the sample memos' run body.
 const OVER_CAP_BYTES = 1_000;
 const POLL_MS = 200;
+// A body past V8's longest string, the case a Blob of parts is for, would take 512 MiB in the page; one past
+// MAX_SAVED_TEXT_BYTES, r3trace app's own cap, is enough to see a body sent in parts arrive whole.
+const LARGE_FILES = 3;
+const LARGE_FILE_BYTES = 27 * 2 ** 20;
+const LARGE_LINE = 'All quiet on site, nothing to report.\n';
 // A saved tab's file, which the demo reads as the web page it is.
 const SAVED_TAB_PAGE = ['saved-tab.html', '<h1>A memo saved as a tab.</h1>\n<script type="application/json" id="r3con-tab">{}</script>\n'];
 // What fake_server.py's model does: the markers it obeys, its answer, and what it cites.
@@ -504,7 +510,17 @@ function savedTheme([key, theme]) {
   };
 }
 
-async function withPage(area, { layout = LAYOUTS.desktop, url = PAGE_URL, sample = true, memos = false, question = memos, expectedErrors = [], before }, body) {
+// In-page, before the page's own script: Playwright can't read a body sent as a Blob, as the page sends a run's, so a
+// check's page sends a JSON Blob's text instead, which reads the same.
+function jsonBlobsAsText() {
+  const realFetch = window.fetch;
+  window.fetch = async (input, init) => {
+    if (!(init?.body instanceof Blob) || init.body.type !== 'application/json') return realFetch(input, init);
+    return realFetch(input, { ...init, headers: { ...init.headers, 'Content-Type': init.body.type }, body: await init.body.text() });
+  };
+}
+
+async function withPage(area, { layout = LAYOUTS.desktop, url = PAGE_URL, sample = true, memos = false, question = memos, expectedErrors = [], blobs = false, before }, body) {
   const messages = [];
   let context;
   try {
@@ -514,6 +530,7 @@ async function withPage(area, { layout = LAYOUTS.desktop, url = PAGE_URL, sample
     page.on('console', (m) => messages.push({ type: m.type(), text: m.text() }));
     page.on('pageerror', (e) => messages.push({ type: 'error', text: e.message }));
     if (layout.theme) await page.addInitScript(savedTheme, [THEME_KEY, layout.theme]);
+    if (!blobs) await page.addInitScript(jsonBlobsAsText);
     await before?.(page);
     await page.goto(url);
     const theme = await page.evaluate(() => document.documentElement.dataset.theme);
@@ -10855,6 +10872,48 @@ async function publicKeptPage(url) {
   });
 }
 
+// Runs LARGE_FILES files written to a folder of their own, their model failing at its first call, once the run has
+// recorded what it read.
+async function publicLargeRun(url, server) {
+  const dir = mkdtempSync(join(tmpdir(), 'r3trace-large-'));
+  const texts = Array.from({ length: LARGE_FILES }, (_, i) => `Large memo ${i + 1}.\n${LARGE_LINE.repeat(Math.ceil(LARGE_FILE_BYTES / LARGE_LINE.length))}`);
+  const paths = texts.map((text, i) => {
+    const path = join(dir, `large-${i + 1}.txt`);
+    writeFileSync(path, text);
+    return path;
+  });
+  try {
+    await withPage('public', { url, sample: false, question: false, blobs: true }, async (page) => {
+      await page.setInputFiles('#file-input', paths);
+      await becomes(page, (n) => document.querySelectorAll('.node.doc').length === n, LARGE_FILES, LIVE_RUN_MS);
+      await page.fill('#question', `Which memo is largest? ${FAILS}`);
+      const [posted] = await Promise.all([startedJob(page, '/api/runs'), page.click('#run-btn')]);
+      const recorded = await documentsRecorded(server.logsDir, LIVE_RUN_MS);
+      const sha256 = (text) => createHash('sha256').update(text).digest('hex');
+      const bytes = texts.reduce((sum, text) => sum + text.length, 0);
+      // The page adds each file as its read finishes, so their order may differ from the files'.
+      const intact = isDeepStrictEqual(recorded?.toSorted(), texts.map(sha256).toSorted());
+      const name = `a run of ${Math.round(bytes / 2 ** 20)} MiB, over r3trace app's own cap, reaches the demo whole: each document as the page read it`;
+      check('public', name, posted.status() === 202 && intact, `${posted.status()}; ${JSON.stringify(recorded)}`);
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// The fingerprints the first run in a session's folder of `logsDir` records of its documents, once it has.
+async function documentsRecorded(logsDir, ms) {
+  const until = Date.now() + ms;
+  for (;;) {
+    const found = readdirSync(logsDir)
+      .filter((name) => SESSION_FOLDER.test(name))
+      .flatMap((session) => readdirSync(join(logsDir, session)).map((run) => join(logsDir, session, run, 'documents.json')))
+      .find((path) => existsSync(path));
+    if (found || Date.now() > until) return found ? Object.values(JSON.parse(readFileSync(found, 'utf8'))) : null;
+    await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+  }
+}
+
 async function publicArea() {
   await withFakeServer(
     async (url, server) => {
@@ -10873,6 +10932,7 @@ async function publicArea() {
     {},
     [PUBLIC_OPTION],
   );
+  await withFakeServer(publicLargeRun, {}, [PUBLIC_OPTION]);
 }
 
 // A check that leaves state on its server, a key or a hanging call, gets a server of its own.

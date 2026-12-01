@@ -6529,7 +6529,17 @@
   async function streamRun(tab, narr) {
     const { question, model, endpoint } = tab.run.answers[0];
     const body = { question, model, endpoint, ...documentsOf(tab.run), summary_rounds: tab.run.rounds.length, evidence_level: tab.run.evidence, ...capped(tab.run.cap) };
-    await playLive(tab, narr, 'api/runs', body, 'failed');
+    await playLive(tab, narr, 'api/runs', jsonBlob(body), 'failed');
+  }
+
+  // A run's documents may come to more than the longest string the browser can make, about 512 MiB, which their JSON
+  // in one string would need: its body is a Blob of each value's own JSON instead.
+  /** @param {Record<string, unknown>} body */
+  function jsonBlob(body) {
+    /** @param {unknown} value @returns {string[]} */
+    const parts = (value) => (Array.isArray(value) ? ['[', ...value.flatMap((item, i) => [i ? ',' : '', JSON.stringify(item)]), ']'] : [JSON.stringify(value)]);
+    const fields = Object.entries(body).filter(([, value]) => value !== undefined);
+    return new Blob(['{', ...fields.flatMap(([key, value], i) => [i ? ',' : '', JSON.stringify(key), ':', ...parts(value)]), '}'], { type: 'application/json' });
   }
 
   // No cap sends nothing, so r3trace runs as it would without the setting.
@@ -6543,7 +6553,7 @@
   /** @param {Run} run @param {string} [code] */
   const continuable = (run, code) => run.ids.length > 0 && !NEVER_CONTINUED.has(code ?? '');
 
-  /** @param {RunTab} tab @param {Narrator} narr @param {string} path @param {object} body @param {string} refused */
+  /** @param {RunTab} tab @param {Narrator} narr @param {string} path @param {Blob} body @param {string} refused */
   async function playLive(tab, narr, path, body, refused) {
     const { run } = tab;
     const stream = openStream('run', tab, run);
@@ -6599,7 +6609,7 @@
     tab.run.pruned.clear();
     narr.restart(CONTINUING);
     tabStatus(tab, `running · ${CONTINUING}`);
-    await playLive(tab, narr, `api/runs/${tab.run.id}/continue`, documentsOf(tab.run), NOT_CONTINUED);
+    await playLive(tab, narr, `api/runs/${tab.run.id}/continue`, jsonBlob(documentsOf(tab.run)), NOT_CONTINUED);
   }
 
   // An ask first has r3trace check whether the run can answer it. If it can, the ask runs only reasoning, over what the
