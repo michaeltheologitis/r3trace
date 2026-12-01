@@ -111,8 +111,9 @@ _NAME_WORDS = re.compile("[A-Z]?[a-z]+|[A-Z]+(?![a-z])")
 _AUTH_WORDS = frozenset({"auth", "authentication", "authorization"})
 # Each auth word holds it, so a name without it needs no splitting into words.
 _AUTH = "auth"
+_SEPARATORS = tuple(separator for separator in (os.sep, os.altsep) if separator)
 # Not "~name": expanding one looks the user up, through NSS or LDAP on some hosts.
-_PATH_STARTS = ("/", "~/")
+_PATH_STARTS = (*_SEPARATORS, *(f"~{separator}" for separator in _SEPARATORS))
 # pydantic's URL types wrap pydantic_core's rather than subclass them: AnyUrl is the
 # base of each single-host one, and these three DSNs are its multi-host ones.
 _URL_TYPES = tuple(
@@ -155,12 +156,14 @@ def is_path(value: str) -> bool:
     """Whether ``value``, held under a credential's name, is the path of a file or
     folder litellm reads a credential from or keeps one in (``vertex_credentials``,
     ``GOOGLE_APPLICATION_CREDENTIALS``, ``GITHUB_COPILOT_TOKEN_DIR``) rather than the
-    credential: it starts with ``/`` or ``~/`` and the path exists. A base64 key may
-    start with ``/``, as about one AWS secret key in 64 does, but names no path, so it
-    is masked, as is a path not made yet, and any ``~name…``, which is never looked
-    up: a path masked, never a key shown. A value too long or otherwise invalid as a
-    path is not one."""
-    if not value.startswith(_PATH_STARTS):
+    credential: it starts with a path separator of this system (``/``, and on Windows
+    ``\\`` too) or with ``~`` and one, or is absolute some other way, as ``C:\\keys``
+    is on Windows, and the path exists. A base64 key may start with ``/``, as about one
+    AWS secret key in 64 does, but names no path, so it is masked, as is a path not
+    made yet, and any ``~name…``, which is never looked up: a path masked, never a key
+    shown. A value too long or otherwise invalid as a path is not one."""
+    # Not isabs alone: from Python 3.13 it is False on Windows for a path with no drive.
+    if not (value.startswith(_PATH_STARTS) or os.path.isabs(value)):
         return False
     return os.path.exists(os.path.expanduser(value))
 

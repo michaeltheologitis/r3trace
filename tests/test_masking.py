@@ -1,5 +1,5 @@
 import json
-import pwd
+import os
 from datetime import UTC, date, datetime, time
 
 import pytest
@@ -122,24 +122,35 @@ def test_a_credential_named_variable_holding_an_existing_folder_is_not_masked(
     assert masked(text) == text
 
 
+# With slashes, and with this system's separators where those are not slashes.
+TOKEN_PATHS = sorted(
+    {"~/.cache/huggingface/token", os.path.join("~", ".cache", "huggingface", "token")}
+)
+
+
+@pytest.mark.parametrize("token_path", TOKEN_PATHS)
 def test_a_credential_named_variable_holding_an_existing_file_is_not_masked(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, token_path
 ):
+    # Where expanduser finds the home folder: HOME, or on Windows USERPROFILE.
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     credentials = tmp_path / "service-account.json"
     token = tmp_path / ".cache" / "huggingface" / "token"
     token.parent.mkdir(parents=True)
     credentials.touch()
     token.touch()
     monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(credentials))
-    monkeypatch.setenv("HF_TOKEN_PATH", "~/.cache/huggingface/token")
-    text = f"could not read {credentials} or ~/.cache/huggingface/token"
+    monkeypatch.setenv("HF_TOKEN_PATH", token_path)
+    text = f"could not read {credentials} or {token_path}"
     assert masked(text) == text
 
 
 def test_a_credential_starting_with_a_tilde_and_a_name_is_masked_with_no_user_lookup(
     monkeypatch,
 ):
+    pwd = pytest.importorskip("pwd", reason="Windows looks up no user for ~name")
+
     def lookup(name: str) -> None:
         pytest.fail(f"looked the user {name!r} up")
 
