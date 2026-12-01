@@ -2,6 +2,7 @@
 // The live area serves it with tests/app/fake_server.py, through uv.
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, request as httpRequest } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join } from 'node:path';
@@ -215,6 +216,9 @@ const FAKE_SERVER = ['run', 'python', '-m', 'tests.app.fake_server'];
 const KEY_VARIABLES = ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY'];
 // A first uv run may have to build the environment.
 const SERVER_START_MS = 120_000;
+const HOST = '127.0.0.1';
+// Where the live demo serves the page.
+const PREFIX = '/app/';
 const LIVE_RUN_MS = 30_000;
 // What fake_server.py's model does: the markers it obeys, its answer, and what it cites.
 const FAILS = '(the model is down)';
@@ -1076,7 +1080,7 @@ function holdAskEnd() {
   const wait = () => new Promise((resolve) => setTimeout(resolve, 50));
   window.fetch = async (...args) => {
     const response = await realFetch(...args);
-    if (!response.headers.get('content-type')?.startsWith('text/event-stream') || !String(args[0]).startsWith('/api/asks/')) return response;
+    if (!response.headers.get('content-type')?.startsWith('text/event-stream') || !new URL(response.url).pathname.startsWith('/api/asks/')) return response;
     const reader = response.body.getReader();
     const body = new ReadableStream({
       async pull(controller) {
@@ -7055,6 +7059,55 @@ async function liveCutStream(url) {
   });
 }
 
+// Serves `url`'s server under PREFIX, as the live demo's doorway does: streaming each answer as it comes, naming the
+// server as the host, and forwarding no Origin.
+async function underPrefix(url) {
+  const target = new URL(url);
+  const proxy = createServer((request, response) => {
+    if (!request.url.startsWith(PREFIX)) return response.writeHead(404).end();
+    const { origin, ...headers } = request.headers;
+    const path = request.url.slice(PREFIX.length - 1);
+    const sent = httpRequest({ host: target.hostname, port: target.port, method: request.method, path, headers: { ...headers, host: target.host } }, (answer) => {
+      response.writeHead(answer.statusCode, answer.headers);
+      answer.pipe(response);
+    });
+    sent.on('error', () => response.destroy());
+    request.pipe(sent);
+  });
+  await new Promise((resolve) => proxy.listen(0, HOST, resolve));
+  const close = () => {
+    proxy.closeAllConnections();
+    return new Promise((resolve) => proxy.close(resolve));
+  };
+  return { url: `http://${HOST}:${proxy.address().port}${PREFIX}${target.hash}`, close };
+}
+
+// Each of the page's kinds of request, served under PREFIX: its files, a run stopped, continued, asked over, and saved.
+async function liveUnderPrefix(url, server) {
+  const proxied = await underPrefix(url);
+  const paths = [];
+  const before = (page) => page.on('request', (request) => paths.push(new URL(request.url()).pathname));
+  try {
+    await withPage('live', { url: proxied.url, sample: false, memos: true, before }, async (page) => {
+      const runId = await stoppedRun(page, server);
+      await page.click(CONTINUE_BUTTON);
+      const continued = await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
+      await askOverRun(page, 'Which memo is the registry?');
+      const asked = await becomes(page, lastTurnSays, [SCRIPTED_ANSWER], LIVE_RUN_MS);
+      const saved = savedBlockOf(await savedHtml(page));
+      const outside = paths.filter((path) => !path.startsWith(PREFIX));
+      const kinds = [PREFIX, `${PREFIX}app.js`, `${PREFIX}api/keys`, `${PREFIX}api/runs`, `${PREFIX}api/runs/${runId}/cancel`, `${PREFIX}api/runs/${runId}/continue`];
+      const missing = kinds.filter((path) => !paths.includes(path));
+      const sent = ['/asks', '/representation'].every((end) => paths.some((path) => path.endsWith(end)));
+      const name = `served under ${PREFIX}, the page loads, runs, stops, continues, asks and saves there, every request it makes under ${PREFIX}`;
+      const whole = continued && asked && saved.version === SAVED_VERSION && sent && !missing.length && !outside.length;
+      check('live', name, whole, `${await page.textContent('#run-status')}; missing: ${missing.join(' ')}; outside: ${outside.join(' ')}`);
+    });
+  } finally {
+    await proxied.close();
+  }
+}
+
 async function liveParts(url) {
   await withPage('live', { url, sample: false, question: true }, async (page) => {
     await page.setInputFiles('#file-input', [...sampleMemos(), splitMemo()]);
@@ -10512,7 +10565,7 @@ async function live() {
     await liveRefusalsThenFailure(url);
     await liveTitleBar(url);
   });
-  const stateful = [livePruned, liveFromRound1, liveSaved, liveImport, liveSession, liveKeySaves, liveLoadProblem, liveAskGoing, liveRerunSettings, liveGoingThenLost, liveStop, liveStopEarly, liveStopAsk, liveStopUnsent, liveContinueFailed, liveContinueStopped, liveContinueRefused, liveContinueFixable, liveContinueRedrawn, liveContinueStopEarly, liveContinueLost, liveFolds, liveFoldsStopped, liveFoldsJoined, liveSkips, liveContinueOlderEvents];
+  const stateful = [liveUnderPrefix, livePruned, liveFromRound1, liveSaved, liveImport, liveSession, liveKeySaves, liveLoadProblem, liveAskGoing, liveRerunSettings, liveGoingThenLost, liveStop, liveStopEarly, liveStopAsk, liveStopUnsent, liveContinueFailed, liveContinueStopped, liveContinueRefused, liveContinueFixable, liveContinueRedrawn, liveContinueStopEarly, liveContinueLost, liveFolds, liveFoldsStopped, liveFoldsJoined, liveSkips, liveContinueOlderEvents];
   for (const body of stateful) await withFakeServer(body);
   await withFakeServer(liveKeyStates, { GEMINI_API_KEY: ENVIRONMENT_KEY });
   await withFakeServer(liveServers);
