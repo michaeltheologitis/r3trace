@@ -25,6 +25,7 @@ from r3trace.app.server import (
     MAC_APP_KEY_SERVICE,
     QUIT_SECONDS,
     SESSION_HEADER,
+    VISITOR_HEADER,
 )
 from r3trace.cli import EXIT_REFUSED, build_parser, main
 from r3trace.config import PROMPT_STAGES, load_config
@@ -756,6 +757,8 @@ def public_run(
     with httpx2.Client(
         transport=transport, base_url="http://demo", timeout=LAUNCH_SECONDS
     ) as http:
+        # As the demo's proxy names the visitor.
+        http.headers[VISITOR_HEADER] = "198.51.100.1"
         http.headers[SESSION_HEADER] = http.post("/api/sessions").json()["session"]
         run = {"question": question, "model": DEMO_MODEL, "documents": documents}
         run_id = http.post("/api/runs", json=run).json()["run_id"]
