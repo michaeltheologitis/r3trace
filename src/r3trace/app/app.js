@@ -2444,6 +2444,9 @@
   const UNAUTHORIZED = 401;
   const STALE_TOKEN = "this page's launch token is missing or stale; reopen it from the r3trace app terminal";
   const LOST_CONNECTION = 'lost the connection to r3trace app';
+  // The waits before each try to open a cut stream again, while none can open it: about 7 s in all.
+  const RECONNECT_MS = [1000, 2000, 4000];
+  const BAD_GATEWAY = 502;
   const NOT_TEXT = 'R3Trace reads text, PDF, Word (.docx) and HTML files: save as one of those, then add again.';
   const OLD_WORD = "R3Trace reads Word's .docx, not the older .doc: save as .docx, PDF or text, then add again.";
   const ASK_WHEN_DONE = 'this tab is still answering; ask once it has finished';
@@ -2934,10 +2937,11 @@
 
   // An error whose message is for the user, from r3trace app, from reaching it, or from a saved tab.
   class ServerError extends Error {
-    /** @param {string} message @param {string} [code] */
-    constructor(message, code) {
+    /** @param {string} message @param {string} [code] @param {number} [status] */
+    constructor(message, code, status) {
       super(message);
       this.code = code;
+      this.status = status;
     }
   }
 
@@ -2955,8 +2959,9 @@
 
   const lostConnection = () => new ServerError(LOST_CONNECTION);
 
-  /** @param {string} path @param {{ method?: string, body?: unknown }} [request] */
-  async function api(path, { method = 'GET', body } = {}) {
+  // A stream's reconnects leave the connection problem to its last try.
+  /** @param {string} path @param {{ method?: string, body?: unknown, reconnecting?: boolean }} [request] */
+  async function api(path, { method = 'GET', body, reconnecting = false } = {}) {
     const headers = { Authorization: `Bearer ${token}` };
     const json = body !== undefined && !(body instanceof Blob);
     let response;
@@ -2967,7 +2972,7 @@
         body: json ? JSON.stringify(body) : /** @type {Blob | undefined} */ (body),
       });
     } catch {
-      connectionProblem = LOST_CONNECTION;
+      if (!reconnecting) connectionProblem = LOST_CONNECTION;
       throw lostConnection();
     }
     if (response.status === UNAUTHORIZED) {
@@ -2979,7 +2984,7 @@
       return response;
     }
     const reply = await response.json().catch(/** @returns {null} */ () => null);
-    throw new ServerError(reply?.error ?? `r3trace app answered ${response.status} ${response.statusText}`.trim(), reply?.code);
+    throw new ServerError(reply?.error ?? `r3trace app answered ${response.status} ${response.statusText}`.trim(), reply?.code, response.status);
   }
 
   /** @param {string} frame */
@@ -3011,19 +3016,43 @@
     }
   }
 
-  // Hands each of a run's or an ask's events to `onEvent`, and returns the last; a stream that stops before its last
-  // event lost the server.
+  // Lost on the way, or refused by a proxy between the page and the server, as Apache's 502, 503 or 504.
+  /** @param {unknown} error */
+  const lost = (error) => error instanceof ServerError && (error.message === LOST_CONNECTION || (error.status ?? 0) >= BAD_GATEWAY);
+  /** @param {number} ms */
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  // Hands each of a run's or an ask's events to `onEvent`, and returns the last. A stream that stops before its last
+  // event, as one a proxy cuts does, is opened again from the events seen: at once after new events, a pause after none.
+  // Once tries that can't open it have waited out RECONNECT_MS, the server is lost; a refusal, as a 401 or 404, ends it.
   /** @param {string} path @param {(event: ServerEvent) => void} onEvent */
   async function follow(path, onEvent) {
-    const response = await api(path);
     /** @type {ServerEvent | null} */
     let last = null;
-    for await (const event of serverEvents(/** @type {ReadableStream<BufferSource>} */ (response.body))) {
-      last = event;
-      onEvent(event);
+    let seen = 0;
+    let tries = 0;
+    for (;;) {
+      const before = seen;
+      let opened = false;
+      try {
+        const response = await api(seen ? `${path}?from=${seen}` : path, { reconnecting: true });
+        opened = true;
+        for await (const event of serverEvents(/** @type {ReadableStream<BufferSource>} */ (response.body))) {
+          seen += 1;
+          last = event;
+          onEvent(event);
+        }
+      } catch (error) {
+        if (!lost(error)) throw error;
+      }
+      if (last && ENDINGS.has(last.type)) return last;
+      tries = opened ? 0 : tries + 1;
+      if (tries > RECONNECT_MS.length) {
+        connectionProblem = LOST_CONNECTION;
+        throw lostConnection();
+      }
+      if (seen === before) await pause(RECONNECT_MS[Math.max(tries - 1, 0)]);
     }
-    if (!last || !ENDINGS.has(last.type)) throw lostConnection();
-    return last;
   }
 
   /** @param {Tab} tab */

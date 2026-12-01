@@ -83,9 +83,13 @@ a reload reads.
   [name, ...], summary_rounds?, evidence_level?, max_tokens?}``) starts ``r3trace.run``
   and answers ``{run_id}``;
   ``GET /api/runs/{run_id}/events`` streams its events as ``text/event-stream``, from
-  the first, until ``run_finished`` or ``run_failed``. ``names``, one per document, are
-  the documents' names, a name given again numbered (``r3trace.documents.unique_names``:
-  ``notes.txt (2)``); without them, r3trace names the documents by index.
+  the first, or with ``?from=N`` from the one at index ``N``, as a page that lost its
+  stream after ``N`` events asks for the rest, until ``run_finished`` or
+  ``run_failed``. While it waits for the next, it sends a comment, ``: keepalive``,
+  every ``KEEPALIVE_SECONDS``, so that a proxy that cuts an idle connection keeps it
+  open. ``names``, one per document, are the documents' names, a name given again
+  numbered (``r3trace.documents.unique_names``: ``notes.txt (2)``); without them,
+  r3trace names the documents by index.
   ``summary_rounds``, from 1 to ``MAX_SUMMARY_ROUNDS``, is how many summary
   rounds the run builds its representation over, ``DEFAULT_SUMMARY_ROUNDS`` if not
   given. ``evidence_level`` is ``"sentence"``, for relevance summaries that quote the
@@ -97,9 +101,9 @@ a reload reads.
   sends what its config does.
 - ``POST /api/runs/{run_id}/asks`` (``{question, model, endpoint?, max_tokens?}``)
   starts an ask over a run that has ended and answers ``{ask_id}``;
-  ``GET /api/asks/{ask_id}/events`` streams its events until ``ask_finished`` or
-  ``ask_failed``. The ask first checks, with its model, whether the run can answer the
-  question, and answers it as ``r3trace.ask`` does only if so
+  ``GET /api/asks/{ask_id}/events`` streams its events, as a run's do, until
+  ``ask_finished`` or ``ask_failed``. The ask first checks, with its model, whether the
+  run can answer the question, and answers it as ``r3trace.ask`` does only if so
   (``r3trace.pipeline.ask_if_answerable``): its ``answerable_finished`` says which,
   and one the run can't answer ends there, with ``ask_finished``. Its ``max_tokens``
   caps its calls, the check's too, as a run's does, whatever cap its run had: with
@@ -316,6 +320,9 @@ STREAMS_CLOSE_SECONDS = 0.5
 WORKERS_EXIT_SECONDS = 60
 # Enough for a run between model calls to stop and write its folder, and still prompt.
 QUIT_SECONDS = 2
+# Well inside the idle timeouts of the proxies a stream may pass through: Apache's is 60 s.
+KEEPALIVE_SECONDS = 15
+KEEPALIVE = ": keepalive\n\n"
 WORKER_POLL_SECONDS = 0.1
 FORCED_EXIT_CODE = 128 + signal.SIGINT
 KEY_VARIABLES: dict[Provider, str] = {
@@ -488,6 +495,11 @@ class DocumentQuery(BaseModel):
 class ModelQuery(BaseModel):
     model_config = FORBID_EXTRA
     model: Text
+
+
+class EventsQuery(BaseModel):
+    model_config = FORBID_EXTRA
+    start: int = Field(default=0, ge=0, alias="from")
 
 
 class SaveQuery(BaseModel):
@@ -831,8 +843,7 @@ def _start(
     return job_id
 
 
-async def _stream(job: Job, state: ServerState) -> AsyncIterator[str]:
-    sent = 0
+async def _stream(job: Job, state: ServerState, sent: int) -> AsyncIterator[str]:
     while True:
         # Taken before draining, so that an event added after the drain still wakes us.
         wake = job.wake
@@ -841,7 +852,10 @@ async def _stream(job: Job, state: ServerState) -> AsyncIterator[str]:
             sent += 1
         if _ended(job) or state.streams_closed:
             return
-        await wake.wait()
+        try:
+            await asyncio.wait_for(wake.wait(), KEEPALIVE_SECONDS)
+        except TimeoutError:
+            yield KEEPALIVE
 
 
 def _job(jobs: dict[str, Job], job_id: str, kind: Kind) -> Job:
@@ -1277,7 +1291,10 @@ def _write_whole(path: Path, body: bytes) -> None:
 async def events(request: Request, *, kind: Kind) -> Response:
     state = _state(request)
     job = _job(state.jobs[kind], request.path_params["job_id"], kind)
-    return StreamingResponse(_stream(job, state), media_type="text/event-stream")
+    query = _valid(EventsQuery.model_validate, dict(request.query_params))
+    return StreamingResponse(
+        _stream(job, state, query.start), media_type="text/event-stream"
+    )
 
 
 async def cancel(request: Request, *, kind: Kind) -> Response:

@@ -1,5 +1,6 @@
 import contextlib
 import errno
+import itertools
 import json
 import logging
 import re
@@ -96,6 +97,9 @@ APP_DIR = Path(__file__).resolve().parents[2] / "src" / "r3trace" / "app"
 LONG_RETRY_AFTER_SECONDS = 60
 # Far below GATE_TIMEOUT_SECONDS, which ends a held call by itself.
 STILL_WAITING_SECONDS = 0.5
+KEEPALIVE_SECONDS = 0.05
+# A keepalive, as a stream's lines read it.
+KEPT = ": keepalive"
 FORCED_EXIT_SECONDS = 5
 WORKER_PREFIX = "r3trace-app-"
 QUESTION = "Which contractor's sites logged the most equipment incidents in Q3?"
@@ -1216,6 +1220,26 @@ def test_a_run_streams_its_events_in_order_and_replays_them_to_a_late_reader(
     assert run_events(client, run_id) == events
     assert events[0]["run_dir"] == events[-1]["run_dir"]
     assert Path(events[-1]["run_dir"]).parent == logs_dir
+
+
+@pytest.mark.parametrize("kind", ["run", "ask"])
+def test_a_stream_resumes_from_the_index_it_is_given(client: TestClient, kind: str):
+    run_id = finished_run(client)
+    job_id = run_id
+    if kind == "ask":
+        job_id = client.post(f"/api/runs/{run_id}/asks", json=ASK).json()["ask_id"]
+    path = f"/api/{kind}s/{job_id}/events"
+    events = events_of(client, path)
+    assert events_of(client, f"{path}?from=3") == events[3:]
+    assert events_of(client, f"{path}?from={len(events) - 1}") == events[-1:]
+
+
+@pytest.mark.parametrize("start", ["-1", "1.5", "three"])
+def test_a_stream_index_that_is_not_a_count_is_refused(client: TestClient, start: str):
+    run_id = finished_run(client)
+    response = client.get(f"/api/runs/{run_id}/events", params={"from": start})
+    assert response.status_code == 422
+    assert response.json()["error"].startswith("from: ")
 
 
 def test_a_run_relays_each_rounds_pruning_with_its_round(
@@ -2954,6 +2978,30 @@ def test_serve_streams_a_runs_events_as_they_happen_and_stops(
     assert rest[-1]["type"] == "run_finished"
     with pytest.raises(httpx2.ConnectError):
         httpx2.get(url, trust_env=False)
+
+
+@pytest.mark.enable_socket
+@pytest.mark.allow_hosts(["127.0.0.1"])
+def test_a_stream_waiting_for_its_next_event_sends_keepalives(
+    held_llm: FakeLLM, logs_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("r3trace.app.server.KEEPALIVE_SECONDS", KEEPALIVE_SECONDS)
+    url, stop = serve(logs_dir=logs_dir, completion=held_llm)
+    try:
+        with http_client(url) as http:
+            run_id = http.post("/api/runs", json=run_body()).json()["run_id"]
+            with http.stream("GET", f"/api/runs/{run_id}/events") as response:
+                lines = response.iter_lines()
+                # Read until the first keepalive, which comes while the model holds.
+                before = list(itertools.takewhile(lambda line: line != KEPT, lines))
+                held_llm.gate.set()
+                rest = list(lines)
+    finally:
+        held_llm.gate.set()
+        stop()
+    types = [event["type"] for event in events_in("\n".join(before + rest))]
+    assert list(dict.fromkeys(types)) == RUN_EVENTS
+    assert types[-1] == "run_finished"
 
 
 @pytest.mark.enable_socket
