@@ -422,6 +422,7 @@ def isolated_r3trace(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterato
     # off, leaves them as they were.
     monkeypatch.setattr("r3trace.settings.LOAD_DOTENV", settings.LOAD_DOTENV)
     monkeypatch.setattr("r3trace.settings.USER_OVERLAYS", settings.USER_OVERLAYS)
+    monkeypatch.setattr("r3trace.settings.RUN_MODEL_CODE", settings.RUN_MODEL_CODE)
     logger = logging.getLogger("r3trace")
     level, propagate, handlers = logger.level, logger.propagate, list(logger.handlers)
     yield

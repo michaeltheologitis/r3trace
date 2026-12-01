@@ -466,6 +466,8 @@ def _recorded_stage(
             run.task_logger.write_text(f"{stage}/error", masked(traceback.format_exc()))
             error.add_note(f"r3trace: partial artifacts in {run.task_logger.dir}")
         quota = {"quota_spent": True} if quota_spent(error) else {}
+        if isinstance(error, reasoning.CodingAgentOff):
+            quota["needs_code"] = True
         emit(failed, stage=stage.rpartition("/")[2], error=one_line(error), **quota)
         raise
 
@@ -646,7 +648,9 @@ def run_pipeline(
       its message, or each of a ``ValidationError``'s errors as ``loc: msg``; and
       ``quota_spent``, ``true``, only when the error says the provider's quota is spent
       (OpenAI's 429 ``insufficient_quota``, :func:`~r3trace.runtime.llm.quota_spent`),
-      which waiting will not fix.
+      which waiting will not fix; and ``needs_code``, ``true``, only when reasoning
+      needed the coding path while ``settings.RUN_MODEL_CODE`` is off
+      (:class:`~r3trace.stages.reasoning.CodingAgentOff`).
 
     Each event is appended to ``events.jsonl`` in the run folder, when there is one,
     and handed to ``on_event``, when given, as a copy. ``on_event`` is called from the
@@ -1948,7 +1952,7 @@ def ask_pipeline(
     ``ask_dir``), ``reasoning_started`` and ``reasoning_finished``, ``claims_started``
     and ``claims_finished`` unless the config turns claims off, then ``ask_finished``
     (``ask_dir``, ``tokens``, ``usd``) or ``ask_failed`` (``stage``, ``error``, and
-    ``quota_spent`` as ``run_failed`` has it).
+    ``quota_spent`` and ``needs_code`` as ``run_failed`` has them).
     ``cancel`` stops it as it stops :func:`run_pipeline`."""
     asking = _start_ask(
         built,

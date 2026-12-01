@@ -24,7 +24,8 @@ wait until ``check.mjs`` writes ``RELEASE`` into LOGS_DIR, one holding a marker 
 A document holding ``RUNS_OUT`` has every relevance reply after round 1's cut off at
 the output limit, and one holding ``MISFITS`` every parse reply miss its schema, so
 that r3trace skips that note or parse; neither marker may be a document's first line,
-which other calls are shown as its note.
+which other calls are shown as its note. A question holding ``UNFIT_ANSWER`` has every
+direct reasoning reply miss its schema, so that reasoning would take the coding path.
 The server keeps the keys it is given in a credential store of its own, in memory,
 never the system's. With ``--save-dialog`` after LOGS_DIR, it saves a tab as the Mac
 app does, through a Save dialog, faked: it saves in LOGS_DIR's ``saved``, under the
@@ -96,6 +97,7 @@ EMPTY_REPLY = "{}"
 RUNS_OUT = "(its note runs out after round 1)"
 CUT_OFF_REPLY = '{"summary": "This note runs on and on and'
 MISFITS = "(its parse never fits)"
+UNFIT_ANSWER = "(its answer never fits)"
 # Where r3trace's resend of a part adds the error its reply had, below the part.
 RESENT = "\n\n---\n\nYour previous response failed schema validation:"
 QUIET = "(nothing relevant here)"
@@ -242,6 +244,8 @@ def scripted_model(**request: Any) -> Any:
     if RUNS_OUT in part and stage == "relevance" and is_later_round(request):
         return mock_completion(request, CUT_OFF_REPLY, "length")
     if MISFITS in part and stage == "parsing":
+        return mock_completion(request, EMPTY_REPLY)
+    if UNFIT_ANSWER in sent and stage == "reasoning":
         return mock_completion(request, EMPTY_REPLY)
     return mock_completion(request, content(request, stage))
 

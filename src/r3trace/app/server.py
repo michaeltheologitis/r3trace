@@ -200,8 +200,10 @@ reads only the configs and prompts r3trace ships (it turns
 ``r3trace.settings.LOAD_DOTENV`` and ``USER_OVERLAYS`` off). litellm loads a ``.env``
 as it is imported, before any of r3trace's code runs, found above the working
 directory or above where litellm is installed, unless ``LITELLM_MODE`` is set to other
-than ``DEV``: without it, the server refuses to start. Each tab the page is open in is a
-session of its own:
+than ``DEV``: without it, the server refuses to start. It runs no reasoning code the
+model writes (it turns ``r3trace.settings.RUN_MODEL_CODE`` off): a run or ask that would
+need the coding agent fails in reasoning, with ``needs_code``. Each tab the page is open
+in is a session of its own:
 
 - ``POST /api/sessions`` answers ``{session, model, max_body_bytes}``: a new session's
   id; the model of its runs and asks, the default config's, read at start; and the
@@ -225,7 +227,8 @@ session of its own:
   evidence level, on no server and with no token cap; any other run or ask is refused
   (422), and so is a question longer than ``MAX_PUBLIC_QUESTION_CHARS`` or a
   document's name longer than ``MAX_PUBLIC_NAME_CHARS``. A run is continued at most
-  ``CONTINUES_PER_RUN`` times, and not once its demo's budget is spent (409). It serves
+  ``CONTINUES_PER_RUN`` times, and not once its demo's budget is spent or it has
+  failed for want of the coding agent (409). It serves
   only the routes it lists; keys, model places, saves, imports and
   representations are not served (404). A run's or continue's body may be up to
   ``PUBLIC_MAX_BODY_BYTES``, a document's or zip's up to ``MAX_BODY_BYTES``; past
@@ -373,6 +376,10 @@ NO_MORE_CONTINUES = f"The demo continues a run at most {CONTINUES_PER_RUN} times
 # What a run's last event may say that a continue in public mode can't change.
 UNCONTINUED = {
     "quota_spent": "The demo is out of budget for now, so it can't continue this run.",
+    "needs_code": (
+        "The demo can't continue this run: it needs R3Trace's coding agent, which the "
+        "demo doesn't run."
+    ),
 }
 # What a run, an ask and a continue may differ in: the rest must be the default run's.
 FREE_FIELDS = {"question", "documents", "names"}
@@ -2041,6 +2048,8 @@ def _server(
         # On a shared host, anyone may write a .env, configs or prompts where it runs.
         settings.LOAD_DOTENV = False
         settings.USER_OVERLAYS = False
+        # Code the model writes, steered by a visitor's question, would run on the host.
+        settings.RUN_MODEL_CODE = False
         for folder in logs_dir.glob(SESSION_FOLDERS):
             _delete(folder)
     else:

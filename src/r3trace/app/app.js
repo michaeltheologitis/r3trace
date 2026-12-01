@@ -274,7 +274,7 @@
    *   | { type: 'claims_started' }
    *   | { type: 'claims_finished', claims: Claim[], evidence_trail: EvidenceTrail }
    *   | { type: 'run_finished' | 'ask_finished', tokens: { total: number } | null, usd: number | null }
-   *   | { type: 'run_failed' | 'ask_failed', stage: string | null, error: string, code?: string, quota_spent?: true }
+   *   | { type: 'run_failed' | 'ask_failed', stage: string | null, error: string, code?: string, quota_spent?: true, needs_code?: true }
    * } ServerEvent
    */
   /**
@@ -2460,6 +2460,7 @@
   const GET_R3TRACE = 'get R3Trace';
   const README_URL = 'https://github.com/michaeltheologitis/r3trace#readme';
   const OUT_OF_BUDGET = `The demo is out of budget for now: come back later, or ${GET_R3TRACE} to run it on your own key.`;
+  const NEEDS_CODE = `This question needs R3Trace's coding agent, which the demo doesn't run: ask about fewer documents, or ${GET_R3TRACE}.`;
   // The waits before each try to open a cut stream again, while none can open it: about 7 s in all.
   const RECONNECT_MS = [1000, 2000, 4000];
   const BAD_GATEWAY = 502;
@@ -5790,11 +5791,12 @@
     return stage === CHECK_STAGE ? `${verb} while checking` : `${verb} in ${stage}`;
   }
 
-  // A job the page asked to stop ends as stopped; any other failure gives its error, or in the demo, a spent quota's own.
-  /** @param {boolean} stopped @param {{ stage: string | null, error: string, quota_spent?: true }} event @returns {Ending} */
-  const endingOf = (stopped, { stage, error, quota_spent: spent }) => ({
+  // A job the page asked to stop ends as stopped; any other failure gives its error, or in the demo, a plain line for
+  // a spent quota or a question that needs the coding agent.
+  /** @param {boolean} stopped @param {{ stage: string | null, error: string, quota_spent?: true, needs_code?: true }} event @returns {Ending} */
+  const endingOf = (stopped, { stage, error, quota_spent: spent, needs_code: needsCode }) => ({
     outcome: inStage(stopped ? 'stopped' : 'failed', stage),
-    error: stopped ? '' : isPublic && spent ? OUT_OF_BUDGET : error,
+    error: stopped ? '' : !isPublic ? error : spent ? OUT_OF_BUDGET : needsCode ? NEEDS_CODE : error,
   });
 
   // While a tab with no files reads its first ones, its panel and status say what its files pane says.
@@ -6571,7 +6573,8 @@
         if (event.type === 'run_failed' && event.code) refuse(event.error);
         else drawEvent(tab, narr, event);
       });
-      if (last.type !== 'run_failed' || (isPublic && last.quota_spent)) return;
+      // In the demo, no continue gets past a spent quota or the coding agent.
+      if (last.type !== 'run_failed' || (isPublic && (last.quota_spent || last.needs_code))) return;
       code = last.code;
     } catch (error) {
       const said = explain(error, /** @type {Error} */ (error).message, 'the live run stopped');
