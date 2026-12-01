@@ -47,8 +47,9 @@ a reload reads.
   Manager or the Secret Service), with the provider's name as its account, so the
   server starts with the keys an earlier one saved; ``DELETE`` removes a provider's
   key from the store too. ``r3trace app`` keeps them under the service
-  ``APP_KEY_SERVICE``, and the Mac app under ``MAC_APP_KEY_SERVICE``, its bundle id:
-  neither reads an item the other saved, which on macOS would ask for the login
+  ``APP_KEY_SERVICE``, and the Mac app and the Windows app under
+  ``MAC_APP_KEY_SERVICE``, the Mac app's bundle id: ``r3trace app`` and a desktop app
+  never read an item the other saved, which on macOS would ask for the login
   keychain password, so a key saved in one is not in the other. Where the store
   fails, or there is none, a key is kept in memory only, until the server stops, and
   the log says so, naming the error's class but never quoting it. Servers and their
@@ -136,10 +137,11 @@ a reload reads.
   the server's ``choose_save_path`` where to save it, suggesting ``name``, and writes
   it there, whole or not at all, answering 204, also when nothing is chosen. ``name``
   must be a file name, no folder in it, ending in ``.html`` (422). Only a server with
-  a ``choose_save_path``, as the Mac app's, has it (404 otherwise), and the Mac app
-  opens its page with ``SAVE_DIALOG`` beside its token: a page opened without it
-  downloads the file. A file that can't be written is refused (500), the log naming
-  where and the error's class; a file it was to replace stays as it was.
+  a ``choose_save_path``, as the Mac app's and the Windows app's, has it (404
+  otherwise), and those apps open their page with ``SAVE_DIALOG`` beside its token: a
+  page opened without it downloads the file. A file that can't be written is refused
+  (500), the log naming where and the error's class; a file it was to replace stays
+  as it was.
 - ``POST /api/imports``, with what a saved tab's file holds of its run's folder, as
   ``GET /api/runs/{run_id}/representation`` answers it, makes that folder again, in a
   new folder of its own in the logs dir, and answers ``{run_id}``: a run that has
@@ -327,8 +329,9 @@ KEY_VARIABLES: dict[Provider, str] = {
 }
 # The services the keys saved here are stored under in the system's credential store,
 # each with its provider as the account: r3trace app's, and the Mac app's, its bundle
-# id, both named for r3con, as r3trace was before 0.6.51. Every later launch and
-# release of each reads them by these, so they must never change.
+# id, which the Windows app keeps its keys under too, both named for r3con, as r3trace
+# was before 0.6.51. Every later launch and release of each reads them by these, so
+# they must never change.
 APP_KEY_SERVICE = "r3con"
 MAC_APP_KEY_SERVICE = "io.github.michaeltheologitis.r3con"
 # A key shows its last few characters only when they are a small part of it.

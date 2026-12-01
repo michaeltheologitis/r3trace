@@ -1,14 +1,19 @@
-"""The Mac app's window (r3trace.app.window), with Toga faked at the screen."""
+"""The desktop apps' window (r3trace.app.window), with Toga faked at the screen: the
+Mac app's, and with ``opened_on_windows`` the Windows app's, whose second launch
+meets a Windows faked at ctypes (``on_win32``)."""
 
 import asyncio
+import ctypes
 import json
 import os
 import runpy
+import secrets
 import sys
 import threading
 import time
 import tomllib
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,6 +24,7 @@ import httpx2
 import pytest
 import toga
 from toga.constants import WindowState
+from toga.types import Size
 
 from r3trace.app import updates, window
 from r3trace.app.server import APP_KEY_SERVICE, MAC_APP_KEY_SERVICE, listen, serve
@@ -68,19 +74,110 @@ HELD_RUN = {
 # Past the stop's bound, and well short of the held call's answer, at GATE_TIMEOUT_SECONDS.
 QUIT_BOUND_SECONDS = window.QUIT_SECONDS + 1
 WINDOW_THREAD = "window"
+# The states Toga refuses to hide a window in.
+TOGA_WONT_HIDE = {
+    WindowState.MINIMIZED,
+    WindowState.FULLSCREEN,
+    WindowState.PRESENTATION,
+}
+# Screens, in CSS pixels: one with room for the window, a small laptop's, one the
+# window's size fits but not its title bar and the taskbar too, and one on its side,
+# tall enough but too narrow; then the width and height of the smallest that fits the
+# window, its title bar and the taskbar.
+ROOMY_SCREEN = (1920, 1080)
+SMALL_SCREEN = (1366, 768)
+TIGHT_SCREEN = (1536, 864)
+NARROW_SCREEN = (1080, 1920)
+SNUG_WIDTH = window.WINDOW_SIZE[0]
+SNUG_HEIGHT = window.WINDOW_SIZE[1] + window.TITLE_BAR_AND_TASKBAR
+# WebView2's settings that Toga 0.5.7 turns on, as a browser has them.
+TOGA_TURNS_ON = (
+    "AreDevToolsEnabled",
+    "AreDefaultContextMenusEnabled",
+    "AreBrowserAcceleratorKeysEnabled",
+    "IsStatusBarEnabled",
+)
+# Windows' ERROR_ALREADY_EXISTS and SW_RESTORE.
+ERROR_ALREADY_EXISTS = 183
+SW_RESTORE = 9
+# The functions the window calls in Windows' libraries, by library.
+WIN32_FUNCTIONS = {
+    "kernel32": (
+        "CreateMutexW",
+        "OpenProcess",
+        "QueryFullProcessImageNameW",
+        "CloseHandle",
+    ),
+    "user32": (
+        "FindWindowExW",
+        "GetWindowThreadProcessId",
+        "IsWindowVisible",
+        "IsIconic",
+        "ShowWindow",
+        "SetForegroundWindow",
+    ),
+}
+APP_PROGRAM = "C:\\Users\\ada\\AppData\\Local\\Programs\\R3Trace\\R3Trace.exe"
+FILE_EXPLORER = "C:\\Windows\\explorer.exe"
+NOTHING_TO_SHOW = (
+    f"{window.FORMAL_NAME} is open already: it has no window to bring to the front."
+)
+
+
+class FakeWebView2:
+    """Toga 0.5.7's Windows web view, under Toga's. As Toga's, it has no WebView2
+    until that is ``ready``, and keeps what waits for one, a page's load too: then
+    WebView2 has its settings as Toga leaves them, a browser's, and what waited runs
+    in the order it came, the rest never if one raises. ``loaded`` is each page it
+    loads, with the settings it loads under."""
+
+    def __init__(self) -> None:
+        self.core: Any = None
+        self.pending: list[Callable[[], None]] = []
+        self.loaded: list[tuple[str | None, dict[str, bool]]] = []
+
+    @property
+    def native(self) -> SimpleNamespace:
+        return SimpleNamespace(CoreWebView2=self.core)
+
+    def run_after_initialization(self, task: Callable[[], None]) -> None:
+        self.pending.append(task)
+
+    def set_url(self, url: str | None) -> None:
+        self.pending.append(partial(self.load, url))
+
+    def load(self, url: str | None) -> None:
+        self.loaded.append((url, {**vars(self.core.Settings)}))
+
+    def ready(self) -> None:
+        settings = SimpleNamespace(**dict.fromkeys(TOGA_TURNS_ON, True))
+        self.core = SimpleNamespace(Settings=settings)
+        for task in self.pending:
+            task()
 
 
 class FakeWebView:
     """Toga's web view: it keeps the scripts it is asked to run, in ``scripts``, and
     answers the window's query of the page's controls with ``controls``, or, for a
-    page that isn't R3Trace's, None."""
+    page that isn't R3Trace's, None. Its ``url`` is the page it loaded last, and a
+    page set there loads as it does in Toga's Windows web view, which is under it,
+    the Mac app's too: once WebView2 is ready. As Toga's, it is made loading none."""
 
     controls: tuple[tuple[float, ...], ...] | None = (SETTINGS, THEME)
 
     def __init__(self, *, url: str | None = None) -> None:
+        self._impl = FakeWebView2()
         self.url = url
         self.on_webview_load: Callable[..., Any] | None = None
         self.scripts: list[str] = []
+
+    @property
+    def url(self) -> str | None:
+        return self._impl.loaded[-1][0] if self._impl.loaded else None
+
+    @url.setter
+    def url(self, url: str | None) -> None:
+        self._impl.set_url(url)
 
     def evaluate_javascript(self, javascript: str) -> asyncio.Future[str | None]:
         self.scripts.append(javascript)
@@ -147,23 +244,40 @@ def fake_save_file_dialog(
 
 
 class FakeWindow:
-    """Toga's window. Its Save dialog answers with ``chooses``, as the user would,
-    unless it never ``answers``."""
+    """Toga's window, shown, or not yet with ``visible`` False, as an app's is until
+    Toga shows it. As Toga's, it takes no state while hidden, and won't hide while
+    minimized or in full screen. Its Save dialog answers with ``chooses``, as the
+    user would, unless it never ``answers``."""
 
     chooses: Path | None = None
     answers = True
 
-    def __init__(self) -> None:
+    def __init__(self, *, visible: bool = True) -> None:
         self.size = TOGA_WINDOW_SIZE
         self._impl = SimpleNamespace(native=FakeNSWindow())
-        self.state = WindowState.NORMAL
+        self.visible = visible
+        self._state = WindowState.NORMAL
         self.on_resize: Callable[..., Any] | None = None
-        self.hidden = False
         self.dialogs: list[tuple[str, str, threading.Thread]] = []
         self.opened = threading.Event()
 
+    @property
+    def state(self) -> WindowState:
+        return self._state
+
+    @state.setter
+    def state(self, state: WindowState) -> None:
+        if not self.visible:
+            raise RuntimeError("Window state of a hidden window cannot be changed.")
+        self._state = state
+
+    def show(self) -> None:
+        self.visible = True
+
     def hide(self) -> None:
-        self.hidden = True
+        if self.visible and self.state in TOGA_WONT_HIDE:
+            raise ValueError(f"A window in {self.state} state cannot be hidden.")
+        self.visible = False
 
     async def dialog(self, dialog: tuple[str, str, threading.Thread]) -> Path | None:
         self.dialogs.append(dialog)
@@ -171,6 +285,95 @@ class FakeWindow:
         if not self.answers:
             await asyncio.Event().wait()
         return self.chooses
+
+
+@dataclass
+class FakeTopWindow:
+    """One of Windows' top-level windows: its title, the program of the process it
+    belongs to, None for one Windows won't open, whether it is on screen, and
+    whether it is minimized."""
+
+    title: str
+    program: str | None
+    visible: bool = True
+    minimized: bool = False
+
+
+class FakeWin32:
+    """Windows' kernel32 and user32, as ctypes calls them, and its last error: the
+    names of the mutexes held, ``mutexes``; its top-level ``windows``, front to back,
+    each of a process of its own; and the one brought to the ``front``, if any. A
+    window's handle is its place in ``windows``, from 1; this process runs
+    ``program``, None if Windows won't open it either. As Windows', a title is matched
+    whatever its case, and a NULL handle comes back as ctypes gives one of a
+    ``restype`` of its own, None."""
+
+    def __init__(
+        self, *windows: FakeTopWindow, program: str | None = APP_PROGRAM
+    ) -> None:
+        self.mutexes: set[str] = set()
+        self.windows = windows
+        self.program = program
+        self.front: FakeTopWindow | None = None
+        self.last_error = 0
+
+    def WinDLL(self, name: str, **options: object) -> SimpleNamespace:
+        """The library ``name``, each function taking a ``restype``, as ctypes'."""
+        functions = {f: partial(getattr(self, f)) for f in WIN32_FUNCTIONS[name]}
+        return SimpleNamespace(**functions)
+
+    def get_last_error(self) -> int:
+        return self.last_error
+
+    def CreateMutexW(self, security: None, owned: bool, name: str) -> int:
+        self.last_error = ERROR_ALREADY_EXISTS if name in self.mutexes else 0
+        self.mutexes.add(name)
+        return 1
+
+    def _programs(self) -> dict[int, str | None]:
+        """Each process's program, by its id: this one's, then each window's."""
+        own = os.getpid()
+        of_windows = {own + at: w.program for at, w in enumerate(self.windows, 1)}
+        return {own: self.program, **of_windows}
+
+    def OpenProcess(self, access: int, inherits: bool, process_id: int) -> int | None:
+        return process_id if self._programs().get(process_id) else None
+
+    def QueryFullProcessImageNameW(
+        self, process: Any, flags: int, path: Any, length: Any
+    ) -> int:
+        path.value = self._programs()[process.value]
+        return 1
+
+    def CloseHandle(self, handle: Any) -> int:
+        return 1
+
+    def FindWindowExW(
+        self, parent: None, after: Any, kind: None, title: str
+    ) -> int | None:
+        for handle in range((after.value or 0) + 1, len(self.windows) + 1):
+            if self.windows[handle - 1].title.lower() == title.lower():
+                return handle
+        return None
+
+    def GetWindowThreadProcessId(self, handle: Any, process_id: Any) -> int:
+        process_id._obj.value = os.getpid() + handle.value
+        return 1
+
+    def IsWindowVisible(self, handle: Any) -> int:
+        return int(self.windows[handle.value - 1].visible)
+
+    def IsIconic(self, handle: Any) -> int:
+        return int(self.windows[handle.value - 1].minimized)
+
+    def ShowWindow(self, handle: Any, show: int) -> int:
+        if show == SW_RESTORE:
+            self.windows[handle.value - 1].minimized = False
+        return 1
+
+    def SetForegroundWindow(self, handle: Any) -> int:
+        self.front = self.windows[handle.value - 1]
+        return 1
 
 
 class FakeBackend:
@@ -182,20 +385,26 @@ class FakeBackend:
 
 
 class FakeApp:
-    """Toga's app, the running one as ``app``. Its main loop opens a window on
-    ``startup``'s web view, reads the page there as a user would, saves the key in
-    ``saving``, if any, as its settings would, and with ``saving_tab``, saves a tab
-    as its page would, and with ``running``, starts a run on that model and waits for
-    its call. Then it quits as the app menu's Quit does, which ``on_exit`` allows or
-    not, or with ``quits_mid_save``, once the tab's Save dialog is open; or with
+    """Toga's app, the running one as ``app``, on a main screen of ``screen``. Its
+    main loop makes ``startup``'s web view, shows its window, calls ``on_running``, if
+    any, and only then has the web view's backend ready, which loads its page, all as
+    Toga does. It reads the page there as a user would, saves the key in ``saving``,
+    if any, as its settings would, and with ``saving_tab``, saves a tab as its page
+    would, and with ``running``, starts a run on that model and waits for its call.
+    Then, its window first put in ``quits_in``, if any, as the user would, it quits
+    as the app menu's Quit does, which ``on_exit`` allows or not, or with
+    ``quits_mid_save``, once the tab's Save dialog is open; or with
     ``quits_from_dock``, as the Dock's Quit or a logout does, noting what that left
     done, ``ended``, by the time it returns, if it does. Its event loop runs while the
-    page is read, as Toga's does."""
+    page is read, as Toga's does. Once ``on_exit`` has answered, it notes what that
+    left done, ``quit_left``."""
 
     app: "FakeApp"
+    screen = ROOMY_SCREEN
     saving: dict[str, str] | None = None
     saving_tab = False
     running: FakeLLM | None = None
+    quits_in: WindowState | None = None
     quits_mid_save = False
     quits_from_dock = False
     exits: list[int]
@@ -206,14 +415,19 @@ class FakeApp:
         formal_name: str,
         app_id: str,
         app_name: str,
+        author: str | None,
         startup: Callable[..., FakeWebView],
+        on_running: Callable[..., None] | None,
         on_exit: Callable[..., bool],
     ) -> None:
         self.named = (formal_name, app_id, app_name)
+        self.author = author
         self.startup = startup
+        self.on_running = on_running
         self.on_exit = on_exit
-        self.main_window = FakeWindow()
+        self.main_window = FakeWindow(visible=False)
         self.windows = [self.main_window]
+        self.screens = [SimpleNamespace(size=Size(*self.screen))]
         self.commands = FakeCommands()
         self._impl = FakeBackend()
         type(self).app = self
@@ -225,6 +439,10 @@ class FakeApp:
         self.loop = asyncio.get_running_loop()
         self.main_thread = threading.current_thread()
         self.webview = self.startup(self)
+        self.main_window.show()
+        if self.on_running is not None:
+            self.on_running(self)
+        self.webview._impl.ready()
         assert self.webview.url is not None, "the window loaded no page"
         self.url = self.webview.url
         reading = asyncio.create_task(asyncio.to_thread(self.read_page))
@@ -232,13 +450,17 @@ class FakeApp:
             await asyncio.to_thread(self.main_window.opened.wait, TIMEOUT_SECONDS)
         else:
             await reading
+        if self.quits_in is not None:
+            self.main_window.state = self.quits_in
         self.quit_at = time.monotonic()
         if self.quits_from_dock:
             self._impl.cocoa_applicationShouldTerminate(self)
-            hidden = all(shown.hidden for shown in self.windows)
+            hidden = not any(shown.visible for shown in self.windows)
             self.ended = (hidden, refuses(self.url), [*self.exits])
         else:
             self.quits = self.on_exit(self)
+            hidden = not any(shown.visible for shown in self.windows)
+            self.quit_left = (hidden, refuses(self.url), [*self.exits])
         await reading
 
     def read_page(self) -> None:
@@ -267,6 +489,19 @@ class FakeApp:
 @pytest.fixture
 def opened(monkeypatch: pytest.MonkeyPatch, objc: FakeObjC) -> list[FakeApp]:
     """The apps the window opens, in a Mac app without Sparkle."""
+    monkeypatch.setattr(window, "WINDOWS", False)
+    return opening(monkeypatch)
+
+
+@pytest.fixture
+def opened_on_windows(monkeypatch: pytest.MonkeyPatch) -> list[FakeApp]:
+    """The apps the window opens, in the Windows app."""
+    monkeypatch.setattr(window, "WINDOWS", True)
+    return opening(monkeypatch)
+
+
+def opening(monkeypatch: pytest.MonkeyPatch) -> list[FakeApp]:
+    """Has the window open fake Toga apps, each kept, as it opens, in the list."""
     apps: list[FakeApp] = []
 
     class OpenedApp(FakeApp):
@@ -295,6 +530,14 @@ def exits(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[int]]:
 
 
 @pytest.fixture(autouse=True)
+def own_instance(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A name of the test's own for the mutex a launch on Windows holds, never the
+    Windows app's: this process holds each it takes until it ends."""
+    mutex = f"Local\\r3trace-test-{secrets.token_hex(8)}"
+    monkeypatch.setattr(window, "INSTANCE_MUTEX", mutex)
+
+
+@pytest.fixture(autouse=True)
 def own_port(monkeypatch: pytest.MonkeyPatch) -> int:
     """The window's port, one free when the test starts, never the Mac app's own."""
     with listen(0) as probe:
@@ -314,6 +557,18 @@ def refuses(url: str) -> bool:
 def launch_of(app: FakeApp) -> dict[str, list[str]]:
     """What the window opens its page with, in its URL's fragment."""
     return parse_qs(urlsplit(app.url).fragment)
+
+
+def on_win32(
+    system: FakeWin32, monkeypatch: pytest.MonkeyPatch, call: Callable[[], Any]
+) -> Any:
+    """What ``call`` answers on a Windows whose libraries are ``system``'s, the
+    platform Windows' only for the call."""
+    with monkeypatch.context() as patched:
+        patched.setattr(sys, "platform", "win32")
+        patched.setattr(ctypes, "WinDLL", system.WinDLL, raising=False)
+        patched.setattr(ctypes, "get_last_error", system.get_last_error, raising=False)
+        return call()
 
 
 def test_the_window_opens_the_page_this_launch_serves_with_its_token(
@@ -399,10 +654,40 @@ def test_the_window_opens_whatever_stops_the_apps_updates(
     assert "NameError: ObjC Class 'NSBundle' couldn't be found." in logged
 
 
-def test_the_window_opens_at_its_size(opened: list[FakeApp]):
+def test_the_mac_app_starts_its_updates_before_it_makes_its_web_view(
+    opened: list[FakeApp], objc: FakeObjC, monkeypatch: pytest.MonkeyPatch
+):
+    (objc.frameworks / updates.SPARKLE).mkdir(parents=True)
+    updating_by_then: list[bool] = []
+
+    class WebViewMade(FakeWebView):
+        def __init__(self) -> None:
+            super().__init__()
+            (app,) = opened
+            updating_by_then.append(updates.CHECK_FOR_UPDATES in app.commands)
+
+    monkeypatch.setattr(toga, "WebView", WebViewMade)
+    window.main()
+    assert updating_by_then == [True]
+
+
+def test_the_mac_app_leaves_toga_its_author_and_nothing_to_run_once_shown(
+    opened: list[FakeApp],
+):
+    window.main()
+    (app,) = opened
+    assert (app.author, app.on_running) == (None, None)
+
+
+@pytest.mark.parametrize("screen", [ROOMY_SCREEN, SMALL_SCREEN], ids=["roomy", "small"])
+def test_the_window_opens_at_its_size_on_any_screen(
+    opened: list[FakeApp], monkeypatch: pytest.MonkeyPatch, screen: tuple[int, int]
+):
+    monkeypatch.setattr(FakeApp, "screen", screen)
     window.main()
     (app,) = opened
     assert [shown.size for shown in app.windows] == [window.WINDOW_SIZE]
+    assert [shown.state for shown in app.windows] == [WindowState.NORMAL]
 
 
 def test_the_window_hides_its_title_bar_and_opens_its_page_saying_so(
@@ -699,7 +984,7 @@ def test_quitting_hides_the_window_then_stops_the_server_and_ends_the_process(
     window.main()
     (app,) = opened
     assert app.quits
-    assert all(shown.hidden for shown in app.windows)
+    assert not any(shown.visible for shown in app.windows)
     assert refuses(app.url)
     assert exits == [0]
 
@@ -712,6 +997,63 @@ def test_a_dock_quit_or_a_logout_hides_the_window_and_stops_the_server_before_it
     (app,) = opened
     hidden, stopped, exited = app.ended
     assert (hidden, stopped, exited) == (True, True, [0])
+
+
+UNHIDEABLE = pytest.mark.parametrize(
+    "state",
+    [WindowState.MINIMIZED, WindowState.FULLSCREEN],
+    ids=["minimized", "full screen"],
+)
+
+
+@UNHIDEABLE
+def test_quitting_with_a_window_toga_wont_hide_leaves_it_and_still_stops_and_ends(
+    opened: list[FakeApp],
+    exits: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+    state: WindowState,
+):
+    monkeypatch.setattr(FakeApp, "quits_in", state)
+    window.main()
+    (app,) = opened
+    assert (app.quits, app.main_window.visible) == (True, True)
+    assert refuses(app.url)
+    assert exits == [0]
+
+
+@UNHIDEABLE
+@pytest.mark.parametrize(
+    ("system", "from_dock"),
+    [("opened", True), ("opened_on_windows", False)],
+    ids=["a Dock Quit", "a close on Windows"],
+)
+def test_a_window_toga_wont_hide_is_left_and_the_server_still_stops_before_the_end(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    system: str,
+    from_dock: bool,
+    state: WindowState,
+):
+    apps: list[FakeApp] = request.getfixturevalue(system)
+    monkeypatch.setattr(FakeApp, "quits_in", state)
+    monkeypatch.setattr(FakeApp, "quits_from_dock", from_dock)
+    window.main()
+    (app,) = apps
+    hidden, stopped, exited = app.ended if from_dock else app.quit_left
+    assert (hidden, stopped, exited) == (False, True, [0])
+
+
+def test_what_else_stops_a_window_hiding_is_raised_and_the_server_still_stops(
+    opened: list[FakeApp], monkeypatch: pytest.MonkeyPatch
+):
+    def fail(shown: FakeWindow) -> None:
+        raise RuntimeError("the window's backend couldn't hide it")
+
+    monkeypatch.setattr(FakeWindow, "hide", fail)
+    with pytest.raises(RuntimeError, match="couldn't hide it"):
+        window.main()
+    (app,) = opened
+    assert refuses(app.url)
 
 
 def test_quitting_with_a_model_call_in_flight_ends_the_process_without_waiting_for_it(
@@ -765,3 +1107,188 @@ def test_the_server_stops_when_toga_cannot_start(monkeypatch: pytest.MonkeyPatch
     with pytest.raises(RuntimeError):
         window.main()
     assert [thread for thread in threading.enumerate() if thread not in before] == []
+
+
+def test_on_windows_the_window_opens_its_page_with_its_title_bar_and_save_dialog(
+    opened_on_windows: list[FakeApp], capsys: pytest.CaptureFixture[str]
+):
+    window.main()
+    (app,) = opened_on_windows
+    assert (app.page.status_code, app.keys.status_code) == (200, 200)
+    assert launch_of(app).keys() == {"token", "save"}
+    assert launch_of(app)["save"] == ["dialog"]
+    # The Mac's steps would fail here, and the window's log say so.
+    logged = capsys.readouterr().err
+    assert updates.NO_UPDATES not in logged
+    assert "title bar" not in logged
+
+
+@pytest.mark.parametrize(
+    ("screen", "state"),
+    [
+        (ROOMY_SCREEN, WindowState.NORMAL),
+        (SMALL_SCREEN, WindowState.MAXIMIZED),
+        (TIGHT_SCREEN, WindowState.MAXIMIZED),
+        (NARROW_SCREEN, WindowState.MAXIMIZED),
+        ((SNUG_WIDTH, SNUG_HEIGHT), WindowState.NORMAL),
+        ((SNUG_WIDTH - 1, SNUG_HEIGHT), WindowState.MAXIMIZED),
+        ((SNUG_WIDTH, SNUG_HEIGHT - 1), WindowState.MAXIMIZED),
+    ],
+    ids=[
+        "roomy",
+        "small",
+        "tight",
+        "narrow",
+        "snug",
+        "a pixel narrow",
+        "a pixel short",
+    ],
+)
+def test_on_windows_the_window_opens_maximized_on_a_screen_too_small_for_its_size(
+    opened_on_windows: list[FakeApp],
+    monkeypatch: pytest.MonkeyPatch,
+    screen: tuple[int, int],
+    state: WindowState,
+):
+    monkeypatch.setattr(FakeApp, "screen", screen)
+    window.main()
+    (app,) = opened_on_windows
+    assert [shown.size for shown in app.windows] == [window.WINDOW_SIZE]
+    assert [shown.state for shown in app.windows] == [state]
+
+
+def test_on_windows_the_page_loads_in_a_web_view_with_its_menu_and_no_browser_controls(
+    opened_on_windows: list[FakeApp],
+):
+    window.main()
+    (app,) = opened_on_windows
+    page, settings = app.webview._impl.loaded[-1]
+    assert page == app.url
+    assert settings == {
+        "AreDevToolsEnabled": False,
+        "AreDefaultContextMenusEnabled": True,
+        "AreBrowserAcceleratorKeysEnabled": False,
+        "IsStatusBarEnabled": False,
+    }
+
+
+@pytest.mark.parametrize("moved", ["run_after_initialization", "native"])
+def test_on_windows_the_page_loads_whatever_stops_the_browser_controls_turning_off(
+    opened_on_windows: list[FakeApp],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    moved: str,
+):
+    # A Toga whose Windows web view is without it, as if it had moved.
+    monkeypatch.delattr(FakeWebView2, moved)
+    window.main()
+    (app,) = opened_on_windows
+    assert (app.page.status_code, app.keys.status_code) == (200, 200)
+    logged = capsys.readouterr().err
+    assert window.BROWSER_CONTROLS_STAY in logged
+    assert f"AttributeError: 'FakeWebView2' object has no attribute '{moved}'" in logged
+
+
+def test_on_windows_toga_keeps_the_pages_settings_under_the_projects_author(
+    opened_on_windows: list[FakeApp],
+):
+    config = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
+    [author] = config["project"]["authors"]
+    window.main()
+    (app,) = opened_on_windows
+    assert app.author == window.AUTHOR == author["name"]
+
+
+def test_on_windows_closing_the_window_hides_it_and_stops_the_server_as_it_ends(
+    opened_on_windows: list[FakeApp],
+):
+    window.main()
+    (app,) = opened_on_windows
+    hidden, stopped, exited = app.quit_left
+    assert (hidden, stopped, exited) == (True, True, [0])
+
+
+def test_on_windows_the_macs_quit_hook_is_never_set_on_togas_backend(
+    opened_on_windows: list[FakeApp],
+):
+    window.main()
+    (app,) = opened_on_windows
+    assert vars(app._impl) == {}
+
+
+def test_on_windows_the_first_launch_takes_the_apps_name_and_a_later_one_finds_it_taken(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    system = FakeWin32()
+    launches = [on_win32(system, monkeypatch, window.open_already) for _ in range(2)]
+    assert launches == [False, True]
+    assert system.mutexes == {window.INSTANCE_MUTEX}
+
+
+@pytest.mark.parametrize(
+    "spelled", [APP_PROGRAM, APP_PROGRAM.upper()], ids=["alike", "in another case"]
+)
+def test_on_windows_a_second_launch_restores_the_apps_window_and_no_other_of_its_title(
+    opened_on_windows: list[FakeApp],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    spelled: str,
+):
+    # In front, File Explorer on the folder the app is installed in.
+    folder = FakeTopWindow(window.FORMAL_NAME, FILE_EXPLORER, minimized=True)
+    first = FakeTopWindow(window.FORMAL_NAME, spelled, minimized=True)
+    system = FakeWin32(folder, first)
+    system.mutexes.add(window.INSTANCE_MUTEX)
+    monkeypatch.setenv("R3TRACE_LOG_LEVEL", "INFO")
+    on_win32(system, monkeypatch, window.main)
+    assert opened_on_windows == []
+    assert (first.minimized, folder.minimized, system.front) == (False, True, first)
+    brought = (
+        f"{window.FORMAL_NAME} is open already: its window is brought to the front."
+    )
+    assert brought in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        FakeTopWindow(window.FORMAL_NAME, FILE_EXPLORER, minimized=True),
+        FakeTopWindow(window.FORMAL_NAME, APP_PROGRAM, visible=False, minimized=True),
+        FakeTopWindow(window.FORMAL_NAME, None, minimized=True),
+        FakeTopWindow(window.SAVE_DIALOG_TITLE, APP_PROGRAM, minimized=True),
+    ],
+    ids=["another program's", "hidden to quit", "an ended program's", "its dialog"],
+)
+def test_on_windows_a_second_launch_that_finds_no_window_of_the_apps_ends_and_says_so(
+    opened_on_windows: list[FakeApp],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    other: FakeTopWindow,
+):
+    system = FakeWin32(other)
+    system.mutexes.add(window.INSTANCE_MUTEX)
+    monkeypatch.setenv("R3TRACE_LOG_LEVEL", "INFO")
+    on_win32(system, monkeypatch, window.main)
+    assert opened_on_windows == []
+    assert (other.minimized, system.front) == (True, None)
+    assert NOTHING_TO_SHOW in capsys.readouterr().err
+
+
+def test_on_windows_a_launch_that_cant_name_its_own_program_takes_no_window_for_the_apps(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    unnamed = FakeTopWindow(window.FORMAL_NAME, None, minimized=True)
+    system = FakeWin32(unnamed, program=None)
+    assert not on_win32(system, monkeypatch, window.bring_to_front)
+    assert (unnamed.minimized, system.front) == (True, None)
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="the mutex a launch holds is Windows'"
+)
+def test_on_windows_a_second_launch_finds_the_first_and_opens_nothing(
+    opened_on_windows: list[FakeApp],
+):
+    window.main()
+    window.main()
+    assert len(opened_on_windows) == 1

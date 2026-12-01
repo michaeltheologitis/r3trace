@@ -1,29 +1,45 @@
-"""The app's page in a window of its own: the Mac app, which Briefcase starts as
-``python -m r3trace``.
+"""The app's page in a window of its own: the Mac app and the Windows app, which
+Briefcase starts as ``python -m r3trace``.
 
 It serves the app as ``r3trace app`` does, with a new token, but on ``PORT`` at every
 launch, so that the page keeps its settings, which it stores by its origin, port and
 all; when ``PORT`` can't be had, as when another program has it, on a free port, which
 the log then names. The window opens on the port its server holds, so such a program
 can't pose as R3Trace's server: it costs that launch the settings stored on ``PORT``.
-Its keys are under its own service in the Keychain, ``MAC_APP_KEY_SERVICE``, and it
-shows the page in a Toga window of ``WINDOW_SIZE``. Closing the window, Quit in the
-app's menu or in the Dock, or logging out hides it, then stops the server as
-``serve``'s stop does, for up to ``QUIT_SECONDS``, and ends the process: a model call
-still in flight is cut off, and its run folder left without ``run_failed``. If Toga
-can't start the app, the server stops before the error goes on. Its web view has no
-downloads, so a tab is saved through a Save dialog on the window. Its title bar is
-hidden, all but its traffic lights, which sit in the page's top row
-(``hide_title_bar``). It updates itself through Sparkle (:mod:`r3trace.app.updates`),
-and opens without updates whatever stops them. Toga is the Mac app's own: neither
-r3trace nor its ``app`` extra installs it.
+Its keys are under its own service in the Keychain, or Windows' Credential Manager,
+``MAC_APP_KEY_SERVICE``, and it shows the page in a Toga window of ``WINDOW_SIZE``.
+Closing the window, Quit in the app's menu or in the Dock, or logging out hides it,
+unless it is minimized or in full screen, which Toga won't hide, then stops the
+server as ``serve``'s stop does, for up to ``QUIT_SECONDS``, and ends the process: a
+model call still in flight is cut off, and its run folder left without
+``run_failed``. If Toga can't start the app, the server stops before the error goes
+on. A tab is saved through a Save dialog on the window: the Mac's web view has no
+downloads, and the Windows app saves as the Mac app does. Toga is the apps' own:
+neither r3trace nor its ``app`` extra installs it.
+
+On the Mac the window's title bar is hidden, all but its traffic lights, which sit in
+the page's top row (``hide_title_bar``), and the app updates itself through Sparkle
+(:mod:`r3trace.app.updates`), opening without updates whatever stops them.
+
+On Windows (``WINDOWS``) the window keeps its title bar and has no updates. On a
+screen too small for it, it opens maximized (``fit_screen``). A second launch, which
+Windows makes where macOS shows the first, ends at once (``open_already``), having
+restored the first's window, if minimized, and brought it to the front
+(``bring_to_front``); while a first is quitting, its window hidden, such a launch
+shows nothing. Toga's web view, WebView2, has DevTools, the status bar and a
+browser's own keys turned off, and keeps its right-click menu, as the Mac's does
+(``without_browser_controls``). Closing the window or logging off ends the app as
+quitting does on the Mac, without WinForms' own teardown.
 """
 
 # No `from __future__ import annotations`: rubicon needs hitTest_'s real annotations.
 import asyncio
 import json
+import ntpath
 import os
+import sys
 from concurrent.futures import CancelledError, Future
+from contextlib import suppress
 from functools import cache, partial
 from pathlib import Path
 from typing import Any, NoReturn, cast
@@ -40,7 +56,23 @@ from r3trace.logging_setup import configure_logging, get_logger
 # name the app shows, and, as its id, its bundle id, MAC_APP_KEY_SERVICE.
 APP_NAME = "r3trace"
 FORMAL_NAME = "R3Trace"
+WINDOWS = sys.platform == "win32"
+# Where Windows keeps the app's files, WebView2's profile with the page's settings among
+# them: %LOCALAPPDATA%\<AUTHOR>\R3Trace. Toga would read it from whichever "r3trace"
+# distribution comes first, and pip's has none; a new one would lose the settings.
+AUTHOR = "Michael Theologitis"
+# A name the running app holds, in the user's session, so that a second launch finds it.
+INSTANCE_MUTEX = "Local\\io.github.michaeltheologitis.r3trace"
+# Windows' ERROR_ALREADY_EXISTS, SW_RESTORE and PROCESS_QUERY_LIMITED_INFORMATION.
+ALREADY_EXISTS = 183
+RESTORE = 9
+QUERY_LIMITED_INFORMATION = 0x1000
+# Windows' longest path with its closing NUL, in characters.
+LONGEST_PATH = 32768
 WINDOW_SIZE = (1280, 820)
+# About what Windows takes of a screen's height besides a window's size, in CSS pixels:
+# its title bar and frame, some 40, and the taskbar, 48.
+TITLE_BAR_AND_TASKBAR = 90
 # Below macOS's ephemeral ports, 49152 and up; a new one would lose the page's settings.
 PORT = 47313
 SAVE_DIALOG_TITLE = "Save this tab"
@@ -69,6 +101,9 @@ FULL_SCREEN = "full-screen"
 CONTROLS_QUERY = (
     "typeof r3traceTitleBarControls === 'function' ? r3traceTitleBarControls() : 'null'"
 )
+BROWSER_CONTROLS_STAY = (
+    "The web view keeps its browser's controls: turning them off failed."
+)
 
 logger = get_logger("app")
 
@@ -76,8 +111,8 @@ logger = get_logger("app")
 def choose_save_path(open_dialogs: set[Future[Path | None]], name: str) -> Path | None:
     """Where the user saves the file ``name`` suggests, in a Save dialog on the app's
     window, or ``None`` if they cancel, or the app quits first, which cancels each of
-    ``open_dialogs``. The server asks off the app's main thread, and waits for the
-    dialog there."""
+    ``open_dialogs``. The server asks on one of its own threads, and waits there for
+    the dialog, which opens on the thread of the app's loop."""
     # Toga types both as maybe missing: both are there once the page can save.
     app = cast("toga.App", toga.App.app)
     window = cast("toga.Window", app.main_window)
@@ -92,7 +127,8 @@ def choose_save_path(open_dialogs: set[Future[Path | None]], name: str) -> Path 
 
 
 async def _save_dialog(window: toga.Window, name: str) -> Path | None:
-    # Made here, on the main thread, where AppKit makes its panels.
+    # Made here, on the thread of the app's loop: the Mac's main thread, where AppKit
+    # makes its panels, and on Windows the thread Toga starts for WinForms.
     return await window.dialog(toga.SaveFileDialog(SAVE_DIALOG_TITLE, name))
 
 
@@ -236,10 +272,154 @@ def _double_click(native: Any, action: Any) -> None:
         native.performZoom(None)
 
 
+def open_already() -> bool:
+    """Whether another copy of the app is open, on Windows, which starts a second copy
+    of an app where macOS shows the first: the first to ask takes ``INSTANCE_MUTEX``,
+    and holds it until it ends."""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    # Held until the process ends, never closed.
+    kernel32.CreateMutexW(None, False, INSTANCE_MUTEX)
+    return ctypes.get_last_error() == ALREADY_EXISTS
+
+
+def bring_to_front() -> bool:
+    """Bring the window of the copy of the app that is open already to the front, on
+    Windows, restoring it if it is minimized; whether it has one. Its window is titled
+    with the app's name, is this program's, and is not hidden, minimized or not:
+    another program's of that title, as File Explorer's on a folder named so, is left
+    alone, and so is one the app has hidden to quit."""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32")
+    user32.FindWindowExW.restype = wintypes.HWND
+    own = _program(os.getpid())
+    shown = wintypes.HWND()
+    while True:
+        # The next top-level window of that title, front to back.
+        shown = wintypes.HWND(user32.FindWindowExW(None, shown, None, FORMAL_NAME))
+        if not shown:
+            return False
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(shown, ctypes.byref(owner))
+        if user32.IsWindowVisible(shown) and own and _program(owner.value) == own:
+            break
+    if user32.IsIconic(shown):
+        user32.ShowWindow(shown, RESTORE)
+    user32.SetForegroundWindow(shown)
+    return True
+
+
+def _program(process_id: int) -> str | None:
+    """The path of the program the Windows process ``process_id`` runs, its case
+    folded, since Windows reads a path the same in any case, or None for a process
+    Windows won't open to ask, as one that has ended."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    process = wintypes.HANDLE(
+        kernel32.OpenProcess(QUERY_LIMITED_INFORMATION, False, process_id)
+    )
+    if not process:
+        return None
+    path = ctypes.create_unicode_buffer(LONGEST_PATH)
+    length = wintypes.DWORD(LONGEST_PATH)
+    named = kernel32.QueryFullProcessImageNameW(process, 0, path, ctypes.byref(length))
+    kernel32.CloseHandle(process)
+    # ntpath by name, which os.path is on Windows: its rule where Windows is faked too.
+    return ntpath.normcase(path.value) if named else None
+
+
+def fit_screen(app: toga.App, **kwargs: Any) -> None:
+    """Maximize ``app``'s windows where the main screen is too small for one of
+    ``WINDOW_SIZE`` under its title bar and over the taskbar, as a laptop's of 1366 by
+    768 is: there the window's bottom, where the question box is, would be under the
+    taskbar. The Windows app runs this once its window is shown: Toga sets no state on
+    a hidden one."""
+    screen = app.screens[0].size
+    width, height = WINDOW_SIZE
+    if screen.width >= width and screen.height >= height + TITLE_BAR_AND_TASKBAR:
+        return
+    for window in app.windows:
+        window.state = WindowState.MAXIMIZED
+
+
+def hide_windows(app: toga.App) -> None:
+    """Hide ``app``'s windows, but one that is minimized or in full screen, which Toga
+    refuses to hide and which stays as it is."""
+    for window in app.windows:
+        with suppress(ValueError):
+            window.hide()
+
+
+def without_browser_controls(webview: toga.WebView) -> None:
+    """Turn off what Toga leaves on in ``webview``'s WebView2, on Windows: DevTools,
+    the status bar, and the keys of a browser's own, such as F5 and Ctrl+R to reload,
+    F12, Ctrl+P and Ctrl+F; those that edit text, such as Ctrl+C, stay, and so does the
+    right-click menu, as in the Mac's web view. Toga runs this for ``windows_window``
+    once it has made WebView2, before it loads the page: what stops it is logged,
+    never raised into Toga, which would then load no page."""
+    try:
+        settings = webview._impl.native.CoreWebView2.Settings
+        settings.AreDevToolsEnabled = False
+        settings.AreBrowserAcceleratorKeysEnabled = False
+        settings.IsStatusBarEnabled = False
+    except Exception:
+        logger.exception(BROWSER_CONTROLS_STAY)
+
+
+def mac_window(app: toga.App) -> tuple[toga.WebView, list[str]]:
+    """Start ``app``'s updates, then make its page's web view and hide its window's
+    title bar over it: the web view, and the flags that tell the page so. The window
+    opens whatever stops the updates or the hiding."""
+    try:
+        updates.start(app)
+    except Exception:
+        logger.exception("Sparkle's updater failed: %s.", updates.NO_UPDATES)
+    webview = toga.WebView()
+    try:
+        hide_title_bar(cast("toga.Window", app.main_window), webview)
+    except Exception:
+        logger.exception("The window keeps its title bar: hiding it failed.")
+        return webview, []
+    return webview, [TITLE_BAR_HIDDEN]
+
+
+def windows_window() -> tuple[toga.WebView, list[str]]:
+    """Make the Windows app's page's web view, its browser's controls to go once Toga
+    has made WebView2 (``without_browser_controls``): the web view, and the flags that
+    tell the page so, none. The window opens whatever stops that."""
+    webview = toga.WebView()
+    settle = partial(without_browser_controls, webview)
+    try:
+        # Toga 0.5.7's, which uv.lock pins: a newer Toga may move it.
+        webview._impl.run_after_initialization(settle)
+    except Exception:
+        logger.exception(BROWSER_CONTROLS_STAY)
+    return webview, []
+
+
 def main() -> None:
     """Serve the app and show its page in a window until the app quits, then end the
-    process."""
+    process. On Windows, a launch that finds the app open already only shows that
+    one's window, and returns."""
     configure_logging()
+    if WINDOWS and open_already():
+        outcome = "its window is brought to the front"
+        if not bring_to_front():
+            outcome = "it has no window to bring to the front"
+        logger.info("%s is open already: %s.", FORMAL_NAME, outcome)
+        return
     open_dialogs: set[Future[Path | None]] = set()
     choose = partial(choose_save_path, open_dialogs)
     serving = partial(
@@ -257,32 +437,21 @@ def main() -> None:
     def page(app: toga.App, **kwargs: Any) -> toga.Widget:
         for window in app.windows:
             window.size = WINDOW_SIZE
-        # Updates are optional: whatever stops them, the window still opens.
-        try:
-            updates.start(app)
-        except Exception:
-            logger.exception("Sparkle's updater failed: %s.", updates.NO_UPDATES)
-        webview = toga.WebView()
-        flags = [SAVE_DIALOG]
-        try:
-            hide_title_bar(cast("toga.Window", app.main_window), webview)
-            flags.append(TITLE_BAR_HIDDEN)
-        except Exception:
-            logger.exception("The window keeps its title bar: hiding it failed.")
-        webview.url = "&".join([url, *flags])
+        webview, flags = windows_window() if WINDOWS else mac_window(app)
+        webview.url = "&".join([url, SAVE_DIALOG, *flags])
         return webview
 
     def hide(app: toga.App, **kwargs: Any) -> bool:
         # At once: the stop takes up to QUIT_SECONDS.
-        for window in app.windows:
-            window.hide()
+        hide_windows(app)
         # Its save would wait for the dialog forever, and the server's stop for the save.
         for dialog in [*open_dialogs]:
             dialog.cancel()
         return True
 
-    def end(app: toga.App, sender: Any) -> NoReturn:
+    def end(app: toga.App, *args: Any, **kwargs: Any) -> NoReturn:
         # AppKit asks on a Dock Quit or a logout; Toga lets it end the app unstopped.
+        # On Windows, closing the window asks: WinForms' teardown once hung past 20 s.
         hide(app)
         stop()
         os._exit(0)
@@ -292,11 +461,14 @@ def main() -> None:
             formal_name=FORMAL_NAME,
             app_id=MAC_APP_KEY_SERVICE,
             app_name=APP_NAME,
+            author=AUTHOR if WINDOWS else None,
             startup=page,
-            on_exit=hide,
+            on_running=fit_screen if WINDOWS else None,
+            on_exit=end if WINDOWS else hide,
         )
-        # Toga 0.5.7's private hook, which uv.lock pins: a newer Toga may move it.
-        app._impl.cocoa_applicationShouldTerminate = partial(end, app)
+        if not WINDOWS:
+            # Toga 0.5.7's private hook, which uv.lock pins: a newer Toga may move it.
+            app._impl.cocoa_applicationShouldTerminate = partial(end, app)
         app.main_loop()
     finally:
         stop()
