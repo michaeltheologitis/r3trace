@@ -64,8 +64,8 @@ app = [
 # .venv as the kernel and go. `pip` is here because editors shell out to it when they
 # offer to fix a kernel themselves, and a uv-made venv has none. The rest are the
 # checks and the test runner, the same ones CI runs, the app extra, for its tests, and
-# Toga's core, for the Mac app's window (r3trace.app.window), whose Mac backend only the
-# Mac app bundles.
+# Toga's core, for the desktop apps' window (r3trace.app.window), whose backends only the
+# apps bundle.
 [dependency-groups]
 dev = [
     "r3trace[app]",
@@ -84,8 +84,10 @@ dev = [
 # Toga's Mac backend, which the Mac app bundles and nothing installs here: it is in the
 # group only so that uv.lock pins it, and its dependencies, for the app's build.
 mac-app = ["toga-cocoa>=0.5.7,<0.6; sys_platform == 'darwin'"]
-# [build-system]'s backend, locked so that the Mac app's build of this project uses
-# uv.lock's version and files. If the two ranges part, that build fails in pip.
+# Toga's Windows backend, which the Windows app bundles, in the group for the same reason.
+windows-app = ["toga-winforms>=0.5.7,<0.6; sys_platform == 'win32'"]
+# [build-system]'s backend, locked so that the desktop apps' builds of this project use
+# uv.lock's version and files. If the two ranges part, those builds fail in pip.
 build-backend = ["uv_build>=0.9.17,<0.10.0"]
 
 [project.scripts]
@@ -110,7 +112,7 @@ bundle = "io.github.michaeltheologitis"
 
 [tool.briefcase.app.r3trace]
 formal_name = "R3Trace"
-# Briefcase adds the platform's extension: icons/r3trace.icns on macOS.
+# Briefcase adds the platform's extension: icons/r3trace.icns on macOS, .ico on Windows.
 icon = "icons/r3trace"
 # Briefcase needs the app's package among its sources. The project is installed as a
 # requirement too, for its app extra's packages and for its metadata, which
@@ -118,7 +120,8 @@ icon = "icons/r3trace"
 # directory is exempt from.
 sources = ["src/r3trace"]
 requires = [".[app]"]
-# Only the wheels that mac-app.yml downloads to build/wheels, by uv.lock's hashes.
+# Only the wheels that mac-app.yml or windows-app.yml downloads to build/wheels, by
+# uv.lock's hashes.
 requirement_installer_args = ["--no-index", "--find-links", "./build/wheels"]
 
 [tool.briefcase.app.r3trace.macOS]
@@ -136,6 +139,21 @@ info.SUFeedURL = "https://github.com/michaeltheologitis/r3trace/releases/latest/
 info.SUPublicEDKey = "Y0OgZCH+tOMwSpNxMk+mbWL9//i+DHpsvDREzuwaHUU="
 info.SUVerifyUpdateBeforeExtraction = true
 info.SURequireSignedFeed = true
+
+# The Windows app, which .github/workflows/windows-app.yml builds as an .msi.
+[tool.briefcase.app.r3trace.windows]
+# At the version the windows-app group locks.
+requires = ["toga-winforms"]
+# Windows knows the installed app by it, to replace it with the next version's .msi, so
+# it must never change: Briefcase's default for io.github.michaeltheologitis.r3trace,
+# pinned so that no rename moves it.
+guid = "2cbb7565-fbc8-53b0-87ed-2ae36d28f75d"
+# For the user alone, under %LOCALAPPDATA%\Programs: no administrator's approval.
+system_installer = false
+# Out of Briefcase's bundle, build/r3trace/windows/app, which the path is relative to:
+# the launchers pip writes for the packages' console scripts (uvicorn.exe,
+# litellm.exe, ...). Each starts the build machine's Python, so none runs once installed.
+cleanup_paths = ["src/app_packages/bin"]
 
 [tool.ruff]
 extend-exclude = ["src/r3trace/runtime/python_executor.py"]
