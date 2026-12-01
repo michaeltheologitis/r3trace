@@ -93,10 +93,12 @@ from r3trace.app.server import (
     serve,
 )
 from r3trace.documents import _EXTRACTORS, TEXT_SUFFIXES, _PdfNoText, read_documents
-from r3trace.masking import MASK
+from r3trace.masking import MASK, one_line
 from r3trace.runs import run_lock
 from r3trace.settings import CONFIGS_DIR
 from r3trace.stages.reasoning import CODING_AGENT_OFF
+from r3trace.stages.structuring.declared import NO_MODULE_ASSIGNMENTS
+from r3trace.stages.structuring.parsing import DECLARATIONS_ONLY, SchemaError
 from tests.documents import (
     CERTIFICATE_ENCRYPTION,
     CORRUPT_DOCX,
@@ -3681,6 +3683,33 @@ def test_a_public_run_that_needs_the_coding_agent_is_not_continued(
         409,
         {"error": UNCONTINUED["needs_code"]},
     )
+
+
+@pytest.mark.enable_socket
+@pytest.mark.allow_hosts(["127.0.0.1"])
+def test_a_public_run_whose_schemas_do_more_than_declare_fails_plainly_in_schema(
+    llm: FakeLLM, logs_dir: Path, no_interpreter: None
+):
+    llm.answers(schema="<schema>\nLIMIT = 10**10**7\n</schema>")
+    url, stop = serve(logs_dir=logs_dir, completion=llm, public=True)
+    try:
+        with httpx2.Client(
+            base_url=url, timeout=GATE_TIMEOUT_SECONDS, trust_env=False
+        ) as http:
+            http.headers.update(new_session(http))
+            run_id = http.post("/api/runs", json=run_body()).json()["run_id"]
+            last = events_in(http.get(f"/api/runs/{run_id}/events").text)[-1]
+    finally:
+        stop()
+    assert (last["type"], last["stage"]) == ("run_failed", "schema")
+    exhausted = SchemaError(
+        f"propose_schema exhausted {settings.SCHEMA_MAX_ATTEMPTS} attempts. "
+        f"Last validator error: {DECLARATIONS_ONLY}line 1: {NO_MODULE_ASSIGNMENTS}"
+    )
+    assert last["error"] == one_line(exhausted)
+    assert "needs_code" not in last
+    schema = [request for request in llm.requests if stage_of(request) == "schema"]
+    assert len(schema) == settings.SCHEMA_MAX_ATTEMPTS
 
 
 def test_a_public_server_reads_no_stored_key_and_logs_no_request(

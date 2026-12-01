@@ -1,7 +1,15 @@
-import pytest
+import json
+import re
+from pathlib import Path
 
-from r3trace.stages.structuring.parsing import SchemaError
-from r3trace.stages.structuring.schema import propose_schema
+import pytest
+import yaml
+
+from r3trace import settings
+from r3trace.stages.structuring.declared import CONSTANT
+from r3trace.stages.structuring.parsing import DECLARATIONS_ONLY, SchemaError
+from r3trace.stages.structuring.schema import NO_FIELDS, propose_schema
+from tests.fakes import ANSWERING_SCHEMA, SCHEMA_REPLY
 
 MODEL = "openai/gpt-6-luna"
 SCHEMA = """from pydantic import BaseModel, Field
@@ -21,6 +29,30 @@ class Parse(BaseModel):
     others: list[Other]"""
 NO_PARSE = "from pydantic import BaseModel\n\nclass Foo(BaseModel):\n    x: int"
 THOUGHT = "One row per occurrence; inference counts the list."
+BEYOND_DECLARATIONS = "class Parse(BaseModel):\n    moves: list[int] = 10**10**7"
+SCHEMA_PROMPTS = settings.PROMPTS_DIR / "structuring" / "schema"
+SAMPLES = Path(__file__).parent / "app" / "sample"
+
+
+def example_replies() -> dict[str, str]:
+    """Each reply the schema prompts show the model, the sample run's schema, and each
+    schema the fakes give, by name."""
+    examples = {
+        f"{version}-{example['name']}": example["text"]
+        for version in ("v1", "v2")
+        for example in yaml.safe_load((SCHEMA_PROMPTS / f"{version}.yaml").read_text())[
+            "examples"
+        ]
+    }
+    samples = {
+        f"sample-{path.parts[-4]}": json.loads(path.read_text())["schema_code"]
+        for path in SAMPLES.glob("*/structuring/schema/result.json")
+    }
+    fakes = {"fakes-memos": SCHEMA_REPLY, "fakes-rows": ANSWERING_SCHEMA}
+    return {**examples, **samples, **fakes, "no-fields": NO_FIELDS, "moves": SCHEMA}
+
+
+EXAMPLE_REPLIES = example_replies()
 
 
 def propose(llm, **kwargs):
@@ -72,6 +104,39 @@ def test_proposing_stops_with_the_last_error_once_attempts_run_out(llm):
 def test_a_schema_that_never_validates_is_requested_five_times(llm):
     llm.answers(schema=NO_PARSE)
     with pytest.raises(SchemaError, match="exhausted 5 attempts"):
+        propose(llm)
+    assert len(llm.requests) == 5
+
+
+@pytest.mark.parametrize("reply", EXAMPLE_REPLIES.values(), ids=list(EXAMPLE_REPLIES))
+def test_with_model_code_off_each_schema_the_prompts_and_fakes_show_reads_as_it_runs(
+    llm, monkeypatch, reply
+):
+    executed = propose(llm.replies(reply)).parse_cls.model_json_schema()
+    monkeypatch.setattr(settings, "RUN_MODEL_CODE", False)
+    result = propose(llm.replies(reply))
+    assert [attempt.error for attempt in result.attempts] == [None]
+    assert result.parse_cls.model_json_schema() == executed
+
+
+def test_with_model_code_off_a_schema_beyond_declarations_is_sent_back(
+    llm, monkeypatch
+):
+    monkeypatch.setattr(settings, "RUN_MODEL_CODE", False)
+    result = propose(llm.replies(BEYOND_DECLARATIONS, SCHEMA), max_attempts=3)
+    assert result.schema_code == SCHEMA
+    refused = f"{DECLARATIONS_ONLY}line 2: {CONSTANT}"
+    assert [attempt.error for attempt in result.attempts] == [refused, None]
+    assert refused in user_prompts(llm)[1]
+
+
+def test_with_model_code_off_schemas_beyond_declarations_fail_once_attempts_run_out(
+    llm, monkeypatch, no_interpreter
+):
+    monkeypatch.setattr(settings, "RUN_MODEL_CODE", False)
+    llm.answers(schema=BEYOND_DECLARATIONS)
+    last = re.escape(DECLARATIONS_ONLY)
+    with pytest.raises(SchemaError, match=f"exhausted 5 attempts.*{last}"):
         propose(llm)
     assert len(llm.requests) == 5
 

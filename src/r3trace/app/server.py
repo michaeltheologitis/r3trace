@@ -202,8 +202,9 @@ as it is imported, before any of r3trace's code runs, found above the working
 directory or above where litellm is installed, unless ``LITELLM_MODE`` is set to other
 than ``DEV``: without it, the server refuses to start. It runs no reasoning code the
 model writes (it turns ``r3trace.settings.RUN_MODEL_CODE`` off): a run or ask that would
-need the coding agent fails in reasoning, with ``needs_code``. Each tab the page is open
-in is a session of its own:
+need the coding agent fails in reasoning, with ``needs_code``, and a proposed schema is
+read, not run: only its declarations are built, and one holding more is refused and
+proposed again. Each tab the page is open in is a session of its own:
 
 - ``POST /api/sessions`` answers ``{session, model, max_body_bytes}``: a new session's
   id; the model of its runs and asks, the default config's, read at start; and the

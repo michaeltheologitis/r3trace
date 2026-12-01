@@ -408,6 +408,19 @@ def socket_folder() -> Iterator[Path]:
 
 
 @pytest.fixture
+def no_interpreter(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fails the test if schema code reaches the interpreter, smolagents' executor,
+    as code beyond declarations must not while ``settings.RUN_MODEL_CODE`` is off."""
+
+    def started(**_: Any) -> None:
+        raise AssertionError("the schema code reached the interpreter")
+
+    monkeypatch.setattr(
+        "r3trace.stages.structuring.parsing.LocalPythonExecutor", started
+    )
+
+
+@pytest.fixture
 def isolated_r3trace(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
     """No ``R3TRACE_*`` variable, no key registered for masking, the test's own working
     directory, and the ``r3trace`` logger restored afterwards."""

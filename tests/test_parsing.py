@@ -3,15 +3,48 @@ import logging
 import re
 import textwrap
 import time
+from pathlib import Path
 
 import litellm
 import pytest
 from pydantic import ValidationError
 
+from r3trace import settings
 from r3trace.runs import StageRun, TaskLogger
 from r3trace.runtime.llm import UnfitReply
 from r3trace.splitting import Splits
+from r3trace.stages.structuring.declared import (
+    ANNOTATED,
+    CLASS_BASE,
+    CLASS_FORM,
+    CLASS_NAME,
+    CONSTANT,
+    DOTTED,
+    FACTORY,
+    FIELD_ARGUMENTS,
+    FIELD_FORM,
+    FIELD_NAME,
+    IMPORTS,
+    MAX_CLASSES,
+    MAX_SOURCE_CHARS,
+    METHOD,
+    MODELS_UNIONED,
+    NO_MODULE_ASSIGNMENTS,
+    NOT_BUILT,
+    NOT_PARSED,
+    NUMBERS_ONLY,
+    ONLY_DECLARATIONS,
+    QUOTED,
+    TEXT_ONLY,
+    TOO_BIG,
+    TOO_DEEP,
+    TOO_LONG,
+    TOO_MANY,
+    TOO_MANY_CLASSES,
+    UNKNOWN_TYPE,
+)
 from r3trace.stages.structuring.parsing import (
+    DECLARATIONS_ONLY,
     Parsed,
     SchemaError,
     SkippedPart,
@@ -289,7 +322,11 @@ def parse_all(llm, documents, model=MODEL, **kwargs):
         ),
     ],
 )
-def test_a_usable_schema_returns_its_parse_class(code, record):
+@pytest.mark.parametrize("run_model_code", [True, False], ids=["local", "public"])
+def test_a_usable_schema_returns_its_parse_class(
+    code, record, run_model_code, monkeypatch
+):
+    monkeypatch.setattr(settings, "RUN_MODEL_CODE", run_model_code)
     parse_cls = check_schema(textwrap.dedent(code))
     assert parse_cls.__name__ == "Parse"
     assert parse_cls.model_validate(record).model_dump() == record
@@ -367,6 +404,307 @@ def test_a_schema_cannot_reach_outside_the_interpreter(tmp_path, reach):
     with pytest.raises(SchemaError, match="failed to execute"):
         check_schema(reach(marker) + SCHEMA)
     assert not marker.exists()
+
+
+def in_parse(*lines: str) -> str:
+    """A schema whose ``Parse`` class holds ``lines``."""
+    return "class Parse(BaseModel):\n" + "".join(f"    {line}\n" for line in lines)
+
+
+def pickled(marker: Path) -> str:
+    """A call of the name ``Field`` that, bound to a model's deprecated ``parse_raw``,
+    unpickles a ``touch`` of ``marker``."""
+    payload = repr(f"cos\nsystem\n(S'touch {marker}'\ntR.")
+    return f"Field({payload}, proto='pickle', allow_pickle=True)"
+
+
+REC = "class Rec(BaseModel):\n    a: str\n\n"
+# Code beyond declarations, given where to touch a file, and what each refusal says
+# at which line: each kind the old allowlist refused, and four routes past it.
+BEYOND = {
+    "power-as-default": (
+        lambda m: in_parse("rows: list[int] = 10**10**7"),
+        [(2, CONSTANT)],
+    ),
+    "power-at-module": (lambda m: "LIMIT = 10**10**7\n", [(1, NO_MODULE_ASSIGNMENTS)]),
+    "power-in-literal": (
+        lambda m: in_parse("rows: list[Literal[10**10**7]]"),
+        [(2, CONSTANT)],
+    ),
+    "power-in-forward-reference": (
+        lambda m: in_parse("rows: 'list[Literal[10**10**7]]'"),
+        [(2, QUOTED)],
+    ),
+    "power-in-field": (
+        lambda m: in_parse("rows: list[int] = Field(max_length=10**10**7)"),
+        [(2, CONSTANT)],
+    ),
+    "dunder-import": (
+        lambda m: f"__import__('os').system('touch {m}')\n",
+        [(1, ONLY_DECLARATIONS)],
+    ),
+    "open": (lambda m: f"open('{m}', 'w').close()\n", [(1, ONLY_DECLARATIONS)]),
+    "import-os": (
+        lambda m: f"import os\nos.system('touch {m}')\n",
+        [(1, IMPORTS), (2, ONLY_DECLARATIONS)],
+    ),
+    "class-walk": (
+        lambda m: in_parse("rows: list[int] = ().__class__.__base__"),
+        [(2, CONSTANT)],
+    ),
+    "class-walk-in-annotation": (
+        lambda m: in_parse("rows: ().__class__"),
+        [(2, DOTTED)],
+    ),
+    "class-walk-in-forward-reference": (
+        lambda m: in_parse("rows: 'str.__class__'"),
+        [(2, QUOTED)],
+    ),
+    "for-loop": (
+        lambda m: "for i in range(10**9):\n    pass\n",
+        [(1, ONLY_DECLARATIONS)],
+    ),
+    "while-loop": (lambda m: "while True:\n    pass\n", [(1, ONLY_DECLARATIONS)]),
+    "lambda": (
+        lambda m: in_parse(
+            "rows: list[int] = Field(default_factory=lambda: [10**10**7])"
+        ),
+        [(2, FACTORY)],
+    ),
+    "comprehension": (
+        lambda m: in_parse("rows: list[int] = [i for i in range(10**9)]"),
+        [(2, CONSTANT)],
+    ),
+    "f-string-expression": (
+        lambda m: in_parse("rows: list[str] = Field(description=f'{10**10**7}')"),
+        [(2, CONSTANT)],
+    ),
+    "method": (
+        lambda m: in_parse(
+            "rows: list[int]", "def label(self):", "    return self.rows"
+        ),
+        [(3, METHOD)],
+    ),
+    "import-string": (
+        lambda m: "from pydantic import ImportString\n",
+        [(1, IMPORTS)],
+    ),
+    "aliased-import": (
+        lambda m: "from pydantic import BaseModel as Base\n",
+        [(1, IMPORTS)],
+    ),
+    "model-config": (
+        lambda m: in_parse("model_config = {'regex_engine': 'python-re'}"),
+        [(2, FIELD_FORM)],
+    ),
+    "metaclass": (
+        lambda m: "class Parse(BaseModel, metaclass=type):\n    rows: list[int]\n",
+        [(1, CLASS_FORM)],
+    ),
+    "class-named-after-a-type": (
+        lambda m: "class date(BaseModel):\n    pass\n",
+        [(1, CLASS_NAME)],
+    ),
+    "config-as-a-field": (
+        lambda m: in_parse(
+            "Config: list[str] = {'regex_engine': 'python-re'}", "rows: list[str]"
+        ),
+        [(2, FIELD_NAME)],
+    ),
+    "field-rebound-at-module": (
+        lambda m: (
+            REC
+            + "Field = Rec.parse_raw\n\nclass Parse(BaseModel):\n    rows: list[str] = "
+            + f"{pickled(m)}\n"
+        ),
+        [(4, NO_MODULE_ASSIGNMENTS), (7, FIELD_ARGUMENTS)],
+    ),
+    "field-rebound-for-an-enum-member": (
+        lambda m: (
+            "from enum import Enum\n\n"
+            + REC
+            + f"Field = Rec.parse_raw\n\nclass Kind(Enum):\n    A = {pickled(m)}\n"
+        ),
+        [(6, NO_MODULE_ASSIGNMENTS), (9, CONSTANT)],
+    ),
+    "field-rebound-in-annotated": (
+        lambda m: (
+            REC
+            + "Field = Rec.parse_raw\n\nclass Parse(BaseModel):\n"
+            + f"    rows: list[Annotated[Rec, {pickled(m)}]]\n"
+        ),
+        [(4, NO_MODULE_ASSIGNMENTS), (7, ANNOTATED)],
+    ),
+    "field-rebound-as-a-class-variable": (
+        lambda m: (
+            REC
+            + "class Parse(BaseModel):\n    Field: ClassVar = Rec.parse_raw\n"
+            + f"    rows: {f'list[Annotated[Rec, {pickled(m)}]]'!r}\n"
+        ),
+        [(5, f"ClassVar {UNKNOWN_TYPE}")],
+    ),
+}
+
+
+@pytest.mark.parametrize(("write", "listed"), BEYOND.values(), ids=list(BEYOND))
+def test_with_model_code_off_code_beyond_declarations_is_refused_and_never_runs(
+    write, listed, monkeypatch, tmp_path, no_interpreter
+):
+    monkeypatch.setattr(settings, "RUN_MODEL_CODE", False)
+    marker = tmp_path / "marker"
+    with pytest.raises(SchemaError) as refused:
+        check_schema(write(marker))
+    said = str(refused.value)
+    assert said.startswith(DECLARATIONS_ONLY)
+    assert [f"line {line}: {hint}" in said for line, hint in listed] == [True] * len(
+        listed
+    )
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize(
+    ("code", "said"),
+    [
+        (in_parse(f"rows: list[{' | '.join(['int'] * 2000)}]"), f"line 2: {TOO_MANY}"),
+        (in_parse("rows: " + "list[" * 10 + "int" + "]" * 10), f"line 2: {TOO_DEEP}"),
+        (in_parse(f"rows: list[str] = {'x' * 1001!r}"), f"line 2: {TOO_LONG}"),
+        ("rows = " + "-" * 20_000 + "1\n", f"{NOT_PARSED} (MemoryError)"),
+        ("class Parse(:", f"{NOT_PARSED} (SyntaxError)"),
+        ("#" * (MAX_SOURCE_CHARS + 1), TOO_BIG),
+        ("class Row(BaseModel):\n    pass\n" * (MAX_CLASSES + 1), TOO_MANY_CLASSES),
+    ],
+    ids=[
+        "wide",
+        "deep",
+        "long",
+        "too-complex-to-parse",
+        "not-python",
+        "too-big",
+        "too-many-classes",
+    ],
+)
+def test_with_model_code_off_code_past_what_reading_takes_is_refused(
+    code, said, monkeypatch, no_interpreter
+):
+    monkeypatch.setattr(settings, "RUN_MODEL_CODE", False)
+    with pytest.raises(SchemaError) as refused:
+        check_schema(code)
+    assert str(refused.value) == DECLARATIONS_ONLY + said
+
+
+# Two models, A and B, at lines 1 and 4; Parse's first field is at line 8.
+TWO_MODELS = "class A(BaseModel):\n    a: str\n\nclass B(BaseModel):\n    b: str\n\n"
+ROW = "from datetime import date\n\nclass Row(BaseModel):\n"
+
+
+def row_with(field: str) -> str:
+    """A schema whose Row, at line 3, holds ``field`` at line 4: what pydantic can't
+    build is refused at the class's line, as it builds the class whole."""
+    return f"{ROW}    {field}\n\nclass Parse(BaseModel):\n    rows: list[Row]\n"
+
+
+@pytest.mark.parametrize(
+    ("code", "line", "hint"),
+    [
+        (TWO_MODELS + in_parse("rows: list[A | B]"), 8, MODELS_UNIONED),
+        (TWO_MODELS + in_parse("rows: list[Union[A, list[B]]]"), 8, MODELS_UNIONED),
+        (
+            TWO_MODELS + "class C(B):\n    c: str\n\nclass D(C):\n    d: str\n",
+            10,
+            CLASS_BASE,
+        ),
+        (row_with("json: str"), 4, FIELD_NAME),
+        (row_with("n: list[int] = Field(ge=0)"), 4, NUMBERS_ONLY),
+        (row_with("when: date = Field(ge=1)"), 4, NUMBERS_ONLY),
+        (row_with("s: list[str] = Field(pattern='a')"), 4, TEXT_ONLY),
+        (row_with("s: str = Field('a', default='b')"), 4, FIELD_ARGUMENTS),
+        (row_with("x: float = 1e999"), 4, CONSTANT),
+        (row_with(f"n: int = {2**63}"), 4, CONSTANT),
+        (row_with(f"n: int = -{2**63 + 1}"), 4, CONSTANT),
+        (row_with(f"n: Literal[{2**64}]"), 4, CONSTANT),
+    ],
+    ids=[
+        "models-in-a-union",
+        "a-model-and-a-list-of-one",
+        "inherited-twice",
+        "basemodels-own-name",
+        "number-bound-on-a-list",
+        "number-bound-on-a-date",
+        "pattern-on-a-list",
+        "default-given-twice",
+        "infinite",
+        "past-64-bits",
+        "past-64-bits-below",
+        "past-64-bits-in-a-literal",
+    ],
+)
+def test_with_model_code_off_what_reading_bounds_is_refused_at_its_line(
+    code, line, hint, monkeypatch
+):
+    monkeypatch.setattr(settings, "RUN_MODEL_CODE", False)
+    with pytest.raises(SchemaError) as refused:
+        check_schema(code)
+    assert f"line {line}: {hint}" in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "s: str = Field(pattern='(?=a)a')",
+        "s: str = Field(pattern='(a)\\\\1')",
+        "s: str = Field(pattern='(')",
+        "s: str = Field(max_length=-1)",
+        "s: str = Field(alias=1)",
+        "n: int = Field(multiple_of=0)",
+        "s: ...",
+        "t: tuple[..., int]",
+        "k: Literal[()]",
+    ],
+    ids=[
+        "lookaround",
+        "backreference",
+        "unbalanced-pattern",
+        "negative-length",
+        "number-alias",
+        "multiple-of-zero",
+        "ellipsis-as-a-type",
+        "ellipsis-first-in-a-tuple",
+        "empty-literal",
+    ],
+)
+def test_with_model_code_off_what_pydantic_cant_build_is_refused_and_sent_back(
+    field, monkeypatch
+):
+    monkeypatch.setattr(settings, "RUN_MODEL_CODE", False)
+    with pytest.raises(SchemaError) as refused:
+        check_schema(row_with(field))
+    assert f"line 3: {NOT_BUILT}: " in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        TWO_MODELS + in_parse("rows: list[A | None]", "other: list[Optional[B]]"),
+        row_with("k: Literal['a', 'b'] | int | None = None"),
+        "from enum import Enum\n\nclass Kind(Enum):\n"
+        "    open = 'open'\n    min = 'min'\n    type = 'type'\n    id = 'id'\n\n"
+        + in_parse("rows: list[Kind | str]"),
+        TWO_MODELS + "class C(B):\n    c: str\n\n" + in_parse("rows: list[C]"),
+        row_with("n: int | None = Field(default=None, ge=0, le=9223372036854775807)"),
+        row_with("s: Optional[str] = Field(default=None, pattern='^a')"),
+    ],
+    ids=[
+        "a-model-or-none",
+        "scalars-and-literals",
+        "enum-members-named-as-builtins",
+        "inherited-once",
+        "number-bounds-on-an-optional-int",
+        "pattern-on-an-optional-str",
+    ],
+)
+def test_with_model_code_off_what_reading_bounds_still_takes_is_read(code, monkeypatch):
+    monkeypatch.setattr(settings, "RUN_MODEL_CODE", False)
+    assert check_schema(code).__name__ == "Parse"
 
 
 @pytest.mark.parametrize(

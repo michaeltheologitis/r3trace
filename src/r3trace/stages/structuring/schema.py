@@ -72,7 +72,8 @@ def _extract_schema(text: str) -> str:
        fences (often after a `Thought:` preamble) instead.
     3. Raw text — final fallback.
 
-    The returned string is what ``check_schema`` will ``exec``. The
+    The returned string is what ``check_schema`` builds the schema from, running
+    it or, with ``settings.RUN_MODEL_CODE`` off, reading it. The
     ``Thought:`` preamble the prompt asks for (and any other prose
     outside the schema tags / fence) is automatically discarded.
     """

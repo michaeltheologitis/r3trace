@@ -41,7 +41,8 @@ stamps.
 This module also owns :func:`check_schema`, stage 2's schema validator. It lives
 here, with the code that *uses* a schema rather than with the code that proposes
 one, because validity is defined by this module's needs: a schema is usable only
-if it runs in the restricted interpreter, exposes a ``Parse`` class, survives the
+if it runs in the restricted interpreter (or, with ``settings.RUN_MODEL_CODE`` off,
+reads as declarations alone: :mod:`.declared`), exposes a ``Parse`` class, survives the
 structured-output backend :func:`parse_one_document` drives it through, and declares
 every top-level field as ``list[...]`` so the merge below cannot silently drop a
 document's records.
@@ -84,6 +85,7 @@ from r3trace.stages.relevance import (
     render_relevance,
     warn_of_skips,
 )
+from r3trace.stages.structuring.declared import Undeclarable, declared_classes
 
 _log = get_logger("structuring.parsing")
 
@@ -110,22 +112,36 @@ _SCHEMA_GLOBALS: dict[str, Any] = {
 }
 
 
+# Before what declared_classes refuses, while settings.RUN_MODEL_CODE is off.
+DECLARATIONS_ONLY = (
+    "Schema code here is read, not run, so it may hold only declarations; change "
+    "these: "
+)
+
+
 class SchemaError(ValueError):
     """Raised when a proposed schema is unusable (won't run, missing `Parse`, etc.)."""
 
 
 def check_schema(schema_code: str) -> type[BaseModel]:
-    """Run ``schema_code`` in the restricted interpreter and return its ``Parse`` class.
+    """Build ``schema_code``'s classes and return its ``Parse`` class: run in the
+    restricted interpreter, or, with ``settings.RUN_MODEL_CODE`` off, read, not run.
 
     The code runs in a fresh :class:`~r3trace.runtime.python_executor.LocalPythonExecutor`
     that may import only from pydantic, typing, datetime, enum and decimal (plus the
     interpreter's base modules), with the common pydantic and typing names already
     bound. A decorator is refused before anything runs: the interpreter would build the
-    method without it, so a validator would silently never run. The error message is
-    what the schema-proposal loop feeds back to the model.
+    method without it, so a validator would silently never run. With
+    ``settings.RUN_MODEL_CODE`` off, as the app's public mode has it, the code is not run
+    at all: :func:`~r3trace.stages.structuring.declared.declared_classes` reads its
+    declarations and builds them, and refuses anything else (:data:`DECLARATIONS_ONLY`),
+    as a visitor's question could steer the model to code that escapes the interpreter
+    or runs for as long as it likes. The error message is what the schema-proposal loop
+    feeds back to the model.
 
     Raises:
-        SchemaError: if the code uses a decorator, fails to execute in the interpreter,
+        SchemaError: if the code uses a decorator, holds more than declarations with
+            ``settings.RUN_MODEL_CODE`` off, fails to execute in the interpreter,
             does not define a ``Parse`` class, ``Parse`` is not a ``pydantic.BaseModel``
             subclass, its JSON schema cannot be generated, it contains untyped object
             fields (``dict``, ``list[dict]``, ``dict[str, X]``) that are incompatible
@@ -134,20 +150,9 @@ def check_schema(schema_code: str) -> type[BaseModel]:
             per-document parses are merged by list-concatenation, so a non-list
             top-level field would silently collapse to a single document).
     """
-    decorators = _decorators(schema_code)
-    if decorators:
-        raise SchemaError(
-            "Schema code uses decorators, which r3trace does not run: "
-            f"{', '.join(decorators)}. Express each constraint as a field type or a "
-            "Field(...) argument instead, for example Field(ge=0) or Literal[...]."
-        )
-    executor = LocalPythonExecutor(additional_authorized_imports=list(_SCHEMA_IMPORTS))
-    executor.send_variables(dict(_SCHEMA_GLOBALS))
-    try:
-        executor(schema_code)
-    except (InterpreterError, ExecutionTimeoutError) as e:
-        raise SchemaError(f"Schema code failed to execute: {e!r}") from e
-    namespace = executor.state
+    namespace = (
+        _executed(schema_code) if settings.RUN_MODEL_CODE else _declared(schema_code)
+    )
 
     parse_cls = namespace.get("Parse")
     if parse_cls is None:
@@ -218,6 +223,32 @@ def check_schema(schema_code: str) -> type[BaseModel]:
         )
 
     return parse_cls
+
+
+def _executed(schema_code: str) -> dict[str, Any]:
+    """What ``schema_code`` defines, run in the restricted interpreter."""
+    decorators = _decorators(schema_code)
+    if decorators:
+        raise SchemaError(
+            "Schema code uses decorators, which r3trace does not run: "
+            f"{', '.join(decorators)}. Express each constraint as a field type or a "
+            "Field(...) argument instead, for example Field(ge=0) or Literal[...]."
+        )
+    executor = LocalPythonExecutor(additional_authorized_imports=list(_SCHEMA_IMPORTS))
+    executor.send_variables(dict(_SCHEMA_GLOBALS))
+    try:
+        executor(schema_code)
+    except (InterpreterError, ExecutionTimeoutError) as e:
+        raise SchemaError(f"Schema code failed to execute: {e!r}") from e
+    return executor.state
+
+
+def _declared(schema_code: str) -> dict[str, Any]:
+    """The classes ``schema_code`` declares, read, not run (:mod:`.declared`)."""
+    try:
+        return declared_classes(schema_code)
+    except Undeclarable as refusal:
+        raise SchemaError(DECLARATIONS_ONLY + str(refusal)) from None
 
 
 def _decorators(schema_code: str) -> list[str]:
