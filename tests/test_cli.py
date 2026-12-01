@@ -1,5 +1,9 @@
+import base64
 import contextlib
+import ctypes
+import io
 import json
+import os
 import re
 import shlex
 import shutil
@@ -24,7 +28,7 @@ from r3trace.app.server import (
     MAC_APP_KEY_SERVICE,
     QUIT_SECONDS,
 )
-from r3trace.cli import build_parser, main
+from r3trace.cli import _windows_quoted, build_parser, main
 from r3trace.config import PROMPT_STAGES, load_config
 from r3trace.documents import read_documents
 from r3trace.runs import run_lock
@@ -85,6 +89,25 @@ NO_APP_EXTRA = (
     'r3trace: the app needs its extra: uv tool install "r3trace[app]" '
     '(or pip install "r3trace[app]")\n'
 )
+# By these the shell that started the tests would change what the command line writes.
+SHELL_VARIABLES = ("MSYSTEM", "PYTHONIOENCODING")
+# What Python before 3.15 writes a pipe or a file in on a Western European Windows.
+WINDOWS_CODE_PAGE = "cp1252"
+# What a Western European console is written in under PYTHONLEGACYWINDOWSSTDIO.
+LEGACY_CONSOLE_CODE_PAGE = "cp850"
+# Words a command to carry on may hold, each with how it pastes into a Windows shell.
+WINDOWS_WORDS = [
+    (r"C:\logs\run", r"C:\logs\run"),
+    (r"C:\run logs\today", r'"C:\run logs\today"'),
+    ("C:\\run logs\\", '"C:\\run logs\\\\"'),
+    (r"C:\R&D", r'"C:\R&D"'),
+    ("C:\\a&b\\", '"C:\\a&b\\\\"'),
+    ("https://gw.example/v1?a=1&b=2", '"https://gw.example/v1?a=1&b=2"'),
+    ("a^b", '"a^b"'),
+    ("(old)|new", '"(old)|new"'),
+]
+# A program that prints the arguments it was started with.
+PRINTS_ITS_ARGUMENTS = "import json, sys; print(json.dumps(sys.argv[1:]))"
 
 
 def r3trace(*argv: str) -> int:
@@ -99,6 +122,28 @@ def path_after(prefix: str, stderr: str) -> Path:
     """The path on the stderr line that starts with ``prefix``."""
     line = re.search(rf"^{re.escape(prefix)}(.+)$", stderr, re.MULTILINE)
     return Path(line.group(1))
+
+
+@pytest.fixture(autouse=True)
+def no_shell_variables(monkeypatch):
+    for variable in SHELL_VARIABLES:
+        monkeypatch.delenv(variable, raising=False)
+
+
+@pytest.fixture
+def windows(monkeypatch):
+    """The command line as it behaves on Windows, on any system."""
+    monkeypatch.setattr("r3trace.cli._WINDOWS", True)
+
+
+def piped(encoding: str, errors: str = "strict") -> io.TextIOWrapper:
+    """A stream as Python opens one on a pipe or a file, writing ``encoding``."""
+    return io.TextIOWrapper(io.BytesIO(), encoding=encoding, errors=errors)
+
+
+def written(stream: io.TextIOWrapper) -> bytes:
+    stream.flush()
+    return stream.buffer.getvalue()
 
 
 @pytest.fixture
@@ -119,6 +164,63 @@ def test_a_run_prints_the_answer_alone_on_stdout(answering, capsys):
     assert out == f"{ANSWER}\n"
     assert "5 document(s) · default[model=gpt-6-luna,rounds=1," in err
     assert (path_after("artifacts: ", err) / "manifest.json").is_file()
+
+
+def test_on_windows_a_run_prints_its_answer_in_utf8_where_the_code_page_would_not(
+    answering, windows, tmp_path, monkeypatch
+):
+    memo = tmp_path / "tokyo.txt"
+    memo.write_text("東京 ≈ two sites → one memo\n", encoding="utf-8")
+    stdout = piped(WINDOWS_CODE_PAGE)
+    monkeypatch.setattr(sys, "stdout", stdout)
+    assert r3trace("run", "Who?", str(memo)) == 0
+    answer = f"東京 ≈ two sites → one memo{os.linesep}"
+    assert written(stdout).decode("utf-8") == answer
+
+
+def test_on_windows_stderr_writes_utf8_what_the_code_page_would_escape(
+    windows, monkeypatch
+):
+    stderr = piped(WINDOWS_CODE_PAGE, errors="backslashreplace")
+    monkeypatch.setattr(sys, "stderr", stderr)
+    assert r3trace("resume", "東京", str(MEMOS)) == 2
+    refusal = f"東京 is not a run folder: it has no manifest.json.{os.linesep}"
+    assert written(stderr).decode("utf-8").endswith(refusal)
+
+
+def test_on_windows_stderr_still_escapes_a_name_that_no_encoding_writes(
+    windows, monkeypatch
+):
+    stderr = piped(WINDOWS_CODE_PAGE, errors="backslashreplace")
+    monkeypatch.setattr(sys, "stderr", stderr)
+    # A file name's byte that is not UTF-8 reaches Python as half a surrogate pair.
+    assert r3trace("resume", "caf\udce9", str(MEMOS)) == 2
+    refusal = f"caf\\udce9 is not a run folder: it has no manifest.json.{os.linesep}"
+    assert written(stderr).decode("utf-8").endswith(refusal)
+
+
+@pytest.mark.parametrize(
+    ("on_windows", "variables"),
+    [(False, {}), (True, {"PYTHONIOENCODING": WINDOWS_CODE_PAGE})],
+    ids=["off Windows", "PYTHONIOENCODING chose it"],
+)
+def test_a_stream_keeps_its_encoding(monkeypatch, on_windows, variables):
+    monkeypatch.setattr("r3trace.cli._WINDOWS", on_windows)
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+    stderr = piped(WINDOWS_CODE_PAGE)
+    monkeypatch.setattr(sys, "stderr", stderr)
+    assert r3trace("resume", "café", str(MEMOS)) == 2
+    assert "café is not a run folder".encode(WINDOWS_CODE_PAGE) in written(stderr)
+
+
+def test_on_windows_a_console_keeps_its_encoding(windows, monkeypatch):
+    stderr = io.TextIOWrapper(io.BytesIO(), encoding=LEGACY_CONSOLE_CODE_PAGE)
+    monkeypatch.setattr(stderr.buffer, "isatty", lambda: True)
+    monkeypatch.setattr(sys, "stderr", stderr)
+    assert r3trace("resume", "café", str(MEMOS)) == 2
+    refusal = "café is not a run folder".encode(LEGACY_CONSOLE_CODE_PAGE)
+    assert refusal in written(stderr)
 
 
 def test_a_run_that_skipped_says_what_in_one_line_after_the_answer(answering, capsys):
@@ -766,9 +868,29 @@ def stopped_run(llm, capsys, *argv: str) -> tuple[Path, str]:
 
 
 def carrying_on(run_dir: Path, *sources: str, options: tuple = ()) -> str:
-    """The line that says how to carry on the run in ``run_dir``."""
-    command = shlex.join(["r3trace", "resume", str(run_dir), *sources, *options])
-    return f"r3trace: to carry on: {command}"
+    """The line that says how to carry on the run in ``run_dir``, quoted for this
+    system's shell: on Windows, cmd.exe or PowerShell."""
+    command = ["r3trace", "resume", str(run_dir), *sources, *options]
+    if os.name == "nt":
+        line = " ".join(map(_windows_quoted, command))
+    else:
+        line = shlex.join(command)
+    return f"r3trace: to carry on: {line}"
+
+
+def shell_words(line: str) -> list[str]:
+    """The arguments a program gets from this system's shell for the pasted ``line``:
+    on Windows, by the C runtime's split of the command line cmd.exe hands it."""
+    if os.name != "nt":
+        return shlex.split(line)
+    count = ctypes.c_int()
+    split = ctypes.windll.shell32.CommandLineToArgvW
+    split.restype = ctypes.POINTER(ctypes.c_wchar_p)
+    words = split(line, ctypes.byref(count))
+    try:
+        return words[: count.value]
+    finally:
+        ctypes.windll.kernel32.LocalFree(words)
 
 
 def test_a_stopped_run_says_how_to_carry_on_and_the_command_pasted_finishes_it(
@@ -782,7 +904,7 @@ def test_a_stopped_run_says_how_to_carry_on_and_the_command_pasted_finishes_it(
     err = capsys.readouterr().err
     run_dir = path_after("artifacts: ", err)
     assert err.splitlines()[-1] == carrying_on(run_dir, str(sources))
-    pasted = shlex.split(err.splitlines()[-1].removeprefix("r3trace: to carry on: "))
+    pasted = shell_words(err.splitlines()[-1].removeprefix("r3trace: to carry on: "))
     sent = len(answering.requests)
     assert r3trace(*pasted[1:]) == 0
     out, err = capsys.readouterr()
@@ -790,6 +912,72 @@ def test_a_stopped_run_says_how_to_carry_on_and_the_command_pasted_finishes_it(
     assert path_after("artifacts: ", err) == run_dir.resolve()
     # Riverside's parse, the two after it, which were never sent, and reasoning.
     assert len(answering.requests) - sent == 4
+
+
+@pytest.mark.parametrize(("word", "quoted"), WINDOWS_WORDS)
+def test_a_word_for_a_windows_shell_is_bare_if_plain_and_else_in_double_quotes(
+    word, quoted
+):
+    assert _windows_quoted(word) == quoted
+
+
+@pytest.mark.skipif(os.name != "nt", reason="pastes into cmd.exe")
+def test_words_quoted_for_windows_reach_a_program_from_cmd_as_they_were():
+    program = map(_windows_quoted, [sys.executable, "-c", PRINTS_ITS_ARGUMENTS])
+    line = " ".join([*program, *(quoted for _, quoted in WINDOWS_WORDS)])
+    # With /s, cmd.exe drops the two quotes around the line and reads it as typed.
+    typed = f'cmd.exe /d /s /c "{line}"'
+    printed = subprocess.run(typed, capture_output=True, text=True, check=True)
+    assert json.loads(printed.stdout) == [word for word, _ in WINDOWS_WORDS]
+
+
+def closing_backslashes_doubled(word: str) -> str:
+    """``word`` with the backslashes that end it doubled, as PowerShell passes on a
+    quoted one: the same folder to Windows."""
+    closing = word[len(word.rstrip("\\")) :]
+    return f"{word}{closing}"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="pastes into PowerShell")
+@pytest.mark.parametrize("shell", ["powershell", "pwsh"])
+def test_powershell_passes_on_quoted_words_doubling_at_most_closing_backslashes(shell):
+    found = shutil.which(shell)
+    if found is None:
+        pytest.skip(f"no {shell} here")
+    line = " ".join(quoted for _, quoted in WINDOWS_WORDS)
+    python = sys.executable.replace("'", "''")
+    script = f"& '{python}' -c '{PRINTS_ITS_ARGUMENTS}' {line}"
+    # Encoded, the script reaches PowerShell as typed, with no quoting around it.
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    typed = [found, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
+    printed = subprocess.run(typed, capture_output=True, text=True, check=False)
+    run = f"{shell} given: {line}\nprinted: {printed.stdout}\nsaid: {printed.stderr}"
+    try:
+        arrived = json.loads(printed.stdout)
+    except json.JSONDecodeError:
+        pytest.fail(run)
+    words = [word for word, _ in WINDOWS_WORDS]
+    assert len(arrived) == len(words), run
+    # Which words arrive doubled differs between PowerShell's versions.
+    for word, got in zip(words, arrived):
+        assert got in (word, closing_backslashes_doubled(word)), run
+
+
+def test_on_windows_the_command_to_carry_on_is_quoted_for_cmd_and_powershell(
+    answering, windows, tmp_path, capsys
+):
+    logs = tmp_path / "run logs"
+    run_dir, err = stopped_run(answering, capsys, "--logs-dir", str(logs))
+    assert f' resume "{run_dir}" ' in err.splitlines()[-1]
+
+
+def test_in_git_bash_on_windows_the_command_to_carry_on_is_quoted_as_off_windows(
+    answering, windows, tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("MSYSTEM", "MINGW64")
+    logs = tmp_path / "run logs"
+    run_dir, err = stopped_run(answering, capsys, "--logs-dir", str(logs))
+    assert f" resume '{run_dir}' " in err.splitlines()[-1]
 
 
 def test_the_command_to_carry_on_keeps_its_options_and_names_but_hides_the_key(
