@@ -78,6 +78,15 @@ REASONING_PARSE_MAX_TOKS = 16000
 # request fits; a request estimated over the rest is split before it is sent.
 WINDOW_MARGIN_PERCENT = 15
 
+# Whether r3trace.run, ask and resume first load a .env from the working directory or
+# the nearest folder above it with one. The app's public mode turns it off.
+LOAD_DOTENV = True
+
+# Whether configs and prompts are looked up first in a user's overlay (r3trace.config's
+# and r3trace.prompts' search paths), or only among those r3trace ships. The app's
+# public mode turns it off.
+USER_OVERLAYS = True
+
 # The smallest value of each cap a run can execute under, keyed as in the snapshot.
 _FLOORS: dict[str, int] = {
     "doc_workers": 1,

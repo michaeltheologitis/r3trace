@@ -29,16 +29,20 @@ never the system's. With ``--save-dialog`` after LOGS_DIR, it saves a tab as the
 app does, through a Save dialog, faked: it saves in LOGS_DIR's ``saved``, under the
 name it suggests, cancels for a name holding ``CANCELS_SAVE``, and picks a folder
 that isn't there for one holding ``NO_ROOM``; and its URL opens the page saying so.
+With ``--public``, it serves public mode, as the live demo does, its URL with no token.
 """
 
 import os
+import sys
 
 # Before litellm is imported: otherwise it fetches its price map from GitHub.
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
+# As the demo starts its server, which public mode needs: litellm then loads no .env.
+if "--public" in sys.argv[2:]:
+    os.environ |= {"LITELLM_MODE": "PRODUCTION", "PYTHON_DOTENV_DISABLED": "1"}
 
 import contextlib
 import json
-import sys
 import threading
 import time
 from collections import Counter
@@ -97,6 +101,7 @@ UNLINKED = "Nothing backs this second sentence."
 ANSWER = f"{LINKED} {UNLINKED}"
 CITED_PER_VIEW = 2
 SAVE_DIALOG_OPTION = "--save-dialog"
+PUBLIC_OPTION = "--public"
 SAVED = "saved"
 CANCELS_SAVE = "cancel-the-save"
 NO_ROOM = "no-room-to-save"
@@ -236,6 +241,7 @@ def main() -> None:
         logs_dir=Path(sys.argv[1]),
         completion=scripted_model,
         choose_save_path=dialog,
+        public=PUBLIC_OPTION in sys.argv[2:],
     )
     print(f"{url}&{SAVE_DIALOG}" if dialog else url, flush=True)
     with contextlib.suppress(KeyboardInterrupt):
