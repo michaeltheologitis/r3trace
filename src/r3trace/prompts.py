@@ -43,10 +43,7 @@ def prompt_search_path() -> list[Path]:
     try a new wording you drop ``prompts/<stage>/v2.yaml`` next to your work, pin it in a
     config, and run — without forking the package. A version that isn't in the overlay
     falls through to the packaged one, so you only carry the files you actually changed.
-    There is none while ``settings.USER_OVERLAYS`` is off.
     """
-    if not settings.USER_OVERLAYS:
-        return [settings.PROMPTS_DIR]
     overlay = os.environ.get("R3TRACE_PROMPTS_DIR")
     return [Path(overlay) if overlay else Path.cwd() / "prompts", settings.PROMPTS_DIR]
 

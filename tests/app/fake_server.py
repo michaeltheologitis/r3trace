@@ -16,37 +16,29 @@ its reads counted from the server's start, so that a check reading it whole once
 round, with text of its own, has its note go empty in that round. It refuses a document
 over ``PART_CHARS`` as too long, so that r3trace reads it in parts, judging a resend by
 the part it sends again.
-A question holding ``FAILS`` makes every call raise, one holding ``OUT_OF_BUDGET`` raise
-OpenAI's refusal once the account's quota is spent, and one holding ``HANGS`` makes
+A question holding ``FAILS`` makes every call raise, and one holding ``HANGS`` makes
 every call wait until the server is killed. One holding ``STALLS`` makes every call
 wait until ``check.mjs`` writes ``RELEASE`` into LOGS_DIR, one holding a marker of
 ``BROKEN_STAGES`` makes every call of its stage raise until then.
 A document holding ``RUNS_OUT`` has every relevance reply after round 1's cut off at
 the output limit, and one holding ``MISFITS`` every parse reply miss its schema, so
 that r3trace skips that note or parse; neither marker may be a document's first line,
-which other calls are shown as its note. A question holding ``UNFIT_ANSWER`` has every
-direct reasoning reply miss its schema, so that reasoning would take the coding path.
+which other calls are shown as its note.
 The server keeps the keys it is given in a credential store of its own, in memory,
 never the system's. With ``--save-dialog`` after LOGS_DIR, it saves a tab as the Mac
 app does, through a Save dialog, faked: it saves in LOGS_DIR's ``saved``, under the
 name it suggests, cancels for a name holding ``CANCELS_SAVE``, and picks a folder
 that isn't there for one holding ``NO_ROOM``; and its URL opens the page saying so.
-With ``--public``, it serves public mode, as the live demo does, its URL with no token,
-its default config's model ``PUBLIC_MODEL``.
 """
 
 import os
-import sys
 
 # Before litellm is imported: otherwise it fetches its price map from GitHub.
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
-# As the demo starts its server, which public mode needs: litellm then loads no .env.
-if "--public" in sys.argv[2:]:
-    os.environ |= {"LITELLM_MODE": "PRODUCTION", "PYTHON_DOTENV_DISABLED": "1"}
 
 import contextlib
 import json
-import shutil
+import sys
 import threading
 import time
 from collections import Counter
@@ -55,17 +47,13 @@ from typing import Any
 
 import keyring
 import litellm
-import yaml
-from litellm.exceptions import ContextWindowExceededError, RateLimitError
+from litellm.exceptions import ContextWindowExceededError
 
-from r3trace import settings
 from r3trace.app import serve
 from r3trace.app.server import SAVE_DIALOG
-from r3trace.config import DEFAULT_CONFIG
 from tests.fakes import (
     PARSE_HEADING,
     SCHEMA_REPLY,
-    SPENT_QUOTA,
     FakeKeyring,
     claims_reply,
     is_later_round,
@@ -79,7 +67,6 @@ from tests.fakes import (
 litellm.suppress_debug_info = True
 
 FAILS = "(the model is down)"
-OUT_OF_BUDGET = "(the demo is out of budget)"
 HANGS = "(the model hangs)"
 STALLS = "(the model stalls)"
 BREAKS = "(the parser breaks)"
@@ -97,7 +84,6 @@ EMPTY_REPLY = "{}"
 RUNS_OUT = "(its note runs out after round 1)"
 CUT_OFF_REPLY = '{"summary": "This note runs on and on and'
 MISFITS = "(its parse never fits)"
-UNFIT_ANSWER = "(its answer never fits)"
 # Where r3trace's resend of a part adds the error its reply had, below the part.
 RESENT = "\n\n---\n\nYour previous response failed schema validation:"
 QUIET = "(nothing relevant here)"
@@ -111,11 +97,6 @@ UNLINKED = "Nothing backs this second sentence."
 ANSWER = f"{LINKED} {UNLINKED}"
 CITED_PER_VIEW = 2
 SAVE_DIALOG_OPTION = "--save-dialog"
-PUBLIC_OPTION = "--public"
-# The demo's model, not the default config's, so that a check sees the page run the
-# model its session names.
-PUBLIC_MODEL = "openai/gpt-6.1-terra"
-DEMO_CONFIGS = "configs"
 SAVED = "saved"
 CANCELS_SAVE = "cancel-the-save"
 NO_ROOM = "no-room-to-save"
@@ -155,21 +136,6 @@ def faded(text: str) -> bool:
     with reads_lock:
         reads[text] += 1
         return reads[text] >= FADES_FROM_READ
-
-
-def everything_sent(request: dict[str, Any]) -> str:
-    return "\n".join(message["content"] for message in request["messages"])
-
-
-def part_sent(request: dict[str, Any]) -> str:
-    """What ``request`` sends last, without the error a resend adds below it: for a
-    stage that reads a document, the document or its part."""
-    return request["messages"][-1]["content"].partition(RESENT)[0]
-
-
-def over_the_limit(part: str, stage: str) -> bool:
-    """Whether the scripted model refuses ``part``, sent by ``stage``, as too long."""
-    return stage in READS_A_DOCUMENT and len(part) > PART_CHARS
 
 
 def content(request: dict[str, Any], stage: str) -> str:
@@ -214,18 +180,10 @@ def content(request: dict[str, Any], stage: str) -> str:
 
 
 def scripted_model(**request: Any) -> Any:
-    sent = everything_sent(request)
+    sent = "\n".join(message["content"] for message in request["messages"])
     stage = stage_of(request)
     if FAILS in sent:
         raise RuntimeError("the check's model is down")
-    if OUT_OF_BUDGET in sent:
-        spent = RateLimitError(
-            SPENT_QUOTA["error"]["message"],
-            llm_provider="openai",
-            model=request["model"],
-        )
-        spent.body = SPENT_QUOTA["error"]
-        raise spent
     if HANGS in sent:
         never.wait()
     released = Path(sys.argv[1], RELEASE)
@@ -234,8 +192,8 @@ def scripted_model(**request: Any) -> Any:
     broken = {stage for marker, stage in BROKEN_STAGES.items() if marker in sent}
     if stage in broken and not released.exists():
         raise RuntimeError(f"the check's {stage} is down")
-    part = part_sent(request)
-    if over_the_limit(part, stage):
+    part = request["messages"][-1]["content"].partition(RESENT)[0]
+    if stage in READS_A_DOCUMENT and len(part) > PART_CHARS:
         raise ContextWindowExceededError(
             message=f"{len(part)} characters, over the scripted model's {PART_CHARS}",
             model=request["model"],
@@ -244,8 +202,6 @@ def scripted_model(**request: Any) -> Any:
     if RUNS_OUT in part and stage == "relevance" and is_later_round(request):
         return mock_completion(request, CUT_OFF_REPLY, "length")
     if MISFITS in part and stage == "parsing":
-        return mock_completion(request, EMPTY_REPLY)
-    if UNFIT_ANSWER in sent and stage == "reasoning":
         return mock_completion(request, EMPTY_REPLY)
     return mock_completion(request, content(request, stage))
 
@@ -258,30 +214,13 @@ def choose_save_path(name: str) -> Path | None:
     return (saved / NO_ROOM if NO_ROOM in name else saved) / name
 
 
-def ship_demo_configs(folder: Path) -> None:
-    """Have r3trace read its packaged configs from ``folder``, a copy of them whose
-    default runs ``PUBLIC_MODEL``, as the demo's server reads only those."""
-    folder.mkdir(exist_ok=True)
-    for config in settings.CONFIGS_DIR.glob("*.yaml"):
-        shutil.copy(config, folder)
-    default = folder / f"{DEFAULT_CONFIG}.yaml"
-    default.write_text(
-        yaml.safe_dump({**yaml.safe_load(default.read_text()), "model": PUBLIC_MODEL})
-    )
-    settings.CONFIGS_DIR = folder
-
-
 def main() -> None:
     keyring.set_keyring(FakeKeyring())
     dialog = choose_save_path if SAVE_DIALOG_OPTION in sys.argv[2:] else None
-    public = PUBLIC_OPTION in sys.argv[2:]
-    if public:
-        ship_demo_configs(Path(sys.argv[1], DEMO_CONFIGS))
     url, _ = serve(
         logs_dir=Path(sys.argv[1]),
         completion=scripted_model,
         choose_save_path=dialog,
-        public=public,
     )
     print(f"{url}&{SAVE_DIALOG}" if dialog else url, flush=True)
     with contextlib.suppress(KeyboardInterrupt):
