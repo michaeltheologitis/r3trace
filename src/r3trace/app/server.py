@@ -286,7 +286,8 @@ PAGE_HEADERS = {
     "Content-Security-Policy": "frame-ancestors 'none'",
     "Cache-Control": "no-cache",
 }
-LOGS_DIR = platformdirs.user_data_path("r3trace") / "runs"
+# No author folder: on Windows it would be a second r3trace.
+LOGS_DIR = platformdirs.user_data_path("r3trace", appauthor=False) / "runs"
 TOKEN_BYTES = 32
 ID_BYTES = 8
 MAX_BODY_BYTES = 64 * 1024 * 1024

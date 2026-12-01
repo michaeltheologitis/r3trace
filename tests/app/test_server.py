@@ -13,6 +13,7 @@ from typing import Any, cast, get_args
 import httpx2
 import keyring
 import litellm
+import platformdirs
 import pytest
 import yaml
 from filelock import FileLock
@@ -32,6 +33,7 @@ from r3trace.app.server import (
     DIRECT_ONLY,
     ENCRYPTED_ZIP,
     KEYLESS_SERVER_KEY,
+    LOGS_DIR,
     MAC_APP_KEY_SERVICE,
     MAX_SUMMARY_ROUNDS,
     MAX_TOKEN_CAP,
@@ -3079,3 +3081,9 @@ def test_a_shutdown_with_a_stream_open_cancels_its_run_before_closing_the_stream
     assert last["error"].startswith("Cancelled: ")
     run_dir = Path(json.loads(first.removeprefix("data: "))["run_dir"])
     assert "Cancelled" in (run_dir / "relevance" / "error.txt").read_text()
+
+
+def test_the_apps_runs_go_to_r3trace_runs_in_the_users_data_folder():
+    assert LOGS_DIR.relative_to(platformdirs.user_data_path()) == Path(
+        "r3trace", "runs"
+    )

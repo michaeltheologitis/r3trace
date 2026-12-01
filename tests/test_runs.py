@@ -1,6 +1,7 @@
 import errno
 import importlib.metadata
 import json
+import os
 import threading
 from types import MappingProxyType
 
@@ -495,17 +496,41 @@ def test_a_resumed_stage_run_starts_afresh_from_a_calls_json_it_cannot_read(
     assert "calls.json can't be read" in caplog.text
 
 
-def test_a_json_file_is_written_whole_or_left_as_it_was(logger, monkeypatch):
+@pytest.mark.parametrize(
+    "stopped",
+    [KeyboardInterrupt(), PermissionError(errno.EACCES, "The file is in use")],
+    ids=["killed", "held-open-by-another-program-throughout"],
+)
+def test_a_json_file_is_written_whole_or_left_as_it_was(logger, monkeypatch, stopped):
     logger.write_json("relevance/result", {"rounds": [1]})
 
-    def killed(source, target):
-        raise KeyboardInterrupt
+    def refused(source, target):
+        raise stopped
 
-    monkeypatch.setattr("r3trace.runs.os.replace", killed)
-    with pytest.raises(KeyboardInterrupt):
+    monkeypatch.setattr("r3trace.runs.os.replace", refused)
+    with pytest.raises(type(stopped)):
         logger.write_json("relevance/result", {"rounds": [1, 2]})
     folder = logger.dir / "relevance"
     assert json.loads((folder / "result.json").read_text()) == {"rounds": [1]}
+    assert [path.name for path in folder.iterdir()] == ["result.json"]
+
+
+def test_a_json_file_another_program_holds_open_for_a_moment_is_still_written(
+    logger, monkeypatch
+):
+    replace = os.replace
+    refusals = [PermissionError(errno.EACCES, "The file is in use")]
+
+    def held_for_a_moment(source, target):
+        if refusals:
+            raise refusals.pop()
+        replace(source, target)
+
+    logger.write_json("relevance/result", {"rounds": [1]})
+    monkeypatch.setattr("r3trace.runs.os.replace", held_for_a_moment)
+    logger.write_json("relevance/result", {"rounds": [1, 2]})
+    folder = logger.dir / "relevance"
+    assert json.loads((folder / "result.json").read_text()) == {"rounds": [1, 2]}
     assert [path.name for path in folder.iterdir()] == ["result.json"]
 
 
