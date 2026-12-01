@@ -137,6 +137,19 @@ def provider_down() -> litellm.APIConnectionError:
 PROVIDER_DOWN_LINE = "APIConnectionError: litellm.APIConnectionError: provider down"
 
 
+def spent_quota() -> litellm.RateLimitError:
+    """OpenAI's refusal once the account's quota is spent, as litellm raises it."""
+    error = litellm.RateLimitError(
+        "You exceeded your current quota.", llm_provider="openai", model=MODEL
+    )
+    error.body = {"type": "insufficient_quota", "code": "insufficient_quota"}
+    return error
+
+
+def rate_limited() -> litellm.RateLimitError:
+    return litellm.RateLimitError("slow down", llm_provider="openai", model=MODEL)
+
+
 def read_json(logger, name: str):
     return json.loads((logger.dir / f"{name}.json").read_text())
 
@@ -1980,6 +1993,28 @@ def test_a_failing_stage_reports_run_failed_with_its_name_and_no_finish(
     assert events_in(logger.dir) == events
 
 
+@pytest.mark.parametrize("stage", list(STAGE_FOLDERS))
+def test_a_stage_failed_by_a_spent_quota_says_so_in_run_failed(answering_llm, stage):
+    events = []
+    with pytest.raises(litellm.RateLimitError):
+        answer(answering_llm.answers(**{stage: spent_quota()}), on_event=events.append)
+    *_, failed = events
+    assert (failed["type"], failed["stage"], failed["quota_spent"]) == (
+        "run_failed",
+        stage,
+        True,
+    )
+
+
+def test_a_rate_limit_is_no_spent_quota_in_run_failed(answering_llm):
+    events = []
+    with pytest.raises(litellm.RateLimitError):
+        answer(answering_llm.answers(relevance=rate_limited()), on_event=events.append)
+    *_, failed = events
+    assert failed["type"] == "run_failed"
+    assert "quota_spent" not in failed
+
+
 # ---------- an ask that checks first whether its run can answer ----------
 
 CHECKED_ASK_FILES = {
@@ -2197,6 +2232,19 @@ def test_a_check_that_fails_fails_the_ask_in_the_check_and_sends_no_reasoning(
     )
     assert (folder / "answerable" / "error.txt").is_file()
     assert [stage_of(r) for r in answering_llm.requests[ran:]] == ["answerable"]
+
+
+def test_an_ask_failed_by_a_spent_quota_says_so_in_ask_failed(answering_llm, tmp_path):
+    built = built_run(answering_llm, tmp_path)
+    events = []
+    with pytest.raises(litellm.RateLimitError):
+        ask_with_events(answering_llm.answers(answerable=spent_quota()), built, events)
+    *_, failed = events
+    assert (failed["type"], failed["stage"], failed["quota_spent"]) == (
+        "ask_failed",
+        "answerable",
+        True,
+    )
 
 
 def test_a_check_cancelled_while_its_call_is_out_ends_the_ask_in_the_check(
