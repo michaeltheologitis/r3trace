@@ -47,6 +47,7 @@ from r3trace.runtime.llm import (
     litellm_chat_completion,
     litellm_chat_completion_full,
     quiet_litellm,
+    quota_spent,
     register_credentials,
     schema_as_sent,
     send_until_valid,
@@ -610,6 +611,29 @@ def test_a_refusal_is_sent_once(httpserver, model, status, body):
         ask_server(httpserver, model=model)
     assert refused.value.status_code == status
     assert len(httpserver.log) == 1
+
+
+def error_after_429(httpserver, model: str, body: dict) -> litellm.RateLimitError:
+    """What r3trace raises once the local server, in ``model``'s provider's words, has
+    answered 429 with ``body`` to every send."""
+    answers_in_turn(httpserver, (429, body))
+    with pytest.raises(litellm.RateLimitError) as raised:
+        ask_server(httpserver, model=model)
+    return raised.value
+
+
+@pytest.mark.allow_hosts(["127.0.0.1"])
+@BOTH_PATHS
+@pytest.mark.parametrize(
+    ("body", "spent"),
+    [(QUOTA_SPENT, True), (SCRIPTED_ERROR, False)],
+    ids=["quota", "rate-limit"],
+)
+def test_a_spent_quota_is_told_apart_from_a_rate_limit(
+    httpserver, monkeypatch, model, body, spent
+):
+    monkeypatch.setattr(settings, "LLM_TEMPORARY_ERROR_RETRIES", 0)
+    assert quota_spent(error_after_429(httpserver, model, body)) is spent
 
 
 @pytest.mark.allow_hosts(["127.0.0.1"])

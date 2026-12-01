@@ -274,7 +274,7 @@
    *   | { type: 'claims_started' }
    *   | { type: 'claims_finished', claims: Claim[], evidence_trail: EvidenceTrail }
    *   | { type: 'run_finished' | 'ask_finished', tokens: { total: number } | null, usd: number | null }
-   *   | { type: 'run_failed' | 'ask_failed', stage: string | null, error: string, code?: string }
+   *   | { type: 'run_failed' | 'ask_failed', stage: string | null, error: string, code?: string, quota_spent?: true }
    * } ServerEvent
    */
   /**
