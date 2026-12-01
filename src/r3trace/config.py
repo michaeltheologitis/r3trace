@@ -229,7 +229,10 @@ def config_search_path() -> list[Path]:
     that ships inside the package.
 
     The overlay is ``R3TRACE_CONFIGS_DIR`` if set, else ``./configs`` under the current
-    working directory — so you can add your own run config without forking the package."""
+    working directory — so you can add your own run config without forking the package —
+    and there is none while ``settings.USER_OVERLAYS`` is off."""
+    if not settings.USER_OVERLAYS:
+        return [settings.CONFIGS_DIR]
     overlay = os.environ.get("R3TRACE_CONFIGS_DIR")
     return [Path(overlay) if overlay else Path.cwd() / "configs", settings.CONFIGS_DIR]
 

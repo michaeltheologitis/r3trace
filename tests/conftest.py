@@ -25,6 +25,7 @@ from litellm.llms.github_copilot.authenticator import (
     Authenticator as CopilotAuthenticator,
 )
 
+from r3trace import settings
 from r3trace.config import normalize_model_name
 from tests.fakes import (
     ANSWERING,
@@ -391,6 +392,10 @@ def isolated_r3trace(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterato
     monkeypatch.chdir(tmp_path)
     # Each test starts with no key registered for masking by an earlier one's calls.
     monkeypatch.setattr("r3trace.masking._registered", set())
+    # Set to what they are, so that a public server the test starts, which turns them
+    # off, leaves them as they were.
+    monkeypatch.setattr("r3trace.settings.LOAD_DOTENV", settings.LOAD_DOTENV)
+    monkeypatch.setattr("r3trace.settings.USER_OVERLAYS", settings.USER_OVERLAYS)
     logger = logging.getLogger("r3trace")
     level, propagate, handlers = logger.level, logger.propagate, list(logger.handlers)
     yield
