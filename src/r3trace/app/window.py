@@ -362,7 +362,7 @@ def once_shown(app: toga.App, **kwargs: Any) -> None:
     centres its own windows on it. The app runs on whatever stops the updates."""
     fit_screen(app)
     try:
-        winsparkle.start(app, AUTHOR)
+        winsparkle.start(app)
     except Exception:
         logger.exception("WinSparkle's updater failed: %s.", updates.NO_UPDATES)
 

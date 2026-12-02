@@ -175,7 +175,10 @@ jobs:
           name: r3trace-windows-feed-signed
           path: dist/
       # Its notes, not the update feeds', end with which Macs: Apple silicon only (pyproject's universal_build = false), LSMinimumSystemVersion 11.0.
-      # And with which PCs: the .msi's own launch condition, Briefcase's, is 64-bit Windows of build 10240, the first Windows 10, or later; its code is x64; and its window is WebView2, whose runtime Microsoft says Windows 11 includes and most Windows 10 devices have.
+      # And with which PCs: the .msi's own launch condition, Briefcase's, is 64-bit
+      # Windows of build 10240, the first Windows 10, or later; its code is x64; and
+      # its window is WebView2, whose runtime Microsoft says Windows 11 includes and
+      # most Windows 10 devices have.
       - name: Create the GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}

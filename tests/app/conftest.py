@@ -1,5 +1,6 @@
 import ctypes
 import sys
+import tomllib
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -15,6 +16,8 @@ from tests.fakes import (
     FakeWinSparkle,
     fake_ns_make_rect,
 )
+
+PYPROJECT = Path(__file__).parents[2] / "pyproject.toml"
 
 
 # In place of the root's: no fake model or recorded resend waits, as the server's
@@ -42,6 +45,14 @@ def objc(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeObjC:
     monkeypatch.setitem(sys.modules, "rubicon", ModuleType("rubicon"))
     monkeypatch.setitem(sys.modules, "rubicon.objc", bridge)
     return runtime
+
+
+@pytest.fixture
+def mac_info() -> dict[str, Any]:
+    """What pyproject.toml adds to the Mac app's Info.plist: Sparkle's feed and the
+    key that signs both apps' updates among it."""
+    config = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
+    return config["tool"]["briefcase"]["app"]["r3trace"]["macOS"]["info"]
 
 
 @pytest.fixture

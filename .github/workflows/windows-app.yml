@@ -54,8 +54,9 @@ env:
   BUILD_CONSTRAINTS: build/build-constraints.txt
   # Where pyproject.toml's requirement_installer_args has pip find every wheel.
   WHEELS: build/wheels
-  # The Python Briefcase runs on, whose version it bundles, and the runner's that the
-  # check job loads the installed app's packages with.
+  # The Python Briefcase runs on, whose version it bundles, the runner's that the
+  # check job loads the installed app's packages with, and the one the feed job
+  # runs appcast.py on.
   APP_PYTHON_VERSION: "3.14"
   # What the .msi installs: Briefcase's build of the app.
   BUNDLE: build/r3trace/windows/app/src
@@ -81,7 +82,7 @@ env:
     Microsoft Corporation
     Microsoft Windows Software Compatibility Publisher
   # WinSparkle, which the app updates itself with (r3trace.app.winsparkle): its
-  # release's WinSparkle-0.9.4.zip, by its SHA-256.
+  # release's zip, by its SHA-256.
   WINSPARKLE_VERSION: "0.9.4"
   WINSPARKLE_SHA256: 6037df37fc263bd1650a1c4949681a9d40ffe991d01f35892a406cb5d103c976
   # For each call of signtool, and one call signs all the app's code; the signing

@@ -32,7 +32,7 @@ SPARKLE = "http://www.andymatuschak.org/xml-namespaces/sparkle"
 CURVE = "Ed25519"
 SEED_BYTES = 32
 # RFC 8032's plain Ed25519, which Sparkle and WinSparkle sign and verify with.
-ED25519 = "rfc8032"
+MODE = "rfc8032"
 # WinSparkle's name for a download that only its x64 DLL, the app's, takes.
 OS = "windows-x64"
 # msiexec's: a progress bar and no question, and no restart of the computer, which
@@ -55,8 +55,8 @@ def update_key(secret: str, trusted: str) -> tuple[ECC.EccKey, str]:
 
 def signature(data: bytes, key: ECC.EccKey, public: str) -> str:
     """``key``'s signature of ``data``, in base64, which must verify with ``public``."""
-    signed = eddsa.new(key, ED25519).sign(data)
-    verifier = eddsa.new(eddsa.import_public_key(base64.b64decode(public)), ED25519)
+    signed = eddsa.new(key, MODE).sign(data)
+    verifier = eddsa.new(eddsa.import_public_key(base64.b64decode(public)), MODE)
     try:
         verifier.verify(data, signed)
     except ValueError:
@@ -77,9 +77,9 @@ def main(msi: Path, notes: Path, feed: Path) -> None:
         "url": url,
         "length": str(len(data)),
         "type": "application/octet-stream",
-        f"{{{SPARKLE}}}os": OS,
-        f"{{{SPARKLE}}}edSignature": signature(data, key, public),
-        f"{{{SPARKLE}}}installerArguments": INSTALLER_ARGUMENTS,
+        ET.QName(SPARKLE, "os"): OS,
+        ET.QName(SPARKLE, "edSignature"): signature(data, key, public),
+        ET.QName(SPARKLE, "installerArguments"): INSTALLER_ARGUMENTS,
     }
     ET.register_namespace("sparkle", SPARKLE)
     rss = ET.Element("rss", version="2.0")
@@ -87,7 +87,7 @@ def main(msi: Path, notes: Path, feed: Path) -> None:
     ET.SubElement(channel, "title").text = app["formal_name"]
     item = ET.SubElement(channel, "item")
     ET.SubElement(item, "title").text = version
-    ET.SubElement(item, f"{{{SPARKLE}}}version").text = version
+    ET.SubElement(item, ET.QName(SPARKLE, "version")).text = version
     html = notes.read_text(encoding="utf-8").strip()
     if html:
         ET.SubElement(item, "description").text = html

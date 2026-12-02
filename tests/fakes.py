@@ -1,4 +1,5 @@
 import copy
+import ctypes
 import itertools
 import json
 import os
@@ -845,12 +846,14 @@ class FakeUpdaterController:
 
 
 class FakeWinSparkle:
-    """WinSparkle.dll as ctypes loads it, with those of WinSparkle 0.9.4's functions
-    that the Windows app calls and no other: ``calls`` keeps each call, by its name,
-    with its arguments. It takes the key it is given unless it ``refuses_key``, and
+    """WinSparkle.dll as ctypes loads it, with those of WinSparkle's functions that
+    the Windows app calls and no other: ``calls`` keeps each call, by its name, with
+    its arguments. It takes the key it is given unless it ``refuses_key``, and
     ``ask_to_quit`` calls the app back as WinSparkle does once it has started an
-    update's installer. As the DLL, which keeps only a pointer to that callback, it
-    holds it weakly: ctypes frees a callback that nothing in Python holds."""
+    update's installer. That callback must be a ``QUIT_CALLBACK``, a function pointer
+    of ctypes', which refuses to pass C a Python function. As the DLL, which keeps
+    only a pointer to it, the fake holds it weakly: ctypes frees a callback that
+    nothing in Python holds."""
 
     SET_KEY = "win_sparkle_set_eddsa_public_key"
     SET_QUIT = "win_sparkle_set_shutdown_request_callback"
@@ -863,6 +866,11 @@ class FakeWinSparkle:
         "win_sparkle_check_update_with_ui",
     )
     refuses_key = False
+    # winsparkle.h's win_sparkle_shutdown_request_callback_t, void (*)(void): ctypes
+    # keeps one class for a prototype, so the app's callback is of this one.
+    QUIT_CALLBACK = ctypes.CFUNCTYPE(None)
+    # ctypes' words for an argument it can't pass, as a Python function is.
+    NOT_A_C_FUNCTION = "argument 1: TypeError: Don't know how to convert parameter 1"
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
@@ -874,6 +882,8 @@ class FakeWinSparkle:
         return partial(self._call, name)
 
     def _call(self, name: str, *args: Any) -> int:
+        if name == self.SET_QUIT and not isinstance(args[0], self.QUIT_CALLBACK):
+            raise ctypes.ArgumentError(self.NOT_A_C_FUNCTION)
         if name == self.SET_QUIT:
             args = (weakref.ref(args[0]),)
         self.calls.append((name, args))

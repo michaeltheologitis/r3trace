@@ -5,10 +5,9 @@ import asyncio
 import logging
 import sys
 import threading
-import tomllib
 from collections.abc import Iterator
-from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import toga
@@ -17,8 +16,8 @@ from r3trace import __version__
 from r3trace.app import updates, winsparkle
 from tests.fakes import FakeCommand, FakeCommands, FakeWinSparkle
 
-PYPROJECT = Path(__file__).parents[2] / "pyproject.toml"
 AUTHOR = "Michael Theologitis"
+STARTED = "WinSparkle's updater started: Check for Updates… is in the Help menu."
 TIMEOUT_SECONDS = 10
 
 
@@ -46,6 +45,7 @@ def app() -> Iterator[SimpleNamespace]:
         asked.set()
 
     yield SimpleNamespace(
+        author=AUTHOR,
         formal_name="R3Trace",
         commands=commands,
         loop=loop,
@@ -62,7 +62,7 @@ def app() -> Iterator[SimpleNamespace]:
 def test_winsparkle_is_given_the_apps_details_its_feed_and_its_key_then_started(
     winsparkle_dll: FakeWinSparkle, app: SimpleNamespace
 ):
-    winsparkle.start(app, AUTHOR)  # pyright: ignore[reportArgumentType]
+    winsparkle.start(app)  # pyright: ignore[reportArgumentType]
     # str reaches C as a wide string and bytes as a char one, as each function reads.
     assert winsparkle_dll.calls[:3] == [
         ("win_sparkle_set_app_details", (AUTHOR, "R3Trace", __version__)),
@@ -76,7 +76,7 @@ def test_winsparkle_is_given_the_apps_details_its_feed_and_its_key_then_started(
 def test_with_winsparkle_the_help_menu_checks_for_updates_right_after_about(
     winsparkle_dll: FakeWinSparkle, app: SimpleNamespace
 ):
-    winsparkle.start(app, AUTHOR)  # pyright: ignore[reportArgumentType]
+    winsparkle.start(app)  # pyright: ignore[reportArgumentType]
     about, command = app.commands.values()
     assert command.text == "Check for Updates…"
     placement = (command.group, command.section, command.order)
@@ -88,14 +88,25 @@ def test_with_winsparkle_the_help_menu_checks_for_updates_right_after_about(
 def test_asked_to_quit_for_an_update_on_winsparkles_thread_the_app_quits_on_its_loops(
     winsparkle_dll: FakeWinSparkle, app: SimpleNamespace
 ):
-    winsparkle.start(app, AUTHOR)  # pyright: ignore[reportArgumentType]
+    winsparkle.start(app)  # pyright: ignore[reportArgumentType]
     threading.Thread(target=winsparkle_dll.ask_to_quit).start()
     assert app.asked.wait(TIMEOUT_SECONDS)
     assert app.exits == [app.loop_thread]
 
 
+def test_once_winsparkle_has_started_the_app_logs_that_its_updater_started(
+    winsparkle_dll: FakeWinSparkle,
+    app: SimpleNamespace,
+    caplog: pytest.LogCaptureFixture,
+):
+    with caplog.at_level(logging.INFO, logger="r3trace"):
+        winsparkle.start(app)  # pyright: ignore[reportArgumentType]
+    records = [(r.levelname, r.getMessage()) for r in caplog.records]
+    assert records == [("INFO", STARTED)]
+
+
 def warned(caplog: pytest.LogCaptureFixture) -> str:
-    """The one line the app logged, a warning."""
+    """The one line the app logged, a warning: so not that its updater started."""
     ((level, message),) = [(r.levelname, r.getMessage()) for r in caplog.records]
     assert level == "WARNING"
     return message
@@ -106,7 +117,7 @@ def test_an_app_with_no_winsparkle_dll_runs_without_updates_and_logs_why(
 ):
     # No fake DLL beside the app: ctypes looks for a real one, which no system has.
     with caplog.at_level(logging.INFO, logger="r3trace"):
-        winsparkle.start(app, AUTHOR)  # pyright: ignore[reportArgumentType]
+        winsparkle.start(app)  # pyright: ignore[reportArgumentType]
     assert list(app.commands) == [FakeCommand.ABOUT]
     message = warned(caplog)
     assert message.startswith("WinSparkle.dll didn't load (")
@@ -121,24 +132,24 @@ def test_an_app_whose_winsparkle_refuses_its_key_runs_without_updates_and_logs_w
 ):
     monkeypatch.setattr(FakeWinSparkle, "refuses_key", True)
     with caplog.at_level(logging.INFO, logger="r3trace"):
-        winsparkle.start(app, AUTHOR)  # pyright: ignore[reportArgumentType]
+        winsparkle.start(app)  # pyright: ignore[reportArgumentType]
     assert list(app.commands) == [FakeCommand.ABOUT]
     assert ("win_sparkle_init", ()) not in winsparkle_dll.calls
     refused = f"WinSparkle.dll takes no key {winsparkle.PUBLIC_KEY}"
     assert warned(caplog) == f"{refused}: {updates.NO_UPDATES}."
 
 
-def test_the_windows_app_trusts_the_key_the_mac_apps_updates_are_signed_with():
-    config = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
-    info = config["tool"]["briefcase"]["app"]["r3trace"]["macOS"]["info"]
-    assert winsparkle.PUBLIC_KEY == info["SUPublicEDKey"]
+def test_the_windows_app_trusts_the_key_the_mac_apps_updates_are_signed_with(
+    mac_info: dict[str, Any],
+):
+    assert winsparkle.PUBLIC_KEY == mac_info["SUPublicEDKey"]
 
 
-def test_the_windows_apps_feed_is_beside_the_mac_apps_on_the_latest_release():
-    config = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
-    info = config["tool"]["briefcase"]["app"]["r3trace"]["macOS"]["info"]
+def test_the_windows_apps_feed_is_beside_the_mac_apps_on_the_latest_release(
+    mac_info: dict[str, Any],
+):
     mac_feed = "/appcast.xml"
-    assert info["SUFeedURL"].startswith("https://")
-    assert info["SUFeedURL"].endswith(mac_feed)
-    beside = info["SUFeedURL"].removesuffix(mac_feed)
+    assert mac_info["SUFeedURL"].startswith("https://")
+    assert mac_info["SUFeedURL"].endswith(mac_feed)
+    beside = mac_info["SUFeedURL"].removesuffix(mac_feed)
     assert winsparkle.FEED == f"{beside}/appcast-windows.xml"
