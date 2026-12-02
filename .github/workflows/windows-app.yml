@@ -596,8 +596,12 @@ jobs:
     needs: check
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # An empty name is no environment: no approval and no secrets.
-    environment: ${{ inputs.sign && 'macos-signing' || '' }}
+    # An empty name is no environment: no approval and no secrets. No deployment: the
+    # Mac app's job is macos-signing's one entry in the repository's Deployments, which
+    # a second, from here, would show as inactive.
+    environment:
+      name: ${{ inputs.sign && 'macos-signing' || '' }}
+      deployment: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
