@@ -11,9 +11,12 @@
 
 **Inspectable long-context reasoning with evidence attribution.**
 
-Ask a question across a collection of documents. R3Trace finds and organizes the relevant
-information, reasons over it to answer your question, and lets you trace the answer back to
-the original sources to see how it got there.
+Ask questions over very large document collections and see how the answers came to be.
+R3Trace finds, organizes, and connects information across your documents, tracing each answer
+back to the original source passages.
+
+Use R3Trace from Python or simply upload your documents to the interactive workspace, ask
+questions, and visually explore the evidence. No technical expertise needed!
 
 ![R3Trace's Mac app, in real time: a folder holding a spreadsheet, three PDFs and a Word file is dropped on the panel and shows as a file tree, then a loose inspection schedule is dropped beside it; a run asks which site logged the most equipment incidents, who maintains it and when its next inspection is, and the answer lights its trail through the tree; once its sentences are linked to their evidence, hovering each sentence draws its own path in blue over the lit trail, clicking the second lists its three quotes from three documents, and a quote opens the Riverside PDF with it marked](https://raw.githubusercontent.com/michaeltheologitis/r3trace/main/docs/demo.webp)
 
