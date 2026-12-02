@@ -21,14 +21,16 @@ On the Mac the window's title bar is hidden, all but its traffic lights, which s
 the page's top row (``hide_title_bar``), and the app updates itself through Sparkle
 (:mod:`r3trace.app.updates`), opening without updates whatever stops them.
 
-On Windows (``WINDOWS``) the window keeps its title bar and has no updates. On a
-screen too small for it, it opens maximized (``fit_screen``). A second launch, which
-Windows makes where macOS shows the first, ends at once (``open_already``), having
-restored the first's window, if minimized, and brought it to the front
-(``bring_to_front``); while a first is quitting, its window hidden, such a launch
-shows nothing. Toga's web view, WebView2, has DevTools, the status bar and a
-browser's own keys turned off, and keeps its right-click menu, as the Mac's does
-(``without_browser_controls``). Closing the window or logging off ends the app as
+On Windows (``WINDOWS``) the window keeps its title bar. On a screen too small for
+it, it opens maximized (``fit_screen``), and once it is shown the app starts its
+updates, through WinSparkle (:mod:`r3trace.app.winsparkle`), running without them
+whatever stops them (``once_shown``). A second launch, which Windows makes where
+macOS shows the first, ends at once (``open_already``), having restored the first's
+window, if minimized, and brought it to the front (``bring_to_front``); while a first
+is quitting, its window hidden, such a launch shows nothing. Toga's web view,
+WebView2, has DevTools, the status bar and a browser's own keys turned off, and keeps
+its right-click menu, as the Mac's does (``without_browser_controls``). Closing the
+window, logging off, or WinSparkle's request to quit for an update ends the app as
 quitting does on the Mac, without WinForms' own teardown.
 """
 
@@ -47,7 +49,7 @@ from typing import Any, NoReturn, cast
 import toga
 from toga.constants import WindowState
 
-from r3trace.app import updates
+from r3trace.app import updates, winsparkle
 from r3trace.app.server import MAC_APP_KEY_SERVICE, QUIT_SECONDS, SAVE_DIALOG, serve
 from r3trace.logging_setup import configure_logging, get_logger
 
@@ -354,6 +356,17 @@ def fit_screen(app: toga.App, **kwargs: Any) -> None:
         window.state = WindowState.MAXIMIZED
 
 
+def once_shown(app: toga.App, **kwargs: Any) -> None:
+    """Fit ``app``'s window to its screen (``fit_screen``), then start the app's
+    updates, on Windows, where Toga runs this once the window is shown: WinSparkle
+    centres its own windows on it. The app runs on whatever stops the updates."""
+    fit_screen(app)
+    try:
+        winsparkle.start(app)
+    except Exception:
+        logger.exception("WinSparkle's updater failed: %s.", updates.NO_UPDATES)
+
+
 def hide_windows(app: toga.App) -> None:
     """Hide ``app``'s windows, but one that is minimized or in full screen, which Toga
     refuses to hide and which stays as it is."""
@@ -451,7 +464,8 @@ def main() -> None:
 
     def end(app: toga.App, *args: Any, **kwargs: Any) -> NoReturn:
         # AppKit asks on a Dock Quit or a logout; Toga lets it end the app unstopped.
-        # On Windows, closing the window asks: WinForms' teardown once hung past 20 s.
+        # On Windows, closing the window asks, or WinSparkle for an update: WinForms'
+        # teardown once hung past 20 s.
         hide(app)
         stop()
         os._exit(0)
@@ -463,7 +477,7 @@ def main() -> None:
             app_name=APP_NAME,
             author=AUTHOR if WINDOWS else None,
             startup=page,
-            on_running=fit_screen if WINDOWS else None,
+            on_running=once_shown if WINDOWS else None,
             on_exit=end if WINDOWS else hide,
         )
         if not WINDOWS:

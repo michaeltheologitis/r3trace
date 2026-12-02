@@ -9,7 +9,8 @@ it checks the app's files and packages, loaded by that Python, not the app's own
 interpreter, which only that workflow's window steps run. There its code and packages
 are in APP itself, its compiled files are .pyd, its packages must hold none of pip's
 launchers (``no_launchers``), its store is Windows' Credential Manager, and nothing
-past the server's stop is checked.
+past the server's stop is checked. That the app starts WinSparkle, its key and all,
+the window's launch in windows-app.yml checks.
 
 It puts the app's code and packages on the path as the app's launcher does, and checks
 that the packages there but the project are exactly the ones CONSTRAINTS, the build's
