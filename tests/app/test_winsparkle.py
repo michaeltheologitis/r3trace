@@ -3,9 +3,10 @@ faked."""
 
 import asyncio
 import logging
+import os
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from types import SimpleNamespace
 from typing import Any
 
@@ -14,16 +15,45 @@ import toga
 
 from r3trace import __version__
 from r3trace.app import updates, winsparkle
+from r3trace.app.server import QUIT_SECONDS
 from tests.fakes import FakeCommand, FakeCommands, FakeWinSparkle
 
 AUTHOR = "Michael Theologitis"
 STARTED = "WinSparkle's updater started: Check for Updates… is in the Help menu."
 TIMEOUT_SECONDS = 10
+# How long after its start an update's .msi reached the app's files, in a trial.
+INSTALLER_AT_FILES_SECONDS = 12
 
 
 @pytest.fixture(autouse=True)
 def commands(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(toga, "Command", FakeCommand)
+
+
+class FakeTimer:
+    """threading's Timer, which never runs out: it keeps what it is made with, and
+    whether it was started, and as a daemon. Each one made is in ``made``."""
+
+    made: list["FakeTimer"]
+
+    def __init__(
+        self, interval: float, function: Callable[..., object], args: list[Any]
+    ) -> None:
+        self.interval, self.function, self.args = interval, function, args
+        self.daemon = self.started = False
+        self.made.append(self)
+
+    def start(self) -> None:
+        self.started = True
+
+
+@pytest.fixture(autouse=True)
+def timers(monkeypatch: pytest.MonkeyPatch) -> list[FakeTimer]:
+    """The timers made, none of which runs out: the app's would end pytest's process."""
+    made: list[FakeTimer] = []
+    monkeypatch.setattr(FakeTimer, "made", made, raising=False)
+    monkeypatch.setattr(threading, "Timer", FakeTimer)
+    return made
 
 
 @pytest.fixture
@@ -92,6 +122,25 @@ def test_asked_to_quit_for_an_update_on_winsparkles_thread_the_app_quits_on_its_
     threading.Thread(target=winsparkle_dll.ask_to_quit).start()
     assert app.asked.wait(TIMEOUT_SECONDS)
     assert app.exits == [app.loop_thread]
+
+
+def test_asked_to_quit_for_an_update_the_app_sets_a_timer_that_ends_a_stuck_process(
+    winsparkle_dll: FakeWinSparkle,
+    app: SimpleNamespace,
+    timers: list[FakeTimer],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    exits: list[int] = []
+    monkeypatch.setattr(os, "_exit", exits.append)
+    winsparkle.start(app)  # pyright: ignore[reportArgumentType]
+    assert timers == []
+    winsparkle_dll.ask_to_quit()
+    (timer,) = timers
+    assert (timer.started, timer.daemon) == (True, True)
+    assert QUIT_SECONDS < timer.interval < INSTALLER_AT_FILES_SECONDS
+    assert exits == []
+    timer.function(*timer.args)
+    assert exits == [0]
 
 
 def test_once_winsparkle_has_started_the_app_logs_that_its_updater_started(
