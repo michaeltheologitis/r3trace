@@ -25,7 +25,7 @@ the original sources to see how it got there.
 
 [Download R3Trace](https://github.com/michaeltheologitis/r3trace/releases/latest/download/R3Trace.dmg), double-click it, and drag R3Trace to Applications.
 
-<img src="https://raw.githubusercontent.com/michaeltheologitis/r3trace/main/docs/install.png" width="480" alt="The R3Trace disk image window: drag R3Trace onto the Applications folder">
+<img src="https://raw.githubusercontent.com/michaeltheologitis/r3trace/main/docs/install.png" width="240" alt="The R3Trace disk image window: drag R3Trace onto the Applications folder">
 
 
 #### Brew
