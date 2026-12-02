@@ -355,6 +355,11 @@ p { margin: 0; }
   gap: 2ch;
   color: var(--dim);
 }
+.zoom { display: flex; gap: 1ch; }
+/* As wide as its widest, 250%, so that + stays where it is as the percent changes. */
+#zoom-level { min-width: 4ch; text-align: center; }
+/* Its target reaches the percent, so its focus ring is drawn inside it. */
+.zoom .btn { outline-offset: -2px; }
 
 .inspector, .settings, .save-note, .claim-note, .cap-note {
   overflow: auto;
@@ -596,8 +601,8 @@ mark[title] { cursor: help; }
 .log { color: var(--dim); }
 .log-head { grid-template-columns: 2ch 2ch minmax(0, 1fr); }
 /* A 24px target, centred on the glyph column, that doesn't grow its line: a log's chevron, the mark that opens an
-   answer's node, or ⓘ. */
-.log-toggle, .answer-mark, #cap-note-btn {
+   answer's node, ⓘ, or the panel's − and +. */
+.log-toggle, .answer-mark, #cap-note-btn, .zoom .btn {
   display: grid;
   place-items: center;
   width: 24px;
@@ -660,8 +665,8 @@ mark[title] { cursor: help; }
 #model-hint { align-self: flex-start; }
 .ask-actions { display: flex; gap: 2ch; margin-left: auto; }
 .run-btn { font-weight: 600; }
-/* In the row, its target keeps the glyph's own width of the gap on either side. */
-#cap-note-btn { margin: calc((1lh - 24px) / 2) calc((1ch - 24px) / 2); }
+/* In a row, the target keeps the glyph's own width of the gap on either side. */
+#cap-note-btn, .zoom .btn { margin: calc((1lh - 24px) / 2) calc((1ch - 24px) / 2); }
 #cap-note-btn[aria-expanded="true"] { color: var(--fg); }
 .note { padding: 0 2ch 0.7em; color: var(--dim); }
 
