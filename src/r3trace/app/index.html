@@ -84,7 +84,11 @@
         <div class="panel-tools">
           <button class="btn" id="arrange-btn" type="button">arrange</button>
           <button class="btn" id="fit-btn" type="button">fit</button>
-          <span id="zoom-level">100%</span>
+          <span class="zoom">
+            <button class="btn" id="zoom-out-btn" type="button" aria-label="zoom out" title="zoom out">−</button>
+            <span id="zoom-level">100%</span>
+            <button class="btn" id="zoom-in-btn" type="button" aria-label="zoom in" title="zoom in">+</button>
+          </span>
         </div>
         <div class="inspector" id="inspector" role="dialog" aria-label="Details" tabindex="-1" hidden></div>
       </div>

@@ -2248,6 +2248,7 @@
   const LABEL_MAX = 24;
   const NODE_PAD_PX = 12;
   const ZOOM = { min: 0.05, max: 2.5, fitMax: 1.15 };
+  const ZOOM_STEP = 1.25;
   // About this many rows fit a laptop's panel readably, so a tab of more documents folds those with nothing relevant.
   const FOLD_FROM_DOCS = 10;
   const MIN_FOLD = 3;
@@ -3507,6 +3508,13 @@
     view.x = px - wx * next;
     view.y = py - wy * next;
     applyView();
+  }
+
+  // A click on − or +: about the panel's centre, and the user's own move, as a wheel's zoom is.
+  /** @param {number} factor */
+  function zoomBy(factor) {
+    zoomAt(panel.clientWidth / 2, panel.clientHeight / 2, state.shown.view.k * factor);
+    state.shown.userMoved = true;
   }
 
   function measureCharWidth() {
@@ -8043,6 +8051,8 @@
     $('keys').addEventListener('focusout', (e) => document.hasFocus() && groupOf(e.target) !== groupOf(e.relatedTarget) && commit(groupOf(e.target)));
     $('keys').addEventListener('keydown', (e) => e.key === 'Enter' && !e.isComposing && commit(groupOf(e.target), true));
     $('fit-btn').addEventListener('click', refit);
+    $('zoom-out-btn').addEventListener('click', () => zoomBy(1 / ZOOM_STEP));
+    $('zoom-in-btn').addEventListener('click', () => zoomBy(ZOOM_STEP));
     $('replay-btn').addEventListener('click', () => state.shown.run && playRun(runTab(state.shown)));
     $('run-tabs').addEventListener('keydown', onTabKey);
     $('new-tab-btn').addEventListener('click', () => {

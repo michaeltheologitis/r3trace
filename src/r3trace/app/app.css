@@ -355,6 +355,9 @@ p { margin: 0; }
   gap: 2ch;
   color: var(--dim);
 }
+.zoom { display: inline-flex; gap: 1ch; }
+/* A box wider than its glyph, to hit: the margin takes back the room, and the focus ring, inside it, clears the percent. */
+.zoom .btn { min-width: 3ch; margin-inline: -1ch; outline-offset: -2px; }
 
 .inspector, .settings, .save-note, .claim-note, .cap-note {
   overflow: auto;
