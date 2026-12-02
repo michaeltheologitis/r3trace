@@ -2450,11 +2450,13 @@ const ZOOM_STEP = 1.25;
 const ZOOM_LIMITS = { min: 0.05, max: 2.5 };
 // Enough clicks to take the zoom from one limit to the other, and so to a limit from anywhere.
 const CLICKS_TO_LIMIT = Math.ceil(Math.log(ZOOM_LIMITS.max / ZOOM_LIMITS.min) / Math.log(ZOOM_STEP));
-// The two buttons in the order Tab reaches them after fit: each one's name, and what its click multiplies the zoom by.
+// The two buttons in the order Tab reaches them after fit: each one's name, what its click multiplies the zoom by, and where it stops.
 const ZOOM_BUTTONS = [
-  { id: 'zoom-out-btn', name: 'zoom out', by: 1 / ZOOM_STEP },
-  { id: 'zoom-in-btn', name: 'zoom in', by: ZOOM_STEP },
+  { id: 'zoom-out-btn', name: 'zoom out', by: 1 / ZOOM_STEP, stop: ZOOM_LIMITS.min },
+  { id: 'zoom-in-btn', name: 'zoom in', by: ZOOM_STEP, stop: ZOOM_LIMITS.max },
 ];
+// More documents than the view one click in from an empty panel's has room for.
+const FIRST_DOCS = 8;
 const [ZOOM_SLACK] = VIEW_SLACK;
 const percent = (k) => `${Math.round(k * 100)}%`;
 // The zoom as the panel draws it and as its percent says it.
@@ -2463,59 +2465,61 @@ const zoomShown = async (page) => ({ k: await zoom(page), says: await page.textC
 const steppedBy = (now, before, by) => Math.abs(now.k - before.k * by) <= ZOOM_SLACK && now.says === percent(now.k);
 // Whether a place from the panel's centre is `before`'s, `by` times as far out each way.
 const scaledBy = (now, before, by) => ['x', 'y'].every((axis) => Math.abs(now[axis] - before[axis] * by) <= ALIGNED_PX);
-// In-page: the frame after next, by when the panel has refitted to a new size if it is going to.
-const twoFrames = () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
 
-// Node `id`'s icon on screen, from the panel's centre.
-async function fromPanelCentre(page, id) {
-  const [node, panel] = [await centre(page, id), await boxCentre(page, '#panel')];
-  return { x: node.x - panel.x, y: node.y - panel.y };
+// In-page: whether the focused control shows its focus ring, and no further out than its own box.
+function focusRingInside() {
+  const el = document.activeElement;
+  const style = getComputedStyle(el);
+  return el.matches(':focus-visible') && style.outlineStyle !== 'none' && parseFloat(style.outlineOffset) + parseFloat(style.outlineWidth) <= 0;
 }
 
 async function zoomButtons() {
   await withPage('zoom', {}, async (page) => {
-    const click = async (id, times = 1) => {
-      for (let i = 0; i < times; i += 1) await page.click(`#${id}`);
+    // The zoom, and the first document's icon from the panel's centre: up and left of it, so a zoom about any other point would move it elsewhere.
+    const shown = async () => {
+      const [node, panel] = [await centre(page, 'doc-0'), await boxCentre(page, '#panel')];
+      return { ...(await zoomShown(page)), x: node.x - panel.x, y: node.y - panel.y };
     };
-    // The first document is up and left of the panel's centre, so a zoom about any other point would move it elsewhere.
-    const place = () => fromPanelCentre(page, 'doc-0');
-
-    const fitted = await zoomShown(page);
-    await click('zoom-in-btn');
-    const raised = await zoomShown(page);
-    await click('zoom-out-btn');
-    const lowered = await zoomShown(page);
-    const stepsName = `+ raises the panel's zoom and the percent beside it by one step, ×${ZOOM_STEP}, and − lowers them by the same step`;
-    check('zoom', stepsName, steppedBy(raised, fitted, ZOOM_STEP) && steppedBy(lowered, raised, 1 / ZOOM_STEP), `${fitted.says} → ${raised.says} → ${lowered.says}`);
-
-    const places = [await place()];
-    for (const id of ['zoom-in-btn', 'zoom-out-btn']) {
-      await click(id);
-      places.push(await place());
+    const views = [await shown()];
+    for (const { id } of ZOOM_BUTTONS) {
+      await page.click(`#${id}`);
+      views.push(await shown());
     }
-    const [start, further, back] = places;
-    const aboutCentre = Math.hypot(start.x, start.y) > 0 && scaledBy(further, start, ZOOM_STEP) && scaledBy(back, further, 1 / ZOOM_STEP);
-    const centreName = "a click on + or − zooms about the panel's centre: a node's place from there only grows or shrinks by the step, so what the drawing shows at the centre stays there";
-    check('zoom', centreName, aboutCentre, places.map(({ x, y }) => `${Math.round(x)},${Math.round(y)}`).join(' → '));
+    const eachStep = (holds) => ZOOM_BUTTONS.every(({ by }, i) => holds(views[i + 1], views[i], by));
+    const stepsName = `− lowers the panel's zoom and the percent beside it by one step, ÷${ZOOM_STEP}, and + raises them by the same step`;
+    check('zoom', stepsName, eachStep(steppedBy), views.map((view) => view.says).join(' → '));
+    const centreName = "a click on − or + zooms about the panel's centre: a node's place from there only shrinks or grows by the step, so what the drawing shows at the centre stays there";
+    check('zoom', centreName, Math.hypot(views[0].x, views[0].y) > 0 && eachStep(scaledBy), views.map(({ x, y }) => `${Math.round(x)},${Math.round(y)}`).join(' → '));
 
     const stops = [];
-    for (const id of ['zoom-in-btn', 'zoom-out-btn']) {
-      await click(id, CLICKS_TO_LIMIT);
-      const [reached, at] = [await zoomShown(page), await place()];
-      await click(id);
-      stops.push({ ...reached, stays: isDeepStrictEqual(await zoomShown(page), reached) && scaledBy(await place(), at, 1) });
+    for (const { id } of ZOOM_BUTTONS) {
+      for (let clicks = 0; clicks < CLICKS_TO_LIMIT; clicks += 1) await page.click(`#${id}`);
+      const [reached, held] = [await zoomShown(page), await transform(page)];
+      await page.click(`#${id}`);
+      stops.push({ ...reached, stays: (await transform(page)) === held });
     }
-    const limits = [ZOOM_LIMITS.max, ZOOM_LIMITS.min].map((k) => ({ k, says: percent(k), stays: true }));
-    const limitsName = `clicked again and again, + stops at ${percent(ZOOM_LIMITS.max)} and − at ${percent(ZOOM_LIMITS.min)}, where one more click moves nothing`;
+    const limits = ZOOM_BUTTONS.map(({ stop }) => ({ k: stop, says: percent(stop), stays: true }));
+    const limitsName = `clicked again and again, − stops at ${percent(ZOOM_LIMITS.min)} and + at ${percent(ZOOM_LIMITS.max)}, where one more click moves nothing`;
     check('zoom', limitsName, isDeepStrictEqual(stops, limits), JSON.stringify(stops));
 
+    // From the other button's stop, so the percent between them goes from its narrowest to its widest, and back.
+    const ends = [];
+    for (const { id } of ZOOM_BUTTONS) {
+      const still = await boxCentre(page, `#${id}`);
+      for (let clicks = 0; clicks < CLICKS_TO_LIMIT; clicks += 1) await page.mouse.click(still.x, still.y);
+      ends.push(await page.textContent('#zoom-level'));
+    }
+    const stillName = 'a pointer held still on − or +, clicking, takes the zoom all the way to its stop: neither button moves from under it as the percent between them changes width';
+    check('zoom', stillName, isDeepStrictEqual(ends, ZOOM_BUTTONS.map(({ stop }) => percent(stop))), ends.join(', '));
+
     await page.click('#fit-btn');
-    await page.focus('#fit-btn');
     const keyed = [];
+    const rings = [];
     for (const { name, by } of ZOOM_BUTTONS) {
       const named = await page.getByRole('button', { name, exact: true }).evaluateAll((els) => els.map((el) => el.id));
       await page.keyboard.press('Tab');
       const reached = await focusedId(page);
+      rings.push(await page.evaluate(focusRingInside));
       const before = await zoomShown(page);
       await page.keyboard.press('Enter');
       keyed.push({ named, reached, stepped: steppedBy(await zoomShown(page), before, by) });
@@ -2524,24 +2528,37 @@ async function zoomButtons() {
     const keysName = `− and + are buttons named ${ZOOM_BUTTONS.map((button) => button.name).join(' and ')}, the next stops after fit, and Enter on each zooms a step`;
     check('zoom', keysName, isDeepStrictEqual(keyed, usable), JSON.stringify(keyed));
 
-    const boxes = await Promise.all(['fit-btn', ...ZOOM_BUTTONS.map((button) => button.id)].map((id) => rect(page, `#${id}`)));
-    const wide = boxes.slice(1).every((box) => box.width >= MIN_TARGET_PX);
-    const apart = boxes.every((a, i) => boxes.slice(i + 1).every((b) => !overlap(a, b)));
-    const targetName = `− and + are each at least ${MIN_TARGET_PX} px wide, and their two boxes and fit's don't overlap`;
-    check('zoom', targetName, wide && apart, boxes.map((box) => `${box.left}–${box.right}`).join(', '));
+    const [fit, level, ...targets] = await Promise.all(['fit-btn', 'zoom-level', ...ZOOM_BUTTONS.map((button) => button.id)].map((id) => rect(page, `#${id}`)));
+    const row = [fit, level, ...targets];
+    const big = targets.every((box) => box.width >= MIN_TARGET_PX && box.height >= MIN_TARGET_PX);
+    const apart = row.every((a, i) => row.slice(i + 1).every((b) => !overlap(a, b)));
+    const targetName = `− and + are each at least ${MIN_TARGET_PX} px each way and show their focus ring inside that box, and no two of their boxes, the percent's and fit's overlap`;
+    const targetDetail = `${targets.map((box) => `${box.width}×${box.height}`).join(', ')}; rings inside: ${rings.join(', ')}; ${row.toSorted((a, b) => a.left - b.left).map((box) => `${box.left}–${box.right}`).join(', ')}`;
+    check('zoom', targetName, big && rings.every(Boolean) && apart, targetDetail);
 
     await page.click('#fit-btn');
     const tall = await zoom(page);
-    await click('zoom-in-btn');
+    await page.click('#zoom-in-btn');
     const stepped = await transform(page);
     // Short enough that height bounds the fit, so a fit here would change the zoom.
     await page.setViewportSize(SHORT_DESKTOP);
-    await page.evaluate(twoFrames);
+    await nextFrame(page);
     const resized = await transform(page);
     await page.click('#fit-btn');
     const short = await zoom(page);
-    const ownName = "a zoom by a button is the user's own view, as a wheel's is: resizing the window leaves it where it was, until fit";
+    const ownName = "a zoom by a button is the user's own view: resizing the window leaves it where it was, until fit";
     check('zoom', ownName, resized === stepped && short < tall, `${stepped}, then ${resized} at ${SHORT_DESKTOP.width}×${SHORT_DESKTOP.height}; fit ${percent(short)} there, ${percent(tall)} before`);
+  });
+  await withPage('zoom', { sample: false }, async (page) => {
+    await pressRemoveAll(page);
+    await page.click('#zoom-in-btn');
+    await page.setInputFiles('#file-input', Array.from({ length: FIRST_DOCS }, (_, i) => memo(`memo_${i + 1}.txt`, `Memo ${i + 1}.\n`)));
+    await filesCounted(page, FIRST_DOCS);
+    const frame = await page.evaluate(panelBox);
+    const icons = await page.$$eval('#world .node.doc .icon', (els) => els.map((el) => el.getBoundingClientRect().toJSON()));
+    const within = icons.filter((icon) => inside(icon, frame)).length;
+    const firstName = `a zoom on an empty panel doesn't stop the fit of its first documents: after a click on +, ${FIRST_DOCS} files added all show their icons inside the panel`;
+    check('zoom', firstName, icons.length === FIRST_DOCS && within === FIRST_DOCS, `${within} of ${icons.length} icons inside, at ${await page.textContent('#zoom-level')}`);
   });
 }
 

@@ -3510,7 +3510,6 @@
     applyView();
   }
 
-  // A click on − or +: about the panel's centre, and the user's own move, as a wheel's zoom is.
   /** @param {number} factor */
   function zoomBy(factor) {
     zoomAt(panel.clientWidth / 2, panel.clientHeight / 2, state.shown.view.k * factor);
@@ -7091,6 +7090,8 @@
     // Taken now, as files can be removed while a batch is read; files added over the sample memos take their place.
     tab.files = byFolder([...tab.files.filter((f) => !f.sample), ...read]);
     const added = `${plural(read.length, 'file')} added`;
+    // An empty panel had nothing to keep in view, so however its view was moved, its first documents are fitted.
+    if (!tab.nodes.size) tab.userMoved = false;
     filesChanged(tab, skipped ? `${added}; ${skipped} skipped` : added);
   }
 
