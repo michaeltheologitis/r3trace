@@ -36,7 +36,7 @@ brew install michaeltheologitis/r3trace/r3trace
 
 Either way, R3Trace updates itself: **R3Trace → Check for Updates…**
 
-### Windows
+### Windows (10, 11)
 
 [Download R3Trace](https://github.com/michaeltheologitis/r3trace/releases/latest/download/R3Trace.msi), double-click it, and follow the setup.
 
