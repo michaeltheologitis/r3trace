@@ -2632,7 +2632,7 @@ wheels = [
 
 [[package]]
 name = "r3trace"
-version = "0.6.62"
+version = "0.6.63"
 source = { editable = "." }
 dependencies = [
     { name = "beautifulsoup4" },
