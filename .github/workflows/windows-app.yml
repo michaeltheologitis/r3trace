@@ -2,7 +2,9 @@ name: Windows app
 
 # Unsigned unless `sign` is set: only a run on main or a v* tag, through the
 # windows-signing environment, may sign, with Azure Artifact Signing, which trusts that
-# environment's OIDC token (no stored secret).
+# environment's OIDC token (no stored secret). The app's update feed is then signed
+# with the key that signs the Mac app's updates, SPARKLE_PRIVATE_KEY, in a job of its
+# own, in the macos-signing environment, which holds that key.
 on:
   pull_request:
     paths:
@@ -25,6 +27,12 @@ on:
       sign:
         type: boolean
         default: false
+      # The release's, for its update feed.
+      notes:
+        type: string
+        default: ""
+    secrets:
+      SPARKLE_PRIVATE_KEY: {required: false}
 
 permissions:
   contents: read
@@ -72,6 +80,10 @@ env:
     Python Software Foundation
     Microsoft Corporation
     Microsoft Windows Software Compatibility Publisher
+  # WinSparkle, which the app updates itself with (r3trace.app.winsparkle): its
+  # release's WinSparkle-0.9.4.zip, by its SHA-256.
+  WINSPARKLE_VERSION: "0.9.4"
+  WINSPARKLE_SHA256: 6037df37fc263bd1650a1c4949681a9d40ffe991d01f35892a406cb5d103c976
   # For each call of signtool, and one call signs all the app's code; the signing
   # action's own limit is 300.
   SIGNING_SECONDS: "1200"
@@ -83,6 +95,9 @@ env:
   # it couldn't turn off WebView2's browser controls.
   HANDLER_ERROR: Error in handler
   CONTROLS_KEPT: The web view keeps its browser's controls
+  # What the app's log must hold: its line once WinSparkle has taken the app's key and
+  # started.
+  UPDATER_STARTED: WinSparkle's updater started
 
 jobs:
   # Builds the app, signs it when asked, and packages it. In a signed run every step
@@ -137,6 +152,19 @@ jobs:
         run: |
           tokenizers="$BUNDLE/app_packages/litellm/litellm_core_utils/tokenizers"
           "$BRIEFCASE/python.exe" -I .github/windows/lf_tokenizers.py "$tokenizers" "$tokenizers"
+      # Beside R3Trace.exe, where Windows finds the DLL the app loads by its name, with
+      # WinSparkle's licence and that of Expat, which its DLL is built with. Unpacked
+      # by Python's zipfile, never run. Before the list of code to sign: the DLL comes
+      # with no signature, so a signed run signs it as the app's own.
+      - name: Add WinSparkle to the app, from its release, by the checksum pinned here
+        run: |
+          release="WinSparkle-$WINSPARKLE_VERSION"
+          curl -fsSL --retry 3 -o "build/$release.zip" "https://github.com/vslavik/winsparkle/releases/download/v$WINSPARKLE_VERSION/$release.zip"
+          echo "$WINSPARKLE_SHA256  build/$release.zip" | sha256sum -c -
+          "$BRIEFCASE/python.exe" -I -m zipfile -e "build/$release.zip" build
+          cp "build/$release/x64/Release/WinSparkle.dll" "$BUNDLE/"
+          cp "build/$release/COPYING" "$BUNDLE/WinSparkle-COPYING.txt"
+          cp "build/$release/COPYING.expat" "$BUNDLE/WinSparkle-COPYING.expat.txt"
       # After the build, so that pip and the build backend run with no Azure session to
       # use, though with the permission to ask for the token themselves.
       - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
@@ -429,6 +457,10 @@ jobs:
             Write-Output "::error::The app's logs hold what they must not: $($faults.Line -join ' | ')"
             exit 1
           }
+          if (-not (Select-String -Quiet -SimpleMatch $env:UPDATER_STARTED "$log.err")) {
+            Write-Output "::error::The app's log doesn't say that WinSparkle's updater started."
+            exit 1
+          }
       # What a user does with the window minimised: opens the app again, which starts a
       # second copy, and picks "Close window" on its taskbar button, which sends the
       # window WM_CLOSE.
@@ -460,6 +492,12 @@ jobs:
             Start-Sleep 2
             if (-not [Check.Win]::IsIconic($window)) { Fail "The app's window ($window) didn't minimise." }
           }
+          # On the app's second start WinSparkle asks, in a window over the app's, whether
+          # to check for updates by itself: answered here, no, where WinSparkle keeps
+          # its settings, which its first start, in the step above, must have left.
+          $updates = "HKCU:\Software\Michael Theologitis\R3Trace\WinSparkle"
+          if (-not (Test-Path $updates)) { Fail "WinSparkle left no settings at $updates on the app's first start." }
+          Set-ItemProperty -Path $updates -Name CheckForUpdates -Value "0"
           $app = Start-Process $exe -PassThru -RedirectStandardOutput "$log.out" -RedirectStandardError "$log.err"
           $null = $app.Handle
           # Once its page has asked for the keys, the window is there, loaded.
@@ -520,6 +558,7 @@ jobs:
             echo "| | |"
             echo "|---|---|"
             echo "| Version (the installed R3Trace.exe's) | $(pwsh -NoProfile -Command "(Get-Item -LiteralPath (Join-Path \$env:APP R3Trace.exe)).VersionInfo.ProductVersion") |"
+            echo "| WinSparkle | $(pwsh -NoProfile -Command "(Get-Item -LiteralPath (Join-Path \$env:APP WinSparkle.dll)).VersionInfo.ProductVersion") |"
             echo "| Signed by | ${SIGNED_BY:-nobody: unsigned} |"
             echo "| Installed in | \`$APP\` |"
             echo "| Installed app | $(du -sh "$APP" | cut -f1) |"
@@ -544,5 +583,78 @@ jobs:
         with:
           name: ${{ env.MSI_ARTIFACT }}
           path: checked/R3Trace.msi
+          if-no-files-found: error
+          retention-days: 14
+
+  # Writes the update feed for the .msi that passed the checks, in a job of its own: a
+  # job has one environment, and the update key is macos-signing's, where the Mac
+  # app's job signs its feed with it. This job has no permission to ask for a token,
+  # takes the .msi by the name the check job gave it, and runs nothing of the app's:
+  # pycryptodome alone, by its own uv.lock's hashes, and .github/windows/appcast.py.
+  feed:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # An empty name is no environment: no approval and no secrets.
+    environment: ${{ inputs.sign && 'macos-signing' || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          version: "0.13.7"
+          # The release's uv-x86_64-unknown-linux-gnu.tar.gz.sha256.
+          checksum: c5221ff41b7892bfc223543883600125f6a47fe845093e0f5bdff4f359196d83
+          enable-cache: false
+      - name: Install pycryptodome, which signs the feed, from its own uv.lock, by hash
+        run: |
+          uv export --project .github/windows --locked --no-emit-project --output-file "$RUNNER_TEMP/feed.txt"
+          uv venv --python "$APP_PYTHON_VERSION" "$RUNNER_TEMP/feed"
+          uv pip install --python "$RUNNER_TEMP/feed" --require-hashes --only-binary :all: -r "$RUNNER_TEMP/feed.txt"
+      # digest-mismatch: the action's default, said: a download that isn't what the
+      # check job uploaded fails here.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ env.MSI_ARTIFACT }}
+          path: dist
+          digest-mismatch: error
+      # WinSparkle shows HTML, so GitHub renders the notes, as it does a Markdown file:
+      # a paragraph's lines flow to the width of WinSparkle's window.
+      - name: Render the release's notes as HTML
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNED: ${{ inputs.sign }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          if [ "$SIGNED" != true ]; then
+            # No release, no notes: these stand in, so that the feed embeds some.
+            NOTES=${NOTES:-"**Sample notes.** A run that isn't signed embeds these in its feed."}
+          fi
+          # Empty notes, as from a body of only trailers: an empty file, and no notes
+          # in the feed.
+          : > "$RUNNER_TEMP/notes.html"
+          if [ -n "$NOTES" ]; then
+            gh api markdown -H "Accept: text/html" -f text="$NOTES" > "$RUNNER_TEMP/notes.html"
+          fi
+      # The key goes to this step alone, and to the script on its standard input. A
+      # run that isn't signed gets none, whatever the repository holds, and the script
+      # then signs with a throwaway key.
+      - name: Make the update feed
+        env:
+          SIGNED: ${{ inputs.sign }}
+          SPARKLE_PRIVATE_KEY: ${{ inputs.sign && secrets.SPARKLE_PRIVATE_KEY || '' }}
+        run: |
+          if [ "$SIGNED" = true ] && [ -z "$SPARKLE_PRIVATE_KEY" ]; then
+            echo "::error::macos-signing has no SPARKLE_PRIVATE_KEY."
+            exit 1
+          fi
+          printf '%s\n' "$SPARKLE_PRIVATE_KEY" | "$RUNNER_TEMP/feed/bin/python" -I .github/windows/appcast.py dist/R3Trace.msi "$RUNNER_TEMP/notes.html" dist/appcast-windows.xml
+          cat dist/appcast-windows.xml
+      # The feed alone: a caller takes the .msi under the name the check job gave it.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.sign && 'r3trace-windows-feed-signed' || 'r3trace-windows-feed' }}
+          path: dist/appcast-windows.xml
           if-no-files-found: error
           retention-days: 14

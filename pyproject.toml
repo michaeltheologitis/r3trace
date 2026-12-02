@@ -134,7 +134,9 @@ universal_build = false
 info.NSAppTransportSecurity.NSAllowsLocalNetworking = true
 # SUPublicEDKey's private key is in the macos-signing environment, as
 # SPARKLE_PRIVATE_KEY, and in Michael's keychain; should it be lost, a Developer ID
-# signed .dmg can still bring a new one.
+# signed .dmg can still bring a new one. The Windows app trusts the same key, as
+# r3trace.app.winsparkle's PUBLIC_KEY, and .github/windows/appcast.py checks the
+# Windows feed's signature against this one.
 info.SUFeedURL = "https://github.com/michaeltheologitis/r3trace/releases/latest/download/appcast.xml"
 info.SUPublicEDKey = "Y0OgZCH+tOMwSpNxMk+mbWL9//i+DHpsvDREzuwaHUU="
 info.SUVerifyUpdateBeforeExtraction = true

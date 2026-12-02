@@ -4,8 +4,10 @@ import json
 import os
 import re
 import threading
+import weakref
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, NamedTuple, Self
@@ -840,6 +842,48 @@ class FakeUpdaterController:
 
     def checkForUpdates(self, sender: object) -> None:
         self.checks += 1
+
+
+class FakeWinSparkle:
+    """WinSparkle.dll as ctypes loads it, with those of WinSparkle 0.9.4's functions
+    that the Windows app calls and no other: ``calls`` keeps each call, by its name,
+    with its arguments. It takes the key it is given unless it ``refuses_key``, and
+    ``ask_to_quit`` calls the app back as WinSparkle does once it has started an
+    update's installer. As the DLL, which keeps only a pointer to that callback, it
+    holds it weakly: ctypes frees a callback that nothing in Python holds."""
+
+    SET_KEY = "win_sparkle_set_eddsa_public_key"
+    SET_QUIT = "win_sparkle_set_shutdown_request_callback"
+    FUNCTIONS = (
+        "win_sparkle_set_app_details",
+        "win_sparkle_set_appcast_url",
+        SET_KEY,
+        SET_QUIT,
+        "win_sparkle_init",
+        "win_sparkle_check_update_with_ui",
+    )
+    refuses_key = False
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, tuple[Any, ...]]] = []
+
+    def __getattr__(self, name: str) -> Callable[..., int]:
+        if name not in self.FUNCTIONS:
+            # As ctypes raises for a function the DLL does not export.
+            raise AttributeError(f"function '{name}' not found")
+        return partial(self._call, name)
+
+    def _call(self, name: str, *args: Any) -> int:
+        if name == self.SET_QUIT:
+            args = (weakref.ref(args[0]),)
+        self.calls.append((name, args))
+        return int(name == self.SET_KEY and not self.refuses_key)
+
+    def ask_to_quit(self) -> None:
+        (held,) = [args[0] for name, args in self.calls if name == self.SET_QUIT]
+        quit_callback = held()
+        assert quit_callback is not None, "the app's callback was freed"
+        quit_callback()
 
 
 class FakeNSPoint(NamedTuple):

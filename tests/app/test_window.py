@@ -1,6 +1,6 @@
 """The desktop apps' window (r3trace.app.window), with Toga faked at the screen: the
-Mac app's, and with ``opened_on_windows`` the Windows app's, whose second launch
-meets a Windows faked at ctypes (``on_win32``)."""
+Mac app's, and with ``opened_on_windows`` the Windows app's, WinSparkle's DLL faked
+beside it, whose second launch meets a Windows faked at ctypes (``on_win32``)."""
 
 import asyncio
 import ctypes
@@ -26,6 +26,7 @@ import toga
 from toga.constants import WindowState
 from toga.types import Size
 
+from r3trace import __version__
 from r3trace.app import updates, window
 from r3trace.app.server import APP_KEY_SERVICE, MAC_APP_KEY_SERVICE, listen, serve
 from tests.fakes import (
@@ -36,6 +37,7 @@ from tests.fakes import (
     FakeLLM,
     FakeNSPoint,
     FakeObjC,
+    FakeWinSparkle,
     fake_ns_make_rect,
 )
 
@@ -392,12 +394,14 @@ class FakeApp:
     if any, as its settings would, and with ``saving_tab``, saves a tab as its page
     would, and with ``running``, starts a run on that model and waits for its call.
     Then, its window first put in ``quits_in``, if any, as the user would, it quits
-    as the app menu's Quit does, which ``on_exit`` allows or not, or with
-    ``quits_mid_save``, once the tab's Save dialog is open; or with
-    ``quits_from_dock``, as the Dock's Quit or a logout does, noting what that left
-    done, ``ended``, by the time it returns, if it does. Its event loop runs while the
-    page is read, as Toga's does. Once ``on_exit`` has answered, it notes what that
-    left done, ``quit_left``."""
+    as the app menu's Quit does and a closed main window, by ``request_exit``, which
+    ``on_exit`` allows or not, or with ``quits_mid_save``, once the tab's Save dialog
+    is open; or with ``quits_from_dock``, as the Dock's Quit or a logout does, noting
+    what that left done, ``ended``, by the time it returns, if it does; or it leaves
+    the quit to ``quits_from_thread``, called on a thread other than its loop's, as
+    WinSparkle asks an app to quit for an update. Its event loop runs while the page
+    is read, as Toga's does. Once ``on_exit`` has answered, it notes the thread that
+    asked, ``exit_thread``, and what that left done, ``quit_left``."""
 
     app: "FakeApp"
     screen = ROOMY_SCREEN
@@ -407,6 +411,7 @@ class FakeApp:
     quits_in: WindowState | None = None
     quits_mid_save = False
     quits_from_dock = False
+    quits_from_thread: Callable[[], None] | None = None
     exits: list[int]
 
     def __init__(
@@ -420,6 +425,7 @@ class FakeApp:
         on_running: Callable[..., None] | None,
         on_exit: Callable[..., bool],
     ) -> None:
+        self.formal_name = formal_name
         self.named = (formal_name, app_id, app_name)
         self.author = author
         self.startup = startup
@@ -457,11 +463,17 @@ class FakeApp:
             self._impl.cocoa_applicationShouldTerminate(self)
             hidden = not any(shown.visible for shown in self.windows)
             self.ended = (hidden, refuses(self.url), [*self.exits])
+        elif self.quits_from_thread is not None:
+            await asyncio.to_thread(self.quits_from_thread)
         else:
-            self.quits = self.on_exit(self)
-            hidden = not any(shown.visible for shown in self.windows)
-            self.quit_left = (hidden, refuses(self.url), [*self.exits])
+            self.request_exit()
         await reading
+
+    def request_exit(self) -> None:
+        self.exit_thread = threading.current_thread()
+        self.quits = self.on_exit(self)
+        hidden = not any(shown.visible for shown in self.windows)
+        self.quit_left = (hidden, refuses(self.url), [*self.exits])
 
     def read_page(self) -> None:
         base_url, fragment = self.url.split("/#")
@@ -494,8 +506,10 @@ def opened(monkeypatch: pytest.MonkeyPatch, objc: FakeObjC) -> list[FakeApp]:
 
 
 @pytest.fixture
-def opened_on_windows(monkeypatch: pytest.MonkeyPatch) -> list[FakeApp]:
-    """The apps the window opens, in the Windows app."""
+def opened_on_windows(
+    monkeypatch: pytest.MonkeyPatch, winsparkle_dll: FakeWinSparkle
+) -> list[FakeApp]:
+    """The apps the window opens, in the Windows app, WinSparkle.dll beside it."""
     monkeypatch.setattr(window, "WINDOWS", True)
     return opening(monkeypatch)
 
@@ -1187,6 +1201,66 @@ def test_on_windows_the_page_loads_whatever_stops_the_browser_controls_turning_o
     logged = capsys.readouterr().err
     assert window.BROWSER_CONTROLS_STAY in logged
     assert f"AttributeError: 'FakeWebView2' object has no attribute '{moved}'" in logged
+
+
+def test_on_windows_the_app_starts_its_updates_only_once_its_window_is_shown(
+    opened_on_windows: list[FakeApp],
+    winsparkle_dll: FakeWinSparkle,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    started = ("win_sparkle_init", ())
+    started_by_then: list[bool] = []
+    show = FakeWindow.show
+
+    def show_and_note(shown: FakeWindow) -> None:
+        show(shown)
+        started_by_then.append(started in winsparkle_dll.calls)
+
+    monkeypatch.setattr(FakeWindow, "show", show_and_note)
+    window.main()
+    (app,) = opened_on_windows
+    assert started_by_then == [False]
+    assert started in winsparkle_dll.calls
+    assert updates.CHECK_FOR_UPDATES in app.commands
+
+
+def test_on_windows_winsparkle_knows_the_app_by_its_author_name_and_version(
+    opened_on_windows: list[FakeApp], winsparkle_dll: FakeWinSparkle
+):
+    window.main()
+    details = (window.AUTHOR, window.FORMAL_NAME, __version__)
+    assert winsparkle_dll.calls[0] == ("win_sparkle_set_app_details", details)
+
+
+def test_on_windows_the_app_runs_on_whatever_stops_its_updates(
+    opened_on_windows: list[FakeApp],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    # A WinSparkle.dll older than 0.9, which takes no EdDSA key.
+    older = [f for f in FakeWinSparkle.FUNCTIONS if f != FakeWinSparkle.SET_KEY]
+    monkeypatch.setattr(FakeWinSparkle, "FUNCTIONS", older)
+    window.main()
+    (app,) = opened_on_windows
+    assert (app.page.status_code, app.keys.status_code) == (200, 200)
+    assert updates.CHECK_FOR_UPDATES not in app.commands
+    # The window's log, on stderr, with the traceback.
+    logged = capsys.readouterr().err
+    assert f"WinSparkle's updater failed: {updates.NO_UPDATES}." in logged
+    assert f"AttributeError: function '{FakeWinSparkle.SET_KEY}' not found" in logged
+
+
+def test_on_windows_winsparkles_request_to_quit_for_an_update_ends_the_app_as_a_close(
+    opened_on_windows: list[FakeApp],
+    winsparkle_dll: FakeWinSparkle,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(FakeApp, "quits_from_thread", winsparkle_dll.ask_to_quit)
+    window.main()
+    (app,) = opened_on_windows
+    hidden, stopped, exited = app.quit_left
+    assert (hidden, stopped, exited) == (True, True, [0])
+    assert app.exit_thread is app.main_thread
 
 
 def test_on_windows_toga_keeps_the_pages_settings_under_the_projects_author(

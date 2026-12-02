@@ -111,9 +111,28 @@ jobs:
       APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
       SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
 
+  # Before PyPI too, so that a Windows app that fails to build, to sign or to pass its
+  # checks publishes nothing. After build, whose checks of the tag and the version
+  # come before any signing. A called workflow can't raise its permissions, so this
+  # job grants the one its signing job needs, the OIDC token Azure Artifact Signing
+  # trusts, and no other.
+  windows-app:
+    needs: build
+    uses: ./.github/workflows/windows-app.yml
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      sign: ${{ needs.build.outputs.release == 'true' }}
+      notes: ${{ needs.build.outputs.notes }}
+    # The one secret its feed job needs, macos-signing's: named here, and resolved by
+    # that job, as for the Mac app.
+    secrets:
+      SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+
   publish:
     if: needs.build.outputs.release == 'true'
-    needs: [build, mac-app]
+    needs: [build, mac-app, windows-app]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
@@ -129,7 +148,7 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
 
   github-release:
-    needs: [build, mac-app, publish]
+    needs: [build, mac-app, windows-app, publish]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -145,7 +164,18 @@ jobs:
         with:
           name: r3trace-mac-app-signed
           path: dist/
-      # Its notes, not the update feed's, end with which Macs: Apple silicon only (pyproject's universal_build = false), LSMinimumSystemVersion 11.0.
+      # R3Trace.msi, by the name windows-app.yml gives it once its checks have passed,
+      # and the update feed that r3trace.app.winsparkle's FEED reads.
+      - uses: actions/download-artifact@v8
+        with:
+          name: r3trace-windows-app-signed
+          path: dist/
+      - uses: actions/download-artifact@v8
+        with:
+          name: r3trace-windows-feed-signed
+          path: dist/
+      # Its notes, not the update feeds', end with which Macs: Apple silicon only (pyproject's universal_build = false), LSMinimumSystemVersion 11.0.
+      # And with which PCs: the .msi's own launch condition, Briefcase's, is 64-bit Windows of build 10240, the first Windows 10, or later; its code is x64; and its window is WebView2, whose runtime Microsoft says Windows 11 includes and most Windows 10 devices have.
       - name: Create the GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -153,7 +183,8 @@ jobs:
           NOTES: ${{ needs.build.outputs.notes }}
         run: |
           mac="Mac app: R3Trace.dmg, for Macs with Apple silicon (M1 or later), macOS 11 or later."
-          body=$(printf '%s\n\n%s\n' "$NOTES" "$mac" | git stripspace)
+          windows="Windows app: R3Trace.msi, for 64-bit (x64) Windows 10 or 11, with Microsoft's WebView2 Runtime, which Windows 11 includes and most Windows 10 PCs have."
+          body=$(printf '%s\n\n%s\n\n%s\n' "$NOTES" "$mac" "$windows" | git stripspace)
           if [ "$GITHUB_REF_TYPE" = tag ]; then
             gh release create "$GITHUB_REF_NAME" dist/* --title "r3trace $VERSION" --notes "$body" --verify-tag
           else

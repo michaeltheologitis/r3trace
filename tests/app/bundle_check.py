@@ -8,8 +8,10 @@ with the runner's Python of the app's version, since the app has no python.exe: 
 it checks the app's files and packages, loaded by that Python, not the app's own
 interpreter, which only that workflow's window steps run. There its code and packages
 are in APP itself, its compiled files are .pyd, its packages must hold none of pip's
-launchers (``no_launchers``), its store is Windows' Credential Manager, and nothing
-past the server's stop is checked.
+launchers (``no_launchers``), its store is Windows' Credential Manager, and past the
+server's stop only this is checked: that the WinSparkle.dll beside the app takes the
+key the app gives it for its updates (``update_key_taken``). That the app starts
+WinSparkle, the window's launch in windows-app.yml checks.
 
 It puts the app's code and packages on the path as the app's launcher does, and checks
 that the packages there but the project are exactly the ones CONSTRAINTS, the build's
@@ -346,6 +348,18 @@ def no_downloads() -> None:
     tiktoken.load.read_file = download
 
 
+def update_key_taken(app: Path) -> str:
+    """The key the Windows app gives WinSparkle for its updates, which the
+    WinSparkle.dll in ``app`` must take, as it does only a key of an Ed25519 public
+    key's size."""
+    from r3trace.app.winsparkle import DLL, PUBLIC_KEY
+
+    sparkle = ctypes.CDLL(str(app / DLL))
+    if not sparkle.win_sparkle_set_eddsa_public_key(PUBLIC_KEY.encode()):
+        sys.exit(f"{DLL} takes no key {PUBLIC_KEY}")
+    return PUBLIC_KEY
+
+
 def answers(url: str) -> bool:
     try:
         urlopen(url, timeout=TIMEOUT_SECONDS).close()
@@ -412,6 +426,7 @@ def main(app: Path, constraints: Path, build_constraints: Path) -> None:
         sys.exit("the server still answers after its stop")
     print("stopped: nothing answers")
     if WINDOWS:
+        print(f"WinSparkle.dll takes the app's update key, {update_key_taken(app)}")
         return
     info = plistlib.loads((app / "Contents" / "Info.plist").read_bytes())
     identifier = info.get("CFBundleIdentifier")

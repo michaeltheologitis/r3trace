@@ -1,3 +1,4 @@
+import ctypes
 import hashlib
 import importlib.util
 import plistlib
@@ -9,7 +10,7 @@ from pathlib import Path
 import pytest
 import tiktoken.load
 
-from r3trace.app import serve
+from r3trace.app import serve, winsparkle
 from tests.app.bundle_check import (
     ENCRYPTED_PDF_TEXT,
     STORE,
@@ -23,8 +24,9 @@ from tests.app.bundle_check import (
     round_trip,
     unlike_sparkles_docs,
     update_feed,
+    update_key_taken,
 )
-from tests.fakes import FakeKeyring
+from tests.fakes import FakeKeyring, FakeWinSparkle
 
 # As `uv export` writes uv.lock's pins, with markers this Python always or never meets.
 CONSTRAINTS = """\
@@ -274,6 +276,37 @@ def test_no_launchers_passes_packages_whose_compiled_files_are_modules_and_libra
     (tmp_path / "_speedups.cp314-win_amd64.pyd").touch()
     (tmp_path / "ClrLoader.dll").touch()
     no_launchers(tmp_path)
+
+
+@pytest.fixture
+def loaded(monkeypatch: pytest.MonkeyPatch) -> dict[str, FakeWinSparkle]:
+    """Each library ctypes loads, a WinSparkle.dll, by the path it is loaded from."""
+    libraries: dict[str, FakeWinSparkle] = {}
+
+    def load(path: str) -> FakeWinSparkle:
+        return libraries.setdefault(path, FakeWinSparkle())
+
+    monkeypatch.setattr(ctypes, "CDLL", load)
+    return libraries
+
+
+def test_update_key_taken_is_the_apps_key_once_the_dll_in_the_app_takes_it(
+    tmp_path: Path, loaded: dict[str, FakeWinSparkle]
+):
+    assert update_key_taken(tmp_path) == winsparkle.PUBLIC_KEY
+    given = (FakeWinSparkle.SET_KEY, (winsparkle.PUBLIC_KEY.encode(),))
+    calls = {path: dll.calls for path, dll in loaded.items()}
+    assert calls == {str(tmp_path / winsparkle.DLL): [given]}
+
+
+def test_update_key_taken_exits_on_a_dll_that_refuses_the_apps_key(
+    tmp_path: Path,
+    loaded: dict[str, FakeWinSparkle],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(FakeWinSparkle, "refuses_key", True)
+    with pytest.raises(SystemExit, match="WinSparkle.dll takes no key"):
+        update_key_taken(tmp_path)
 
 
 FEED = (

@@ -1,11 +1,20 @@
+import ctypes
 import sys
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
 
+from r3trace.app import winsparkle
 from r3trace.app.server import KEY_VARIABLES
-from tests.fakes import FakeNSPoint, FakeObjC, FakeObjCProperty, fake_ns_make_rect
+from tests.fakes import (
+    FakeNSPoint,
+    FakeObjC,
+    FakeObjCProperty,
+    FakeWinSparkle,
+    fake_ns_make_rect,
+)
 
 
 # In place of the root's: no fake model or recorded resend waits, as the server's
@@ -33,3 +42,19 @@ def objc(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeObjC:
     monkeypatch.setitem(sys.modules, "rubicon", ModuleType("rubicon"))
     monkeypatch.setitem(sys.modules, "rubicon.objc", bridge)
     return runtime
+
+
+@pytest.fixture
+def winsparkle_dll(monkeypatch: pytest.MonkeyPatch) -> FakeWinSparkle:
+    """The WinSparkle.dll beside the Windows app, which ctypes loads by its name; any
+    other library loads as it does."""
+    beside_the_app = FakeWinSparkle()
+    load = ctypes.CDLL
+
+    def load_library(name: str, *args: Any, **options: Any) -> Any:
+        if name == winsparkle.DLL:
+            return beside_the_app
+        return load(name, *args, **options)
+
+    monkeypatch.setattr(ctypes, "CDLL", load_library)
+    return beside_the_app

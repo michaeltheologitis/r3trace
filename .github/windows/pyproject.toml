@@ -1,0 +1,7 @@
+# What appcast.py signs the Windows app's update feed with, locked apart from r3trace's
+# uv.lock, as Briefcase is: the job that holds the update key installs this alone.
+[project]
+name = "r3trace-windows-feed"
+version = "0"
+requires-python = ">=3.14,<3.15"
+dependencies = ["pycryptodome==3.24.1"]
