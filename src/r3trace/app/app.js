@@ -8230,14 +8230,14 @@
     };
   }
 
-  // Its policy admits only its own script, and every < in the data is escaped, so no data can end its element.
+  // Its policy admits only its own script and, for its tab icon, images held inline; every < in the data is escaped, so no data can end its element.
   /** @param {SavedTab} tab */
   async function savedPage(tab) {
     const [page, style, served] = await Promise.all(PAGE_FILES.map(async (path) => (await api(path)).text()));
     // Hashed as the browser parses it, line ends as \n; a </script would end it inline, and escaped reads the same.
     const script = served.replace(/\r\n?/g, '\n').replace(/<\/(script)/gi, '<\\/$1');
     const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(script)));
-    const policy = `default-src 'none'; script-src 'sha256-${btoa(String.fromCharCode(...digest))}'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'`;
+    const policy = `default-src 'none'; script-src 'sha256-${btoa(String.fromCharCode(...digest))}'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'`;
     const data = JSON.stringify(tab).replaceAll('<', '\\u003c');
     /** @type {[string, string][]} */
     const inlined = [

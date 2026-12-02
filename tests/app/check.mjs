@@ -200,6 +200,9 @@ const REPLAY_MS = 20_000;
 const MARK = '❀';
 const SPIN_FRAMES = ['·', '✾', '✿', '❀', '❁', '❀', '✿', '✾'];
 const TAB_LABEL = '1 Which maintenance… · gpt-6-luna';
+// What the browser's tab shows: the page's title, and the app's logo, an image this many pixels wide and high.
+const TAB_TITLE = 'R3Trace';
+const TAB_ICON_SIZE = [64, 64];
 const STARTING = 'running · starting';
 // A model whose name makes an answer's label far wider than the run's own.
 const LONG_MODEL = 'hosted_vllm/qwen3-32b-instruct-awq';
@@ -465,6 +468,13 @@ function savedTheme([key, theme]) {
   Storage.prototype.getItem = function (name) {
     return getItem.call(this, name) ?? (name === key ? theme : null);
   };
+}
+
+// In-page: the size of the page's tab icon, loaded as an image under the page's own policy, or null without one that loads.
+function tabIcon() {
+  const image = new Image();
+  image.src = document.querySelector('link[rel~="icon"]')?.href ?? '';
+  return image.decode().then(() => [image.naturalWidth, image.naturalHeight], () => null);
 }
 
 async function withPage(area, { layout = LAYOUTS.desktop, url = PAGE_URL, sample = true, memos = false, question = memos, expectedErrors = [], before }, body) {
@@ -1436,8 +1446,9 @@ async function load() {
 
 async function beforeRun() {
   await withPage('before a run', { sample: false }, async (page) => {
-    const names = { title: await page.title(), brand: await page.textContent('.brand') };
-    check('before a run', 'the browser tab is titled ❀ R3Trace and the header brand is r3trace', isDeepStrictEqual(names, { title: '❀ R3Trace', brand: 'r3trace' }), JSON.stringify(names));
+    const names = { title: await page.title(), icon: await page.evaluate(tabIcon), brand: await page.textContent('.brand') };
+    const namesName = `the browser tab is titled ${TAB_TITLE}, its icon the logo, an image of ${TAB_ICON_SIZE.join(' by ')} pixels, and the header brand is r3trace`;
+    check('before a run', namesName, isDeepStrictEqual(names, { title: TAB_TITLE, icon: TAB_ICON_SIZE, brand: 'r3trace' }), JSON.stringify(names));
     const docs = await count(page, '.node.doc');
     const onlyDocs = docs === SAMPLE_DOCS && (await count(page, '.node')) === docs;
     check('before a run', `the ${SAMPLE_DOCS} sample documents are the only nodes`, onlyDocs);
@@ -6906,6 +6917,8 @@ async function liveStart(url) {
     const empty = { nodes: 0, files: '0', question: '', chat: 0, tabs: [['1 new', true]], status: NO_FILES, hint: DROP_FILES };
     const startName = 'r3trace app opens on an empty tab: no files, no run, no question and nothing in the chat, the status saying so and the panel to drop files';
     check('live', startName, isDeepStrictEqual(start, empty), JSON.stringify(start));
+    const browserTab = { title: await page.title(), icon: await page.evaluate(tabIcon) };
+    check('live', `its browser tab is titled ${TAB_TITLE}, its icon the logo`, isDeepStrictEqual(browserTab, { title: TAB_TITLE, icon: TAB_ICON_SIZE }), JSON.stringify(browserTab));
     const [text, middle] = [await boxCentre(page, '#panel-hint-text'), await boxCentre(page, '#panel')];
     const off = { x: Math.abs(text.x - middle.x), y: Math.abs(text.y - middle.y) };
     check('live', "the empty panel's line is centred in it", off.x <= CENTRED_PX && off.y <= CENTRED_PX, JSON.stringify(off));
@@ -10276,7 +10289,9 @@ async function liveSaved(url) {
         title: await page.title(),
       };
       const viewOnlyName = 'it is view-only: no ask box, new tab, settings, save or replay, and a quiet line says to open the file in R3Trace to ask more';
-      check('live', viewOnlyName, isDeepStrictEqual(viewOnly, { hidden: true, note: SAVED_NOTE, title: `${SAVED_QUESTION} · ❀ R3Trace` }), JSON.stringify(viewOnly));
+      check('live', viewOnlyName, isDeepStrictEqual(viewOnly, { hidden: true, note: SAVED_NOTE, title: `${SAVED_QUESTION} · ${TAB_TITLE}` }), JSON.stringify(viewOnly));
+      const icon = await page.evaluate(tabIcon);
+      check('live', 'its browser tab keeps the logo as its icon, which the file holds and its policy lets load', isDeepStrictEqual(icon, TAB_ICON_SIZE), JSON.stringify(icon));
       const clicked = await answerAndFileShown(page);
       const clickedName = "the run's answer, clicked in its chat, lights its sources, and a file opened marks the sentences quoted, as in the live page";
       check('live', clickedName, clicked.lit.length > 0 && clicked.marks?.marks.length > 0 && isDeepStrictEqual(clicked, liveClicked), JSON.stringify(clicked));
