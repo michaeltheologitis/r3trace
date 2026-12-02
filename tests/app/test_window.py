@@ -1,6 +1,6 @@
 """The desktop apps' window (r3trace.app.window), with Toga faked at the screen: the
-Mac app's, and with ``opened_on_windows`` the Windows app's, whose second launch
-meets a Windows faked at ctypes (``on_win32``)."""
+Mac app's, and with ``opened_on_windows`` the Windows app's, WinSparkle's DLL faked
+beside it, whose second launch meets a Windows faked at ctypes (``on_win32``)."""
 
 import asyncio
 import ctypes
@@ -36,6 +36,7 @@ from tests.fakes import (
     FakeLLM,
     FakeNSPoint,
     FakeObjC,
+    FakeWinSparkle,
     fake_ns_make_rect,
 )
 
@@ -420,6 +421,7 @@ class FakeApp:
         on_running: Callable[..., None] | None,
         on_exit: Callable[..., bool],
     ) -> None:
+        self.formal_name = formal_name
         self.named = (formal_name, app_id, app_name)
         self.author = author
         self.startup = startup
@@ -494,8 +496,10 @@ def opened(monkeypatch: pytest.MonkeyPatch, objc: FakeObjC) -> list[FakeApp]:
 
 
 @pytest.fixture
-def opened_on_windows(monkeypatch: pytest.MonkeyPatch) -> list[FakeApp]:
-    """The apps the window opens, in the Windows app."""
+def opened_on_windows(
+    monkeypatch: pytest.MonkeyPatch, winsparkle_dll: FakeWinSparkle
+) -> list[FakeApp]:
+    """The apps the window opens, in the Windows app, WinSparkle.dll beside it."""
     monkeypatch.setattr(window, "WINDOWS", True)
     return opening(monkeypatch)
 
@@ -1187,6 +1191,45 @@ def test_on_windows_the_page_loads_whatever_stops_the_browser_controls_turning_o
     logged = capsys.readouterr().err
     assert window.BROWSER_CONTROLS_STAY in logged
     assert f"AttributeError: 'FakeWebView2' object has no attribute '{moved}'" in logged
+
+
+def test_on_windows_the_app_starts_its_updates_only_once_its_window_is_shown(
+    opened_on_windows: list[FakeApp],
+    winsparkle_dll: FakeWinSparkle,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    started = ("win_sparkle_init", ())
+    started_by_then: list[bool] = []
+    show = FakeWindow.show
+
+    def show_and_note(shown: FakeWindow) -> None:
+        show(shown)
+        started_by_then.append(started in winsparkle_dll.calls)
+
+    monkeypatch.setattr(FakeWindow, "show", show_and_note)
+    window.main()
+    (app,) = opened_on_windows
+    assert started_by_then == [False]
+    assert started in winsparkle_dll.calls
+    assert updates.CHECK_FOR_UPDATES in app.commands
+
+
+def test_on_windows_the_app_runs_on_whatever_stops_its_updates(
+    opened_on_windows: list[FakeApp],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    # A WinSparkle.dll older than 0.9, which takes no EdDSA key.
+    older = [f for f in FakeWinSparkle.FUNCTIONS if f != FakeWinSparkle.SET_KEY]
+    monkeypatch.setattr(FakeWinSparkle, "FUNCTIONS", older)
+    window.main()
+    (app,) = opened_on_windows
+    assert (app.page.status_code, app.keys.status_code) == (200, 200)
+    assert updates.CHECK_FOR_UPDATES not in app.commands
+    # The window's log, on stderr, with the traceback.
+    logged = capsys.readouterr().err
+    assert f"WinSparkle's updater failed: {updates.NO_UPDATES}." in logged
+    assert f"AttributeError: function '{FakeWinSparkle.SET_KEY}' not found" in logged
 
 
 def test_on_windows_toga_keeps_the_pages_settings_under_the_projects_author(

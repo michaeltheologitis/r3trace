@@ -15,6 +15,9 @@ and its log says why.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import Any
+
 import toga
 
 from r3trace.logging_setup import get_logger
@@ -25,6 +28,21 @@ CHECK_FOR_UPDATES = "Check for Updates…"
 NO_UPDATES = "the app won't update itself"
 
 logger = get_logger("app")
+
+
+def add_check_for_updates(app: toga.App, check: Callable[[], Any]) -> None:
+    """Add ``CHECK_FOR_UPDATES`` to ``app``'s menu, right after About: a command that
+    calls ``check``, which it keeps for the app's life."""
+    about = app.commands[toga.Command.ABOUT]
+    app.commands.add(
+        toga.Command(
+            lambda command, **kwargs: check(),
+            CHECK_FOR_UPDATES,
+            group=about.group,
+            section=about.section,
+            order=about.order + 1,
+        )
+    )
 
 
 def start(app: toga.App) -> None:
@@ -56,14 +74,5 @@ def start(app: toga.App) -> None:
     if controller is None or not controller.updater.canCheckForUpdates:
         logger.warning("Sparkle's updater didn't start: %s.", NO_UPDATES)
         return
-    about = app.commands[toga.Command.ABOUT]
-    app.commands.add(
-        toga.Command(
-            lambda command, **kwargs: controller.checkForUpdates(None),
-            CHECK_FOR_UPDATES,
-            group=about.group,
-            section=about.section,
-            order=about.order + 1,
-        )
-    )
+    add_check_for_updates(app, lambda: controller.checkForUpdates(None))
     logger.info("Sparkle's updater started: %s is in the app menu.", CHECK_FOR_UPDATES)
