@@ -296,11 +296,18 @@ const SERVER_ERROR_LOG = 'Failed to load resource: the server responded with a s
 const ASK_WHEN_DONE = 'this tab is still answering; ask once it has finished';
 // The composer's one button, before a tab's run has an answer and after.
 const ASK_ONLY = ['ask ⏎'];
-// The note over the chat of a question its tab's run couldn't answer, which runs again in its place.
+// The note over the chat of a tab opened for a question another tab's run couldn't answer.
 const RERUN_NOTE = 'The new question is re-running the pipeline as the information is not available!';
+// The line that question's turn ends on in the tab it was asked in; its words NEW_TAB_LINK are a link to the tab opened.
+const RUNS_IN_NEW_TAB = 'The information is not available here, so the question runs in a new tab.';
+const NEW_TAB_LINK = 'new tab';
 // A question the prototype's stand-in check finds the sample's run can't answer: no word of it of four letters or more
-// is in a summary or a record of it.
+// is in a summary or a record of it. So are the two after it, which a simulated run can't answer either.
 const OFF_RUN_QUESTION = 'Who chairs the board?';
+const SECOND_OFF_RUN_QUESTION = 'Who signs the lease?';
+const THIRD_OFF_RUN_QUESTION = 'Who audits the firm?';
+// The tab OFF_RUN_QUESTION opens, second in the row.
+const OFF_RUN_TAB_LABEL = '2 Who chairs the board? · gpt-6-luna';
 // fake_server.py's UNANSWERABLE: its check finds the run can't answer a question that holds it.
 const UNANSWERABLE = "(the run can't answer this)";
 const STOPPING = 'stopping · the call in flight finishes first';
@@ -5861,7 +5868,7 @@ async function answersWhileReplaying() {
   });
 }
 
-// ---------- asks: over the tab's run when it can answer, else afresh in the tab ----------
+// ---------- asks: over the tab's run when it can answer, else in a new tab ----------
 
 // In-page: ⓘ note `id`'s look beside the settings', a popup of the page's own: background, border, shadow and font.
 function noteLook(id) {
@@ -5898,6 +5905,49 @@ function turnsShown() {
   });
 }
 
+// The shown chat's links to the tabs its questions run in.
+const NEW_TAB_LINKS = `${CHAT} .log-head .t button`;
+
+// In-page: the shown tab's last turn's folded log line: its text and colour, the mark before it and its colour, the
+// words of each button in the line, and how many lines the turn shows under its log.
+function foldedLine() {
+  const turn = [...document.querySelectorAll('.transcript:not([hidden]) .turn')].at(-1);
+  const head = turn.querySelector('.log-head');
+  const [mark, text] = [head.querySelector(':scope > span[aria-hidden]'), head.querySelector('.t')];
+  return {
+    text: text.textContent,
+    colour: getComputedStyle(text).color,
+    mark: mark.className,
+    markColour: getComputedStyle(mark).color,
+    links: [...text.querySelectorAll('button')].map((el) => el.textContent),
+    under: turn.querySelectorAll('.turn-body > :not(.log)').length,
+  };
+}
+
+// How a turn ends once its question runs in a new tab: on RUNS_IN_NEW_TAB in the log's grey, `dim`, its mark grey too,
+// so neither a spinner nor an error's, with its link unless the tab it led to has closed, and nothing under it.
+const endsInNewTab = (dim, linked = true) => ({ text: RUNS_IN_NEW_TAB, colour: dim, mark: '', markColour: dim, links: linked ? [NEW_TAB_LINK] : [], under: 0 });
+
+// In-page: the look of the shown chat's first link to a new tab beside a recorded ask's offer, another link in a line
+// of the chat; null for one that isn't there.
+function linkLooks(selector) {
+  const look = (el) => {
+    if (!el) return null;
+    const style = getComputedStyle(el);
+    return [el.tagName, style.color, style.textDecorationLine, style.textDecorationColor, style.cursor, style.fontFamily, style.fontSize, style.backgroundColor, style.borderTopWidth, style.paddingLeft];
+  };
+  return { link: look(document.querySelector(selector)), offer: look(document.querySelector('.transcript:not([hidden]) button[data-offer]')) };
+}
+
+// Presses Shift+Tab from the question box, at most MAX_TABS times, until a link to a new tab in the shown chat has the
+// focus; whether one then has, its focus ring showing.
+async function backToNewTabLink(page) {
+  await page.focus('#question');
+  const onLink = () => page.evaluate((selector) => document.activeElement.matches(selector), NEW_TAB_LINKS);
+  for (let tabs = 0; tabs < MAX_TABS && !(await onLink()); tabs++) await page.keyboard.press('Shift+Tab');
+  return page.evaluate((selector) => document.activeElement.matches(`${selector}:focus-visible`) && getComputedStyle(document.activeElement).outlineStyle !== 'none', NEW_TAB_LINKS);
+}
+
 async function asksArea() {
   const [recorded] = recordedAsks();
   const sample = recordedSample();
@@ -5917,50 +5967,134 @@ async function asksArea() {
     const markName = "an ask answered over the run is a turn like the run's own: its question under a dim ›, and its ready line its model and cost";
     check('asks', markName, turns[0]?.folded === SAMPLE_READY && [sample.question, recorded.question, NEW_QUESTION].every((q, k) => asked(turns[k], q)), JSON.stringify(turns));
 
+    const docs = await docNames(page);
+    const files = (await page.evaluate(filesPane)).names;
+    const asking = { lines: await chatLines(page, 0), answers: await answerIds(page), panel: await page.evaluate(panelSnapshot) };
     await askOverRun(page, OFF_RUN_QUESTION);
-    const rerun = { chat: await page.evaluate(chatShown), done: await becomes(page, statusMatches, SIMULATED_DONE.source) };
-    const tabs = await tabLabels(page);
-    const said = await page.textContent(CHAT);
-    const after = {
+    const opened = {
+      tabs: await tabLabels(page),
+      chat: await page.evaluate(chatShown),
+      done: await becomes(page, statusMatches, SIMULATED_DONE.source),
       answers: await answerIds(page),
       nodes: await count(page, '.node'),
       asked: await page.getAttribute(nodeSel('answer-0'), 'aria-label'),
-      oldSaid: [sample.answer.text, recorded.text].some((text) => said.includes(text)),
     };
-    const fresh = isDeepStrictEqual(rerun, { chat: [RERUN_NOTE, loadedLine(SAMPLE_DOCS), ['›', OFF_RUN_QUESTION]], done: true });
-    const inItsTab = tabs.length === 1 && tabs[0][1] && tabs[0][0].startsWith('1 Who chairs');
-    const replaced = isDeepStrictEqual(after, { answers: ['answer-0'], nodes: SAMPLE_COUNTS.nodes, asked: `answer to ${OFF_RUN_QUESTION} · ${DEFAULT_MODEL}`, oldSaid: false });
-    const freshName = "an ask the run can't answer runs afresh in the same tab, as in a fresh one, under the note: no new tab opens, and the old run's nodes, answers and chat are gone";
-    check('asks', freshName, fresh && inItsTab && replaced, JSON.stringify({ rerun, tabs, after }));
+    const fresh = {
+      tabs: [[TAB_LABEL, false], [OFF_RUN_TAB_LABEL, true]],
+      chat: [RERUN_NOTE, loadedLine(SAMPLE_DOCS), ['›', OFF_RUN_QUESTION]],
+      done: true,
+      answers: ['answer-0'],
+      nodes: SAMPLE_COUNTS.nodes,
+      asked: `answer to ${OFF_RUN_QUESTION} · ${DEFAULT_MODEL}`,
+    };
+    const openedName = "an ask the run can't answer opens a new tab right after its own and runs there, as in a fresh one, under the note, and the user is shown it";
+    check('asks', openedName, isDeepStrictEqual(opened, fresh), JSON.stringify(opened));
+    const arrived = { box: await page.inputValue('#question'), focus: await focusedId(page), docs: await docNames(page), pane: await page.evaluate(filesPane) };
+    const arrivedName = "the new tab holds a copy of the asking tab's files, locked as its run starts, and the user arrives with the question box empty and the focus in it";
+    const locked = { names: files, removes: 0, adds: false, locked: FILES_LOCKED, count: String(SAMPLE_DOCS) };
+    check('asks', arrivedName, isDeepStrictEqual(arrived, { box: '', focus: 'question', docs, pane: locked }), JSON.stringify(arrived));
+
+    await showRunTab(page, 0);
+    const kept = { lines: await chatLines(page, 0), answers: await answerIds(page), panel: await page.evaluate(panelSnapshot) };
+    const turn = [OFF_RUN_QUESTION, RUNS_IN_NEW_TAB, `checking · ${DEFAULT_MODEL}`];
+    const keptName = "the tab it was asked in keeps its run as drawn, its answers, its status and its chat, which gains only the question's turn";
+    check('asks', keptName, isDeepStrictEqual(kept, { ...asking, lines: [...asking.lines, ...turn] }), JSON.stringify({ answers: kept.answers, status: kept.panel.status, gained: kept.lines.slice(asking.lines.length) }));
+    const ending = await page.evaluate(foldedLine);
+    const endingName = 'that turn ends on one grey line saying the question runs in a new tab, its words new tab a link: no spinner, no error mark, and nothing under it';
+    check('asks', endingName, isDeepStrictEqual(ending, endsInNewTab(dim)), JSON.stringify(ending));
+    const looks = await page.evaluate(linkLooks, NEW_TAB_LINKS);
+    check('asks', "the link looks as the chat's other links do, a recorded ask's offer among them", looks.link !== null && isDeepStrictEqual(looks.link, looks.offer), JSON.stringify(looks));
+    const reached = await backToNewTabLink(page);
+    await page.keyboard.press('Enter');
+    const followed = { tabs: await tabNumbers(page), focus: await focusedId(page) };
+    const linkName = 'the link is a button the keyboard reaches, back from the question box, and Enter on it shows the new tab, the focus in the question box';
+    check('asks', linkName, reached && isDeepStrictEqual(followed, { tabs: [['1', false], ['2', true]], focus: 'question' }), JSON.stringify({ reached, followed }));
 
     await askOverRun(page, 'Which memo names Northgate?');
     const under = { chat: (await page.evaluate(chatShown)).slice(0, 2), answers: await answerIds(page), tabs: (await page.evaluate(tabRow)).length };
     const underName = "the new run's tab asks over the new run as any does, its note staying at the top of its chat";
-    check('asks', underName, isDeepStrictEqual(under, { chat: [RERUN_NOTE, loadedLine(SAMPLE_DOCS)], answers: ['answer-0', 'answer-1'], tabs: 1 }), JSON.stringify(under));
+    check('asks', underName, isDeepStrictEqual(under, { chat: [RERUN_NOTE, loadedLine(SAMPLE_DOCS)], answers: ['answer-0', 'answer-1'], tabs: 2 }), JSON.stringify(under));
 
     await page.click('#new-tab-btn');
     await send(page, OFF_RUN_QUESTION);
     const unchecked = { chat: await page.evaluate(chatShown), tab: await shownTab(page), done: await becomes(page, statusMatches, SIMULATED_DONE.source) };
     const uncheckedName = 'an ask in a tab with no run runs there with no check: no note, even for a question a run could not answer';
-    check('asks', uncheckedName, isDeepStrictEqual(unchecked, { chat: [loadedLine(SAMPLE_DOCS), ['›', OFF_RUN_QUESTION]], tab: 1, done: true }), JSON.stringify(unchecked));
-    await showRunTab(page, 0);
-    const back = (await page.evaluate(chatShown))[0];
-    check('asks', "the first tab keeps its note and its run while the other runs", back === RERUN_NOTE, back);
+    check('asks', uncheckedName, isDeepStrictEqual(unchecked, { chat: [loadedLine(SAMPLE_DOCS), ['›', OFF_RUN_QUESTION]], tab: 2, done: true }), JSON.stringify(unchecked));
+    await showRunTab(page, 1);
+    const back = { note: (await page.evaluate(chatShown))[0], answers: await answerIds(page) };
+    check('asks', "the new run's tab keeps its note and its run while another tab runs", isDeepStrictEqual(back, { note: RERUN_NOTE, answers: ['answer-0', 'answer-1'] }), JSON.stringify(back));
 
     await page.click('#new-tab-btn');
     await page.locator('.tab-close').nth(1).click();
     const renumbered = await tabNumbers(page);
     const renumberName = 'closing a tab numbers those after it again by their place';
-    check('asks', renumberName, isDeepStrictEqual(renumbered, [['1', false], ['2', true]]), JSON.stringify(renumbered));
+    check('asks', renumberName, isDeepStrictEqual(renumbered, [['1', false], ['2', false], ['3', true]]), JSON.stringify(renumbered));
+    await showRunTab(page, 0);
+    const unlinked = await page.evaluate(foldedLine);
+    const unlinkedName = 'once the tab the line led to is closed, the line reads the same with its words new tab plain text: no button is left in it';
+    check('asks', unlinkedName, isDeepStrictEqual(unlinked, endsInNewTab(dim, false)), JSON.stringify(unlinked));
+  });
+
+  // Two questions the sample's run can't answer, asked from its tab with a + tab already open, then one from the
+  // first's tab, whose simulated run can't answer it either.
+  await withPage('asks', {}, async (page) => {
+    const dim = await page.evaluate(tokenColour, '--dim');
+    await page.click('#new-tab-btn');
+    await showRunTab(page, 0);
+    await askOverRun(page, OFF_RUN_QUESTION);
+    await showRunTab(page, 0);
+    await askOverRun(page, SECOND_OFF_RUN_QUESTION);
+    const ordered = await tabLabels(page);
+    const inOrder = [[TAB_LABEL, false], [OFF_RUN_TAB_LABEL, false], ['3 Who signs the lease? · gpt-6-luna', true], [`4 new · ${SAMPLE_DOCS} files`, false]];
+    const orderName = "a second question the run can't answer, asked from the same tab, opens its tab after the first's and before a + tab opened earlier, so the tabs read in the order asked";
+    check('asks', orderName, isDeepStrictEqual(ordered, inOrder), JSON.stringify(ordered));
+
+    await showRunTab(page, 0);
+    const lines = (await page.evaluate(turnsShown)).slice(-2).map((turn) => [turn.question, turn.folded]);
+    const led = [];
+    for (const link of [0, 1]) {
+      await page.locator(NEW_TAB_LINKS).nth(link).click();
+      led.push(await shownTab(page));
+      await showRunTab(page, 0);
+    }
+    const twoName = 'the two questions leave two such lines in the chat of the tab they were asked in, each with a link that shows its own tab';
+    const two = { lines: [[OFF_RUN_QUESTION, RUNS_IN_NEW_TAB], [SECOND_OFF_RUN_QUESTION, RUNS_IN_NEW_TAB]], led: [1, 2] };
+    check('asks', twoName, isDeepStrictEqual({ lines, led }, two), JSON.stringify({ lines, led }));
+
+    await showRunTab(page, 1);
+    await askOverRun(page, THIRD_OFF_RUN_QUESTION);
+    const onward = { tabs: await tabLabels(page), chat: await page.evaluate(chatShown) };
+    await showRunTab(page, 1);
+    const from = { chat: await page.evaluate(chatShown), ending: await page.evaluate(foldedLine) };
+    const noted = [RERUN_NOTE, loadedLine(SAMPLE_DOCS)];
+    const third = [[TAB_LABEL, false], [OFF_RUN_TAB_LABEL, false], ['3 Who audits the firm? · gpt-6-luna', true], ['4 Who signs the lease? · gpt-6-luna', false], [`5 new · ${SAMPLE_DOCS} files`, false]];
+    const onwardName = "a question the new tab's own run can't answer opens a tab right after that one, under a note of its own, and that tab keeps its note and gains the line";
+    const wentOn = isDeepStrictEqual(onward, { tabs: third, chat: [...noted, ['›', THIRD_OFF_RUN_QUESTION]] });
+    check('asks', onwardName, wentOn && isDeepStrictEqual(from, { chat: [...noted, ['›', OFF_RUN_QUESTION], ['›', THIRD_OFF_RUN_QUESTION]], ending: endsInNewTab(dim) }), JSON.stringify({ onward, from }));
+
+    // The tab the sample's second question opened, now fourth.
+    await page.locator('.tab-close').nth(3).click();
+    await showRunTab(page, 0);
+    const left = await page.$$eval(`${CHAT} .turn .log-head .t`, (els) => els.slice(-2).map((el) => [el.textContent, el.querySelectorAll('button').length]));
+    await page.locator(NEW_TAB_LINKS).click();
+    const stillLeads = await shownTab(page);
+    const leftName = "closing one of the two tabs turns its line's link to plain text, and the other line's link still shows its tab";
+    check('asks', leftName, isDeepStrictEqual(left, [[RUNS_IN_NEW_TAB, 1], [RUNS_IN_NEW_TAB, 0]]) && stillLeads === 1, JSON.stringify({ left, stillLeads }));
+
+    await page.locator('.tab-close').first().click();
+    const alone = { tabs: await tabLabels(page), chat: (await page.evaluate(chatShown)).slice(0, 2), status: await page.textContent('#run-status') };
+    const aloneName = 'closing the tab a question was asked in leaves the tab it opened as it was, under its note, now first in the row';
+    const firstNow = [['1 Who chairs the board? · gpt-6-luna', true], ['2 Who audits the firm? · gpt-6-luna', false], [`3 new · ${SAMPLE_DOCS} files`, false]];
+    check('asks', aloneName, isDeepStrictEqual(alone.tabs, firstNow) && isDeepStrictEqual(alone.chat, noted) && SIMULATED_DONE.test(alone.status), JSON.stringify(alone));
   });
 
   // A recording of a question the stand-in check would find the run can't answer.
   const offRun = { ...recorded, question: OFF_RUN_QUESTION };
   await withPage('asks', { before: serving((script) => withAsks(script, [offRun])) }, async (page) => {
     await page.getByRole('button', { name: offerLabel(offRun), exact: true }).click();
-    const shown = { answers: await answerIds(page), first: (await page.evaluate(chatShown))[0], said: (await page.evaluate(lastTurnLines)).includes(recorded.text) };
-    const name = 'a recorded ask is answered as recorded, in place, before the stand-in check, which would have run it afresh';
-    check('asks', name, isDeepStrictEqual(shown, { answers: ['answer-0', 'answer-1'], first: loadedLine(SAMPLE_DOCS), said: true }), JSON.stringify(shown));
+    const shown = { answers: await answerIds(page), first: (await page.evaluate(chatShown))[0], said: (await page.evaluate(lastTurnLines)).includes(recorded.text), tabs: (await page.evaluate(tabRow)).length };
+    const name = 'a recorded ask is answered as recorded, in place, before the stand-in check, which would have opened a tab for it';
+    check('asks', name, isDeepStrictEqual(shown, { answers: ['answer-0', 'answer-1'], first: loadedLine(SAMPLE_DOCS), said: true, tabs: 1 }), JSON.stringify(shown));
   });
 }
 
@@ -8388,7 +8522,7 @@ async function liveAnswers(url) {
 }
 
 // Enter or the ask button starts a new run, in place on a tab with none; on a tab whose run has finished, an ask is
-// checked first, then answered over that run, or run afresh in the tab with the settings chosen.
+// checked first, then answered over that run, or run in a new tab with the settings chosen.
 async function liveAskChecked(url) {
   const before = (page) => page.addInitScript(recordEvents);
   await withPage('live', { url, sample: false, memos: true, before }, async (page) => {
@@ -8418,32 +8552,53 @@ async function liveAskChecked(url) {
     await pickRounds(page, MAX_ROUNDS);
     await page.click('#settings-btn');
     await page.selectOption('#evidence', 'document');
+    await page.fill('#token-cap', String(CAP));
     await page.keyboard.press('Escape');
+    const dim = await page.evaluate(tokenColour, '--dim');
+    const asking = { lines: await chatLines(page, 0), answers: await answerIds(page), panel: await page.evaluate(panelSnapshot) };
     const question = `Which memo is longest? ${UNANSWERABLE}`;
     const started = runPosted(page);
     await send(page, question);
     const body = (await started)?.postDataJSON();
-    const ended = await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
-    const rerun = {
+    const ended = await becomes(page, newRunDone, LIVE_DONE.source, LIVE_RUN_MS);
+    const opened = {
       posts: posts.slice(1 + sends.length).map((path) => path.replace(/\/runs\/\w+\//, '/runs/<id>/')),
-      tabs: (await page.evaluate(tabRow)).length,
+      tabs: await tabNumbers(page),
       chat: await page.evaluate(chatShown),
       answers: await answerIds(page),
-      sent: body && { question: body.question, model: body.model, names: body.names, rounds: body.summary_rounds, evidence: body.evidence_level },
+      sent: body && { question: body.question, model: body.model, names: body.names, rounds: body.summary_rounds, evidence: body.evidence_level, cap: body.max_tokens },
     };
     const expected = {
       posts: ['/api/runs/<id>/asks', '/api/runs'],
-      tabs: 1,
+      tabs: [['1', false], ['2', true]],
       chat: [RERUN_NOTE, loadedLine(sampleMemos().length), ['›', question]],
       answers: ['answer-0'],
-      sent: { question, model: DEFAULT_MODEL, names: sampleMemos().map((m) => m.name), rounds: MAX_ROUNDS, evidence: 'document' },
+      sent: { question, model: DEFAULT_MODEL, names: sampleMemos().map((m) => m.name), rounds: MAX_ROUNDS, evidence: 'document', cap: CAP },
     };
-    const rerunName = "an ask its check finds the run can't answer runs afresh in the same tab, over its files, with the model, rounds and evidence chosen, under the note: the old run's answers and chat are gone, and no tab opens";
-    check('live', rerunName, ended && isDeepStrictEqual(rerun, expected), JSON.stringify(rerun));
+    const openedName = "an ask its check finds the run can't answer opens a new tab right after its own, shown, and runs there over the same files, with the model, rounds, evidence level and token cap chosen, under the note";
+    check('live', openedName, ended && isDeepStrictEqual(opened, expected), JSON.stringify(opened));
     const spent = await page.evaluate(() => ['ask_finished', 'run_finished'].map((type) => window.events.findLast((e) => e.type === type).tokens.total));
     const total = `${(spent[0] + spent[1]).toLocaleString('en-US')} tokens`;
     const status = await page.textContent('#run-status');
-    check('live', "the rerun's total includes what the check spent", status.includes(` · ${total} · `), `${status}; check and run: ${spent}`);
+    await showRunTab(page, 0);
+    const kept = { lines: await chatLines(page, 0), answers: await answerIds(page), panel: await page.evaluate(panelSnapshot) };
+    const totalName = "the new tab's total includes what the check spent, and the asking tab's status is as it was";
+    check('live', totalName, status.includes(` · ${total} · `) && kept.panel.status === asking.panel.status, `${status}; check and run: ${spent}; asking: ${kept.panel.status}`);
+    const turn = [question, RUNS_IN_NEW_TAB, `checking · ${DEFAULT_MODEL}`];
+    const ending = await page.evaluate(foldedLine);
+    const keptName = "the tab it was asked in keeps its run as drawn, its answers and its chat, which gains only the question's turn, ending on the grey line that links to the new tab";
+    check('live', keptName, isDeepStrictEqual(kept, { ...asking, lines: [...asking.lines, ...turn] }) && isDeepStrictEqual(ending, endsInNewTab(dim)), JSON.stringify({ answers: kept.answers, gained: kept.lines.slice(asking.lines.length), ending }));
+
+    await send(page, 'Which site is busiest?');
+    const overOld = await becomes(page, landedNode, `answer-${sends.length + 1}`, LIVE_RUN_MS);
+    await showRunTab(page, 1);
+    await send(page, 'Which memo is the registry?');
+    const overNew = await becomes(page, landedNode, 'answer-1', LIVE_RUN_MS);
+    const askedOf = posts.filter((path) => path.endsWith('/asks')).map((path) => path.split('/')[3]);
+    const [first, ...later] = askedOf;
+    const ownRuns = askedOf.length === sends.length + 3 && later.slice(0, -1).every((run) => run === first) && later.at(-1) !== first;
+    const ownName = "afterwards each tab answers over its own run: an ask in the asking tab goes to the run its earlier asks went to, and an ask in the new tab to the new run";
+    check('live', ownName, overOld && overNew && ownRuns, askedOf.join(' '));
 
     await page.click('#new-tab-btn');
     const sentBefore = posts.length;
@@ -8455,13 +8610,26 @@ async function liveAskChecked(url) {
   });
 }
 
+// In-page: where the shown tab's button is in the tab row: its left edge, and whether the row's view holds all of it.
+function shownTabPlace() {
+  const row = document.getElementById('run-tabs').getBoundingClientRect();
+  const tab = document.querySelector('.run-tab[aria-selected="true"]').getBoundingClientRect();
+  return { left: tab.left, inView: tab.left >= row.left && tab.right <= row.right };
+}
+
+// In-page: whether the chat pane is the side pane shown.
+function chatPaneShown() {
+  return document.getElementById('tab-chat').getAttribute('aria-selected') === 'true' && !document.getElementById('chat-pane').hidden && document.getElementById('files-pane').hidden;
+}
+
 // While an ask's check stalls, another tab runs and its settings change there, the model too, to one on a server: the
-// asking tab still runs the question afresh, in the background, with what was picked when it was asked, and the
-// sentence popup open in the tab shown stays open.
-async function liveRerunSettings(url, server) {
+// question still runs in a new tab with what was picked when it was asked. That tab opens behind the one shown, which
+// stays as it is, in a window too narrow for the row to hold three tabs.
+async function liveNewTabBehind(url, server) {
   const headers = { Authorization: `Bearer ${tokenOf(url)}`, 'Content-Type': 'application/json' };
   await fetch(new URL('/api/keys', url), { method: 'POST', headers, body: JSON.stringify({ provider: 'other', endpoint: TEST_ENDPOINT }) });
   await withPage('live', { url, sample: false, memos: true }, async (page) => {
+    await page.setViewportSize(NARROW_DESKTOP);
     await pickRounds(page, MORE_ROUNDS);
     await page.click('#run-btn');
     await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
@@ -8477,40 +8645,183 @@ async function liveRerunSettings(url, server) {
     await page.fill('#token-cap', String(CAP));
     await page.keyboard.press('Escape');
     const picked = await page.inputValue('#model-pick');
+    const draft = 'Which memo is sho';
+    await page.fill('#question', draft);
     await page.click(`${CHAT} .claim`);
-    const rerun = page.waitForRequest((request) => request.method() === 'POST' && new URL(request.url()).pathname === '/api/runs', { timeout: LIVE_RUN_MS });
+    // Scrolled as its user might, so that the row's view holds all of the shown tab's button.
+    await page.$eval('.run-tab[aria-selected="true"]', (tab) => tab.scrollIntoView({ inline: 'center' }));
+    const placed = await page.evaluate(shownTabPlace);
+    const started = runPostedLater(page);
     server.release();
-    const body = (await rerun).postDataJSON();
-    // The first tab's chat, hidden, opens with the note once its rerun has begun.
-    await becomes(page, (note) => document.querySelector('.transcript .line .t')?.textContent === note, RERUN_NOTE);
-    const popupOpen = (await page.evaluate(claimNote)) !== null;
+    const body = (await started).postDataJSON();
+    const stayed = { tabs: await tabNumbers(page), popup: (await page.evaluate(claimNote)) !== null, box: await page.inputValue('#question') };
+    const place = await page.evaluate(shownTabPlace);
     const sent = { question: body.question, model: body.model, endpoint: body.endpoint ?? null, rounds: body.summary_rounds, evidence: body.evidence_level, capped: 'max_tokens' in body };
-    await page.locator('.run-tab').first().click();
-    const noted = (await page.evaluate(chatShown))[0];
-    const name = "settings changed in another tab while an ask is checked leave its rerun as it was asked: the model and no server, the rounds and evidence level then, and no token cap";
+    const name = "settings changed in another tab while an ask is checked leave its new tab's run as it was asked: the model and no server, the rounds and evidence level then, and no token cap";
     const asAsked = { question, model: DEFAULT_MODEL, endpoint: null, rounds: MORE_ROUNDS, evidence: 'sentence', capped: false };
-    check('live', name, checking && picked.includes(OTHER_MODEL) && isDeepStrictEqual(sent, asAsked) && noted === RERUN_NOTE, JSON.stringify({ sent, picked, noted }));
-    check('live', "a tab run afresh while another is shown leaves the sentence popup open there", popupOpen);
+    check('live', name, checking && picked.includes(OTHER_MODEL) && isDeepStrictEqual(sent, asAsked), JSON.stringify({ sent, picked }));
+    const stayedName = "a tab opened for a question while another tab is shown opens behind it, before it in the row: that tab stays shown, its sentence popup open and its draft in the box, and its button stays where it was in the row's view";
+    const inPlace = placed.inView && place.inView && Math.abs(place.left - placed.left) < 1;
+    check('live', stayedName, isDeepStrictEqual(stayed, { tabs: [['1', false], ['2', false], ['3', true]], popup: true, box: draft }) && inPlace, JSON.stringify({ stayed, placed, place }));
+
+    const dim = await page.evaluate(tokenColour, '--dim');
+    await showRunTab(page, 1);
+    const behind = { chat: await page.evaluate(chatShown), box: await page.inputValue('#question') };
+    await showRunTab(page, 0);
+    const ending = await page.evaluate(foldedLine);
+    await page.locator(NEW_TAB_LINKS).click();
+    const led = await shownTab(page);
+    const behindName = "the tab opened behind holds the note, then its documents' line and the question, over an empty box, and the asking tab's turn has ended on the line, whose link shows that tab";
+    const underNote = isDeepStrictEqual(behind, { chat: [RERUN_NOTE, loadedLine(sampleMemos().length), ['›', question]], box: '' });
+    check('live', behindName, underNote && isDeepStrictEqual(ending, endsInNewTab(dim)) && led === 1, JSON.stringify({ behind, ending, led }));
   });
 }
 
-// A tab whose run gave way to a question it couldn't answer keeps its note when saved, opened from the file and imported.
-async function liveRerunSaved(url) {
-  const question = `Which memo is longest? ${UNANSWERABLE}`;
-  let html;
-  let chat;
+// Asks `question`, which the run can't answer, in the shown tab, its check stalling while `meanwhile` is done there,
+// and waits for the run its new tab starts.
+async function askStalled(page, server, question, meanwhile) {
+  await send(page, `${question} ${UNANSWERABLE} ${STALLS}`);
+  await becomes(page, lastTurnSays, [`checking · ${DEFAULT_MODEL}`]);
+  await meanwhile();
+  const started = runPostedLater(page);
+  server.release();
+  await started;
+}
+
+// Each check stalls while its user goes on in the asking tab: the files pane opened and a question half typed, then
+// the focus on a button of its chat, then on the tab's own button. As each ends they are taken to its new tab. The
+// fourth tab's run stalls too, and the asking tab is asked and closed meanwhile.
+async function liveNewTabTaken(url, server) {
+  await withPage('live', { url, sample: false, memos: true }, async (page) => {
+    const posts = postsOf(page);
+    await page.click('#run-btn');
+    await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
+    const halfTyped = 'Which memo is sho';
+    const [longest, shortest, oldest] = ['Which memo is longest?', 'Which memo is shortest?', 'Which memo is oldest?'];
+    await askStalled(page, server, longest, async () => {
+      await page.fill('#question', halfTyped);
+      await page.click('#tab-files');
+    });
+    const taken = {
+      tabs: await tabNumbers(page),
+      chat: (await page.evaluate(chatShown))[0],
+      chatPane: await page.evaluate(chatPaneShown),
+      box: await page.inputValue('#question'),
+      focusInView: await page.evaluate(() => document.activeElement !== document.body && document.activeElement.checkVisibility()),
+    };
+    await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
+    await showRunTab(page, 0);
+    const leftBehind = await page.inputValue('#question');
+    await showRunTab(page, 1);
+    const wentAlong = await page.inputValue('#question');
+    const takenName = "when its check ends with the asking tab shown, the user is taken to the new tab, the chat in view though the files pane was open, and what they had typed in the box goes with them, whole: the asking tab keeps none of it as its draft";
+    const arrived = isDeepStrictEqual(taken, { tabs: [['1', false], ['2', true]], chat: RERUN_NOTE, chatPane: true, box: halfTyped, focusInView: true });
+    check('live', takenName, arrived && leftBehind === '' && wentAlong === halfTyped, JSON.stringify({ taken, leftBehind, wentAlong }));
+    await page.fill('#question', '');
+
+    const focused = [];
+    const holders = [
+      [shortest, () => page.locator(`${CHAT} .log-toggle`).last().focus()],
+      [oldest, () => page.locator('.run-tab').first().focus()],
+    ];
+    for (const [question, holdFocus] of holders) {
+      server.hold();
+      await showRunTab(page, 0);
+      await askStalled(page, server, question, holdFocus);
+      focused.push(await focusedId(page));
+      await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
+    }
+    const row = await tabLabels(page);
+    const focusName = "taken to the new tab, the focus moves to the question box when a button of the asking tab's chat held it, now hidden, or the asking tab's own button";
+    check('live', focusName, isDeepStrictEqual(focused, ['question', 'question']), JSON.stringify(focused));
+    const orderName = "each question the run can't answer opens one tab, after the tab it was asked in and those that tab opened before";
+    const inOrder = row.length === 4 && [longest, shortest, oldest].every((question, i) => row[i + 1][0].startsWith(`${i + 2} ${question}`));
+    check('live', orderName, inOrder && isDeepStrictEqual(row.map(([, shown]) => shown), [false, false, false, true]), JSON.stringify(row));
+
+    // The release is taken back as the new tab's run starts, so that its calls stall as the check's did.
+    server.hold();
+    await showRunTab(page, 0);
+    await askStalled(page, server, 'Which memo is newest?', async () => {});
+    server.hold();
+    const going = (await page.evaluate(tabRow)).map((tab) => [tab.selected, tab.closable]);
+    await showRunTab(page, 0);
+    const asksBefore = posts.filter((path) => path.endsWith('/asks')).length;
+    await send(page, 'Which memo is the registry?');
+    const answered = await becomes(page, landedNode, 'answer-1', LIVE_RUN_MS);
+    const asked = posts.filter((path) => path.endsWith('/asks')).length - asksBefore;
+    await page.locator('.tab-close').first().click();
+    const closed = (await page.evaluate(tabRow)).map((tab) => tab.closable);
+    server.release();
+    await page.locator('.run-tab').last().click();
+    const outlasted = { done: await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS), chat: (await page.evaluate(chatShown))[0], tabs: (await tabNumbers(page)).length };
+    const freeName = "once its check has ended the asking tab is free while the new tab's run goes: it answers another ask over its own run, and it can be closed, which the new tab's run outlasts";
+    const free = isDeepStrictEqual(going, [[false, true], [false, true], [false, true], [false, true], [true, false]]) && answered && asked === 1 && isDeepStrictEqual(closed, [true, true, true, false]);
+    check('live', freeName, free && isDeepStrictEqual(outlasted, { done: true, chat: RERUN_NOTE, tabs: 4 }), JSON.stringify({ going, answered, asked, closed, outlasted }));
+  });
+}
+
+// The settings, then the save box, are open over the asking tab when its check ends: the new tab opens behind, as if
+// another tab were shown, and the box stays over the tab it was opened on, which the save box then saves.
+async function liveNewTabUnderBox(url, server) {
   await withPage('live', { url, sample: false, memos: true }, async (page) => {
     await page.click('#run-btn');
     await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
+    const dim = await page.evaluate(tokenColour, '--dim');
+    const saved = savedBlockOf(await savedHtml(page));
+    await askStalled(page, server, 'Which memo is longest?', () => page.click('#settings-btn'));
+    const under = { tabs: await tabNumbers(page), settings: await page.$eval('#settings', (box) => box.matches(':popover-open')), ending: await page.evaluate(foldedLine) };
+    const underName = "with the settings open over the asking tab as its check ends, the new tab opens behind: the asking tab stays shown under the settings, its turn ended on the line that links to the new tab";
+    check('live', underName, isDeepStrictEqual(under, { tabs: [['1', true], ['2', false]], settings: true, ending: endsInNewTab(dim) }), JSON.stringify(under));
+
+    await page.keyboard.press('Escape');
+    await showRunTab(page, 1);
+    await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
+    server.hold();
+    await showRunTab(page, 0);
+    await page.click('#save-btn');
+    await becomes(page, () => document.activeElement.id === 'save-confirm');
+    // The question box is reached with the keyboard, as a click outside the save box would close it.
+    await page.focus('#question');
+    await page.keyboard.type(`Which memo is shortest? ${UNANSWERABLE} ${STALLS}`);
+    await page.keyboard.press('Enter');
+    await becomes(page, lastTurnSays, [`checking · ${DEFAULT_MODEL}`]);
+    const started = runPostedLater(page);
+    server.release();
+    await started;
+    const open = { tabs: await tabNumbers(page), saveBox: await page.$eval('#save-note', (box) => box.matches(':popover-open')) };
+    // A box left over a tab still running would save nothing.
+    const [download] = await Promise.all([page.waitForEvent('download').catch(() => null), page.click('#save-confirm')]);
+    const file = download && savedBlockOf(readFileSync(await download.path(), 'utf8'));
+    const saveName = "with the save box open over the asking tab as its check ends, the box stays over that tab and saves it: the file it gave before its questions";
+    check('live', saveName, isDeepStrictEqual(open, { tabs: [['1', true], ['2', false], ['3', false]], saveBox: true }) && isDeepStrictEqual(file, saved), JSON.stringify({ open, answers: file?.run.answers.map((answer) => answer.question) ?? null, rerun: file?.run.rerun ?? null }));
+  });
+}
+
+// A tab opened for a question another tab's run couldn't answer keeps its note when saved, opened from the file and
+// imported, and the tab the question was asked in saves the file it did before the question.
+async function liveNewTabSaved(url) {
+  const question = `Which memo is longest? ${UNANSWERABLE}`;
+  let html;
+  let chat;
+  let asking;
+  await withPage('live', { url, sample: false, memos: true }, async (page) => {
+    await page.click('#run-btn');
+    await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
+    const before = savedBlockOf(await savedHtml(page));
     await send(page, question);
-    await becomes(page, () => document.querySelector('.transcript:not([hidden]) > .line .t')?.textContent.startsWith('The new question'));
+    await becomes(page, (note) => document.querySelector('.transcript:not([hidden]) > .line .t')?.textContent === note, RERUN_NOTE);
     await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
     chat = await page.evaluate(chatShown);
     html = await savedHtml(page);
+    await showRunTab(page, 0);
+    asking = { before, after: savedBlockOf(await savedHtml(page)) };
   });
   const block = savedBlockOf(html);
-  const heldName = "saved, the tab's file says its run gave way to a question the run before couldn't answer";
+  const heldName = "saved, the new tab's file says its run is of a question another tab's run couldn't answer";
   check('live', heldName, block.run.rerun === true && block.run.answers[0].question === question, JSON.stringify({ rerun: block.run.rerun, question: block.run.answers[0].question }));
+  const askingName = 'saved, the tab the question was asked in gives the file it gave before the question: no such mark, and nothing of the question';
+  const untouched = isDeepStrictEqual(asking.after, asking.before) && !('rerun' in asking.after.run) && !JSON.stringify(asking.after).includes(UNANSWERABLE);
+  check('live', askingName, untouched, JSON.stringify({ run: asking.after.run, keys: Object.keys(asking.after.representation) }));
   const dir = mkdtempSync(join(tmpdir(), 'r3trace-rerun-'));
   try {
     const file = join(dir, SAVED_NAME);
@@ -8706,7 +9017,7 @@ async function liveAskGoing(url) {
     const question = 'Which memo is the registry?';
     await send(page, question);
     const waited = [await page.textContent('#run-status'), await page.inputValue('#question'), posts.length];
-    const waitName = "another ask in that tab waits for it, which may yet run the tab afresh: nothing is sent, and the question stays in the box";
+    const waitName = "another ask in that tab waits for its check: nothing is sent, and the question stays in the box";
     check('live', waitName, isDeepStrictEqual(waited, [ASK_WHEN_DONE, question, 2]), JSON.stringify(waited));
     await page.fill('#question', '');
     await askInNewTab(page, 'Which memo is the registry, once more?');
@@ -8751,8 +9062,10 @@ const openFileView = async (page, name) => {
 const fmtKb = (n) => `${(n / 1024).toFixed(1)} KB`;
 // As the page writes a file's size.
 const fmtSize = (n) => (n < 1024 ? `${n} B` : fmtKb(n));
-const runPosted = (page) =>
-  page.waitForRequest((request) => request.method() === 'POST' && new URL(request.url()).pathname === '/api/runs', { timeout: SETTLE_TIMEOUT_MS }).catch(() => null);
+const postsRun = (request) => request.method() === 'POST' && new URL(request.url()).pathname === '/api/runs';
+const runPosted = (page) => page.waitForRequest(postsRun, { timeout: SETTLE_TIMEOUT_MS }).catch(() => null);
+// The run the page starts once a stalled check is released, given as long as a live run.
+const runPostedLater = (page) => page.waitForRequest(postsRun, { timeout: LIVE_RUN_MS });
 
 async function livePdf(url) {
   await withPage('live', { url, sample: false, question: true }, async (page) => {
@@ -9915,8 +10228,39 @@ async function liveStopUnsent(url, server) {
   });
 }
 
+// As liveStopUnsent, for a question the check goes on to find the run can't answer: the stop pressed while the
+// check's call was out still wins.
+async function liveStopBeforeUnanswered(url, server) {
+  const before = (page) => page.addInitScript(recordEvents);
+  await withPage('live', { url, sample: false, memos: true, before }, async (page) => {
+    const posts = postsOf(page);
+    await page.click('#run-btn');
+    await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
+    await page.route('**/api/asks/*/cancel', (route) => route.fulfill({ status: 202, body: '' }));
+    const started = startedJob(page, '/asks');
+    await askOverRun(page, `Which memo is longest? ${UNANSWERABLE} ${STALLS}`);
+    await started;
+    await becomes(page, () => window.events.some((event) => event.type === 'answerable_started'), null, LIVE_RUN_MS);
+    await pressStop(page);
+    server.release();
+    const ended = await becomes(page, lastHeadIs, 'stopped', LIVE_RUN_MS);
+    const found = await page.evaluate(() => window.events.find((event) => event.type === 'answerable_finished')?.answerable);
+    const log = await page.evaluate(logOf);
+    const shown = {
+      tabs: (await page.evaluate(tabRow)).length,
+      runs: posts.filter((path) => path === '/api/runs').length,
+      answers: await answerIds(page),
+      status: await page.textContent('#run-status'),
+      after: log.after,
+      mark: log.mark,
+    };
+    const name = "a stop pressed while the check is out wins, though the check then finds the run can't answer: the turn ends stopped, no tab opens, and no run starts";
+    check('live', name, ended && found === false && isDeepStrictEqual(shown, { tabs: 1, runs: 1, answers: ['answer-0'], status: '● ask stopped', after: [], mark: 'err' }), JSON.stringify({ found, ...shown }));
+  });
+}
+
 // Stop is pressed once the ask's last event, its check finding the run can't answer, has landed and before its stream
-// closes: the stop wins, and the tab is not run afresh.
+// closes: the stop wins, and no tab opens for the question.
 async function liveStopAfterUnanswered(url) {
   const before = (page) => page.addInitScript(holdAskEnd);
   await withPage('live', { url, sample: false, memos: true, before }, async (page) => {
@@ -9929,9 +10273,14 @@ async function liveStopAfterUnanswered(url) {
     await pressStop(page);
     await page.evaluate(() => (window.release = true));
     const ended = await becomes(page, lastHeadIs, 'stopped', LIVE_RUN_MS);
-    const kept = { runs: posts.filter((path) => path === '/api/runs').length, chat: (await page.evaluate(chatShown)).slice(0, chatBefore.length), status: await page.textContent('#run-status') };
-    const name = "a stop pressed after the check finds the run can't answer, before the ask's stream closes, wins: the tab keeps its run, and no run starts";
-    check('live', name, held && ended && isDeepStrictEqual(kept, { runs: 1, chat: chatBefore, status: '● ask stopped' }), JSON.stringify(kept));
+    const kept = {
+      runs: posts.filter((path) => path === '/api/runs').length,
+      tabs: (await page.evaluate(tabRow)).length,
+      chat: (await page.evaluate(chatShown)).slice(0, chatBefore.length),
+      status: await page.textContent('#run-status'),
+    };
+    const name = "a stop pressed after the check finds the run can't answer, before the ask's stream closes, wins: the tab keeps its run, no tab opens, and no run starts";
+    check('live', name, held && ended && isDeepStrictEqual(kept, { runs: 1, tabs: 1, chat: chatBefore, status: '● ask stopped' }), JSON.stringify(kept));
   });
 }
 
@@ -10600,7 +10949,7 @@ async function live() {
     await liveCutStream(url);
     await liveAnswers(url);
     await liveAskChecked(url);
-    await liveRerunSaved(url);
+    await liveNewTabSaved(url);
     await liveLog(url);
     await liveAskAfterFailed(url);
     await liveTabs(url);
@@ -10646,7 +10995,7 @@ async function live() {
     await liveRefusalsThenFailure(url);
     await liveTitleBar(url);
   });
-  const stateful = [livePruned, liveFromRound1, liveSaved, liveImport, liveSession, liveKeySaves, liveLoadProblem, liveAskGoing, liveRerunSettings, liveGoingThenLost, liveStop, liveStopEarly, liveStopAsk, liveStopUnsent, liveContinueFailed, liveContinueStopped, liveContinueRefused, liveContinueFixable, liveContinueRedrawn, liveContinueStopEarly, liveContinueLost, liveFolds, liveFoldsStopped, liveFoldsJoined, liveSkips, liveContinueOlderEvents];
+  const stateful = [livePruned, liveFromRound1, liveSaved, liveImport, liveSession, liveKeySaves, liveLoadProblem, liveAskGoing, liveNewTabBehind, liveNewTabTaken, liveNewTabUnderBox, liveGoingThenLost, liveStop, liveStopEarly, liveStopAsk, liveStopUnsent, liveStopBeforeUnanswered, liveContinueFailed, liveContinueStopped, liveContinueRefused, liveContinueFixable, liveContinueRedrawn, liveContinueStopEarly, liveContinueLost, liveFolds, liveFoldsStopped, liveFoldsJoined, liveSkips, liveContinueOlderEvents];
   for (const body of stateful) await withFakeServer(body);
   await withFakeServer(liveKeyStates, { GEMINI_API_KEY: ENVIRONMENT_KEY });
   await withFakeServer(liveServers);
