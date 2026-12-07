@@ -8138,7 +8138,8 @@
     questionEl.addEventListener('keydown', (e) => {
       if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
       e.preventDefault();
-      $('ask-form', HTMLFormElement).requestSubmit();
+      // A held key's repeats send nothing: it may have been pressed on a button that then moved the focus here.
+      if (!e.repeat) $('ask-form', HTMLFormElement).requestSubmit();
     });
     const [capNote, capNoteButton] = [$('cap-note'), $('cap-note-btn', HTMLButtonElement)];
     noteOver(capNote, capNoteButton, $('cap-row'));

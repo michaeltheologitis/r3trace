@@ -6010,6 +6010,18 @@ async function asksArea() {
     const linkName = 'the link is a button the keyboard reaches, back from the question box, and Enter on it shows the new tab, the focus in the question box';
     check('asks', linkName, reached && isDeepStrictEqual(followed, { tabs: [['1', false], ['2', true]], focus: 'question' }), JSON.stringify({ reached, followed }));
 
+    const draft = 'Which memo names Nor';
+    await page.fill('#question', draft);
+    await showRunTab(page, 0);
+    await page.locator(NEW_TAB_LINKS).focus();
+    // A second down before the up is the held key's repeat, which lands in the question box.
+    await page.keyboard.down('Enter');
+    await page.keyboard.down('Enter');
+    await page.keyboard.up('Enter');
+    const held = { tabs: await tabNumbers(page), box: await page.inputValue('#question'), answers: await answerIds(page) };
+    const heldName = "Enter held down on the link shows the new tab and sends nothing: the draft waiting in that tab's question box stays there, whole and with no line break";
+    check('asks', heldName, isDeepStrictEqual(held, { tabs: [['1', false], ['2', true]], box: draft, answers: ['answer-0'] }), JSON.stringify(held));
+
     await askOverRun(page, 'Which memo names Northgate?');
     const under = { chat: (await page.evaluate(chatShown)).slice(0, 2), answers: await answerIds(page), tabs: (await page.evaluate(tabRow)).length };
     const underName = "the new run's tab asks over the new run as any does, its note staying at the top of its chat";
