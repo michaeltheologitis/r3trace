@@ -136,8 +136,8 @@
    * @property {string | null} [lit]
    * @property {EvidenceLevel} [evidence] a live run's, as sent
    * @property {number | null} [cap] a live run's token cap, as sent, null for none
-   * @property {boolean} [rerun] whether it runs a question its tab's previous run couldn't answer, in that run's place
-   * @property {Totals} [checked] for a rerun, what the check over the run before it spent, which its totals include
+   * @property {boolean} [rerun] whether it runs a question asked over another run, which couldn't answer it
+   * @property {Totals} [checked] for such a run, what the check over that other run spent, which its totals include
    */
   /**
    * @typedef {object} RecordedRun
@@ -2448,8 +2448,11 @@
   const NOT_TEXT = 'R3Trace reads text, PDF, Word (.docx) and HTML files: save as one of those, then add again.';
   const OLD_WORD = "R3Trace reads Word's .docx, not the older .doc: save as .docx, PDF or text, then add again.";
   const ASK_WHEN_DONE = 'this tab is still answering; ask once it has finished';
-  // A tab's note, over the chat of a question its previous run couldn't answer, run again in its place.
+  // The note over the chat of a tab opened to run a question another tab's run couldn't answer.
   const RERUN_NOTE = 'The new question is re-running the pipeline as the information is not available!';
+  // The line that question's turn ends on in the tab it was asked in; NEW_TAB_LINK in it links to the tab opened.
+  const RUNS_IN_NEW_TAB = 'The information is not available here, so the question runs in a new tab.';
+  const NEW_TAB_LINK = 'new tab';
   // The prototype can't ask a model whether its run can answer: it judges a question answerable when a word of it, of
   // four letters or more, is in a summary or a record the check would be shown.
   const CHECKED_WORD = /[\p{L}\p{N}]{4,}/gu;
@@ -3102,7 +3105,7 @@
 
   /** @param {{ tokens: { total: number } | null, usd: number | null }} event */
   const totalsOf = (event) => ({ tokens: event.tokens?.total, usd: event.usd });
-  // A rerun's totals with what the check before it spent; a part either leaves unknown is unknown.
+  // A run's totals with what the check that sent its question to it spent; a part either leaves unknown is unknown.
   /** @param {Totals} totals @param {Totals} [checked] @returns {Totals} */
   function withChecked(totals, checked) {
     if (!checked) return totals;
@@ -5593,6 +5596,8 @@
       return add(lines, kind, text, opts);
     };
     return {
+      // Its question's line, for what else that line names.
+      askedId: asked.id,
       log,
       // Logs a line once under `key`; logging it again rewrites it in place, and the head with a main line.
       /** @param {string} key @param {string} kind @param {string} text @param {LineOptions} [opts] */
@@ -5621,15 +5626,14 @@
       },
       // Its answer has landed: its stages are done, so the mark stops, as a done stage's line has, while what is left
       // has a line of its own.
-      settle() {
-        mark.className = '';
-        mark.textContent = '●';
-      },
-      /** @param {Child} text @param {'ok' | 'err' | 'flag'} tone */
-      finish(text, tone) {
-        fill(latest, text);
+      settle(tone = '') {
         mark.className = tone;
         mark.textContent = '●';
+      },
+      /** @param {Child} text @param {'ok' | 'err' | 'flag'} [tone] */
+      finish(text, tone) {
+        fill(latest, text);
+        this.settle(tone);
       },
       /** @param {string} text */
       restart(text) {
@@ -5746,7 +5750,7 @@
     }
   }
 
-  // On a tab whose run has finished, an ask is answered over that run when it can be, and else runs afresh there; on
+  // On a tab whose run has finished, an ask is answered over that run when it can be, and else runs in a new tab; on
   // any other tab it starts a new run, as each ask did before the check.
   function submitQuestion() {
     const question = questionEl.value.trim();
@@ -5770,7 +5774,8 @@
     updateComposer();
   }
 
-  // An ask waits for the one its tab is answering, which may yet run the tab afresh; a refused question stays in the box.
+  // A tab takes one ask at a time: another waits for the one it is checking or answering, and a refused question stays
+  // in the box.
   function refusal() {
     if (!finished(state.shown)) return state.shown.files.length ? mode.refuseFiles(state.shown.files) : null;
     return streaming('ask', state.shown) ? ASK_WHEN_DONE : null;
@@ -6508,20 +6513,21 @@
   }
 
   // An ask first has r3trace check whether the run can answer it. If it can, the ask runs only reasoning, over what the
-  // run built, its node waiting in the answer column until it lands; if not, the tab runs the question afresh, with what
-  // was picked when it was asked, once the ask has ended. A stop pressed by then wins: no node lands, and no run starts.
+  // run built, its node waiting in the answer column until it lands; if not, the question runs in a new tab, with what
+  // was picked when it was asked, once the ask has ended. A stop pressed by then wins: no node lands, no tab opens and
+  // no run starts.
   /** @param {RunTab} tab @param {string} question @param {Picks} picked */
   async function askOver(tab, question, picked) {
     const { run } = tab;
     const { model, endpoint, cap } = picked;
     /** @type {Answer} */
     const ask = { question, model, source: 'live', text: null, provenance: null, totals: null };
-    const narr = askTurn(tab, question, `checking · ${model}`);
+    const narr = checkTurn(tab, question, model);
     const stream = openStream('ask', tab, ask);
     // Its node, once the check has found the run can answer it.
     let id = '';
     let unanswerable = false;
-    let rerunning = false;
+    let toNewTab = false;
     // An ask leaves the status alone, but its stop was asked for there: once that has ended, the status
     // says so until it next changes, and the tab keeps its run's own line.
     /** @type {string | null} */
@@ -6552,7 +6558,7 @@
       if (event.type === 'ask_finished') {
         ask.totals = totalsOf(event);
         if (unanswerable) {
-          rerunning = true;
+          toNewTab = true;
         } else if (id) {
           sayReady(narr, model, false, ask.totals);
           rerenderIfOpen(tab, id);
@@ -6573,19 +6579,19 @@
       jobStarted(stream, (await asked.json()).ask_id);
       await follow(`/api/asks/${ask.id}/events`, onEvent);
     } catch (error) {
-      rerunning = false;
+      toNewTab = false;
       failed({ outcome: 'failed', error: explain(error, /** @type {Error} */ (error).message, 'the ask stopped') });
     } finally {
       closeStream(stream);
       if (id) stopLinking(tab, id);
-      if (rerunning && stream.stopping) {
-        rerunning = false;
+      if (toNewTab && stream.stopping) {
+        toNewTab = false;
         failed({ outcome: 'stopped', error: '' });
         stopped = 'ask stopped';
       }
       if (stopped && tab === state.shown && !stopping(tab)) errorStatus(stopped);
     }
-    if (rerunning) rerun(tab, question, picked, ask.totals ?? undefined);
+    if (toNewTab) runInNewTab(tab, narr, question, picked, ask.totals ?? undefined);
   }
 
   /** @param {Tab} tab */
@@ -6598,7 +6604,7 @@
     tab.drawing.style.setProperty('--context-fade', String(Math.min(1, FAINT_FADE_FROM_DOCS / rows)));
   }
 
-  // Plays the shown tab's run, its document nodes starting from `at`.
+  // Plays the tab's run, shown or not, its document nodes starting from `at`.
   /** @param {RunTab} tab @param {Mode['play']} [play] */
   function playRun(tab, at = docPositions(tab), play = mode.play) {
     cancelTimers(tab);
@@ -6621,7 +6627,7 @@
   function startRun(question) {
     const from = state.shown;
     const at = docPositions(from);
-    const opened = from.run ? Object.assign(copyTab(from, lastOpenedFrom(from)), { openedFrom: from }) : from;
+    const opened = from.run ? openFrom(from) : from;
     const tab = Object.assign(opened, { run: { ...mode.newRun(question, opened.files, picks()), lit: null }, turn: addTurn(opened, question) });
     if (tab === from) renderFiles();
     else showTabContents(tab);
@@ -6629,20 +6635,52 @@
     revealTab(tab);
   }
 
-  // A question its tab's run can't answer runs afresh in that tab, over its files, with what was picked when it was
-  // asked, as if asked in a fresh tab: the old run, its answers and its chat give way to the new run, under a note that
-  // says why, and the new run's totals include what the check spent. The old run's folder stays.
-  /** @param {RunTab} tab @param {string} question @param {Picks} picked @param {Totals} [checked] */
-  function rerun(tab, question, picked, checked) {
-    const at = docPositions(tab);
-    tab.chat.replaceChildren();
-    tab.chatAnswer = null;
-    tellChat(tab, RERUN_NOTE);
-    tellChat(tab, `Loaded ${fileCount(tab.files)}.`);
-    const run = { ...mode.newRun(question, tab.files, picked), lit: null, rerun: true, checked };
-    Object.assign(tab, { run, turn: addTurn(tab, question) });
-    if (tab === state.shown) renderFiles();
+  // The settings or the save box, open over the page; a sentence's popup is its tab's own.
+  const boxOpen = () => document.querySelector(':popover-open:not(#claim-note)') !== null;
+
+  // The user follows only if still on the asking tab with no box open over it, and what is typed in the question box
+  // goes along unsaved, as a draft left behind would split a sentence being typed.
+  /** @param {RunTab} from @param {Narrator} narr @param {string} question @param {Picks} picked @param {Totals} [checked] */
+  function runInNewTab(from, narr, question, picked, checked) {
+    const at = docPositions(from);
+    const follows = from === state.shown && !boxOpen();
+    const focused = document.activeElement;
+    const shownAt = state.shown.button.getBoundingClientRect().left;
+    const opened = openFrom(from);
+    const run = { ...mode.newRun(question, opened.files, picked), lit: null, rerun: true, checked };
+    const tab = Object.assign(opened, { run, turn: addTurn(opened, question) });
+    narr.finish(newTabLine(tab, narr.askedId));
+    scrollChat(from);
+    if (follows) {
+      showTabContents(tab);
+      showTab('chat');
+    }
+    // The chat's first line, as in a saved tab; where the user follows, it is told once the chat is shown, to be read out.
+    tab.chat.prepend(line('main', RERUN_NOTE, { dim: true }));
     playRun(tab, at);
+    if (follows) {
+      revealTab(tab);
+      // What held the focus may now be hidden, and the asking tab's own button names a tab no longer shown.
+      if (focused === from.button || !focused?.checkVisibility()) questionEl.focus();
+    } else {
+      // Opened before the shown tab in the row, it would else push that tab's button along, or out of view.
+      $('run-tabs').scrollLeft += state.shown.button.getBoundingClientRect().left - shownAt;
+    }
+  }
+
+  /** @param {Tab} tab @param {string} askedId its question's line in the chat it was asked in */
+  function newTabLine(tab, askedId) {
+    const [before, after] = RUNS_IN_NEW_TAB.split(NEW_TAB_LINK);
+    const id = `to-tab-${tab.id}`;
+    const show = () => {
+      switchTab(tab);
+      // The link, hidden with its chat, has dropped the focus it held to the page.
+      questionEl.focus();
+    };
+    // Named by its words then its question, as + is "new tab" too; a label would say the question twice in the name
+    // this line gives its log's toggle.
+    const link = h('button', { class: 'ref', type: 'button', id, 'aria-labelledby': `${id} ${askedId}`, 'data-tab': tab.id, onclick: show }, NEW_TAB_LINK);
+    return [before, link, after];
   }
 
   // ---------- asks ----------
@@ -6654,6 +6692,9 @@
     narr.log('main', first);
     return narr;
   }
+
+  /** @param {Tab} tab @param {string} question @param {string} model */
+  const checkTurn = (tab, question, model) => askTurn(tab, question, `checking · ${model}`);
 
   /** @param {RunTab} tab @param {Answer} ask */
   function addAsk(tab, ask) {
@@ -6678,14 +6719,14 @@
   }
 
   // A recorded answer when one has this question and model over the recorded run; else, for a question the stand-in
-  // check finds the run can't answer, a run afresh in the tab, or a simulated answer.
+  // check finds the run can't answer, a run in a new tab, or a simulated answer.
   /** @param {RunTab} tab @param {string} question @param {Picks} picked */
   function prototypeAsk(tab, question, picked) {
     const { run } = tab;
     const { model } = picked;
     const recorded = !run.simulated && RECORDED_ASKS.find((entry) => entry.question === question && entry.model === model);
     if (recorded) return landAsk(tab, { ...recorded, provenance: provenanceOf(run, recorded.provenance), claims: recorded.provenance.claims, source: 'recorded' });
-    if (!answerableHere(run, question)) return rerun(tab, question, picked);
+    if (!answerableHere(run, question)) return runInNewTab(tab, checkTurn(tab, question, model), question, picked);
     landAsk(tab, simulatedAsk(run, question, model));
   }
 
@@ -6756,9 +6797,12 @@
     return tab;
   }
 
-  // In question order: each new tab goes after the tab it came from and those it opened before.
   /** @param {Tab} from */
   const lastOpenedFrom = (from) => /** @type {Tab} */ (state.tabs.findLast((tab) => tab === from || tab.openedFrom === from));
+
+  // In question order: each new tab goes after the tab it came from and those it opened before.
+  /** @param {Tab} from */
+  const openFrom = (from) => Object.assign(copyTab(from, lastOpenedFrom(from)), { openedFrom: from });
 
   /** @param {Tab} tab */
   const tabNumber = (tab) => state.tabs.indexOf(tab) + 1;
@@ -6844,6 +6888,9 @@
     tab.button.remove();
     tab.close.remove();
     tab.chat.remove();
+    // A link to the tab, in the chat that asked its question, would now do nothing: its words stay.
+    const link = tab.openedFrom?.chat.querySelector(`[data-tab="${tab.id}"]`);
+    link?.replaceWith(link.textContent);
     if (tab === state.shown) switchTab(state.tabs[Math.min(i, state.tabs.length - 1)]);
     else updateTabs();
     state.shown.button.focus();
@@ -8034,7 +8081,7 @@
 
     document.addEventListener('keydown', (e) => {
       // The platform closes an open popover on this same Escape, except a sentence's, which is manual.
-      if (e.key !== 'Escape' || document.querySelector(':popover-open:not(#claim-note)')) return;
+      if (e.key !== 'Escape' || boxOpen()) return;
       if (claimNote.matches(':popover-open')) closeClaim();
       else if (!inspector.hidden) closeInspector(true);
       else if (!$('file-view').hidden) closeFile();
@@ -8099,7 +8146,8 @@
     questionEl.addEventListener('keydown', (e) => {
       if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
       e.preventDefault();
-      $('ask-form', HTMLFormElement).requestSubmit();
+      // A held key's repeats send nothing: it may have been pressed on a button that then moved the focus here.
+      if (!e.repeat) $('ask-form', HTMLFormElement).requestSubmit();
     });
     const [capNote, capNoteButton] = [$('cap-note'), $('cap-note-btn', HTMLButtonElement)];
     noteOver(capNote, capNoteButton, $('cap-row'));
