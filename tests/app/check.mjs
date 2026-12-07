@@ -5948,6 +5948,9 @@ async function backToNewTabLink(page) {
   return page.evaluate((selector) => document.activeElement.matches(`${selector}:focus-visible`) && getComputedStyle(document.activeElement).outlineStyle !== 'none', NEW_TAB_LINKS);
 }
 
+// The accessible name of each button in the last element `selector` finds, that element included.
+const buttonNames = async (page, selector) => [...(await page.locator(selector).last().ariaSnapshot()).matchAll(/^- button "(.*)"/gm)].map(([, name]) => name);
+
 async function asksArea() {
   const [recorded] = recordedAsks();
   const sample = recordedSample();
@@ -6004,6 +6007,11 @@ async function asksArea() {
     check('asks', endingName, isDeepStrictEqual(ending, endsInNewTab(dim)), JSON.stringify(ending));
     const looks = await page.evaluate(linkLooks, NEW_TAB_LINKS);
     check('asks', "the link looks as the chat's other links do, a recorded ask's offer among them", looks.link !== null && isDeepStrictEqual(looks.link, looks.offer), JSON.stringify(looks));
+    const [plus] = await buttonNames(page, '#new-tab-btn');
+    const [toggle, link] = await buttonNames(page, `${CHAT} .log-head`);
+    const namedName = "the link's name is its words and then its question, so a list of buttons tells it from +, named by those words alone, and its log's toggle still says the question once";
+    const named = plus === NEW_TAB && link === `${NEW_TAB_LINK} ${OFF_RUN_QUESTION}` && toggle?.split(OFF_RUN_QUESTION).length === 2;
+    check('asks', namedName, named, JSON.stringify({ plus, toggle, link }));
     const reached = await backToNewTabLink(page);
     await page.keyboard.press('Enter');
     const followed = { tabs: await tabNumbers(page), focus: await focusedId(page) };

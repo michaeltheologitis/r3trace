@@ -5597,6 +5597,8 @@
       return add(lines, kind, text, opts);
     };
     return {
+      // Its question's line, for what else that line names.
+      askedId: asked.id,
       log,
       // Logs a line once under `key`; logging it again rewrites it in place, and the head with a main line.
       /** @param {string} key @param {string} kind @param {string} text @param {LineOptions} [opts] */
@@ -6666,20 +6668,24 @@
     else $('run-tabs').scrollLeft += state.shown.button.getBoundingClientRect().left - shownAt;
     // What held the focus may now be hidden, and the asking tab's own button names a tab no longer shown.
     if (taken && (focused === from.button || !focused?.checkVisibility())) questionEl.focus();
-    narr.finish(runsInNewTab(tab));
+    narr.finish(runsInNewTab(tab, narr.askedId));
     scrollChat(from);
   }
 
   // RUNS_IN_NEW_TAB, its link showing `tab`.
-  /** @param {Tab} tab */
-  function runsInNewTab(tab) {
+  /** @param {Tab} tab @param {string} askedId its question's line in the chat it was asked in */
+  function runsInNewTab(tab, askedId) {
     const [before, after] = RUNS_IN_NEW_TAB.split(NEW_TAB_LINK);
+    const id = `to-tab-${tab.id}`;
     const show = () => {
       switchTab(tab);
       // The link, hidden with its chat, has dropped the focus it held to the page.
       questionEl.focus();
     };
-    return [before, h('button', { class: 'ref', type: 'button', 'data-tab': tab.id, onclick: show }, NEW_TAB_LINK), after];
+    // Named by its words then its question, as + is "new tab" too; a label would say the question twice in the name
+    // this line gives its log's toggle.
+    const link = h('button', { class: 'ref', type: 'button', id, 'aria-labelledby': `${id} ${askedId}`, 'data-tab': tab.id, onclick: show }, NEW_TAB_LINK);
+    return [before, link, after];
   }
 
   // ---------- asks ----------
