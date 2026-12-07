@@ -2448,10 +2448,9 @@
   const NOT_TEXT = 'R3Trace reads text, PDF, Word (.docx) and HTML files: save as one of those, then add again.';
   const OLD_WORD = "R3Trace reads Word's .docx, not the older .doc: save as .docx, PDF or text, then add again.";
   const ASK_WHEN_DONE = 'this tab is still answering; ask once it has finished';
-  // A tab's note, over the chat of a question another tab's run couldn't answer, which this tab opened to run.
+  // The note over the chat of a tab opened to run a question another tab's run couldn't answer.
   const RERUN_NOTE = 'The new question is re-running the pipeline as the information is not available!';
-  // The line such a question's turn ends on in the tab it was asked in. Its words NEW_TAB_LINK are a link that shows the
-  // tab the question runs in, for as long as that tab is open.
+  // The line that question's turn ends on in the tab it was asked in; NEW_TAB_LINK in it links to the tab opened.
   const RUNS_IN_NEW_TAB = 'The information is not available here, so the question runs in a new tab.';
   const NEW_TAB_LINK = 'new tab';
   // The prototype can't ask a model whether its run can answer: it judges a question answerable when a word of it, of
@@ -5627,16 +5626,14 @@
       },
       // Its answer has landed: its stages are done, so the mark stops, as a done stage's line has, while what is left
       // has a line of its own.
-      settle() {
-        mark.className = '';
+      settle(tone = '') {
+        mark.className = tone;
         mark.textContent = '●';
       },
-      // With no tone its mark is the log's own grey, as a settled one's is.
       /** @param {Child} text @param {'ok' | 'err' | 'flag'} [tone] */
       finish(text, tone) {
         fill(latest, text);
-        mark.className = tone ?? '';
-        mark.textContent = '●';
+        this.settle(tone);
       },
       /** @param {string} text */
       restart(text) {
@@ -6525,7 +6522,7 @@
     const { model, endpoint, cap } = picked;
     /** @type {Answer} */
     const ask = { question, model, source: 'live', text: null, provenance: null, totals: null };
-    const narr = askTurn(tab, question, `checking · ${model}`);
+    const narr = checkTurn(tab, question, model);
     const stream = openStream('ask', tab, ask);
     // Its node, once the check has found the run can answer it.
     let id = '';
@@ -6630,7 +6627,7 @@
   function startRun(question) {
     const from = state.shown;
     const at = docPositions(from);
-    const opened = from.run ? Object.assign(copyTab(from, lastOpenedFrom(from)), { openedFrom: from }) : from;
+    const opened = from.run ? openFrom(from) : from;
     const tab = Object.assign(opened, { run: { ...mode.newRun(question, opened.files, picks()), lit: null }, turn: addTurn(opened, question) });
     if (tab === from) renderFiles();
     else showTabContents(tab);
@@ -6641,40 +6638,38 @@
   // The settings or the save box, open over the page; a sentence's popup is its tab's own.
   const boxOpen = () => document.querySelector(':popover-open:not(#claim-note)') !== null;
 
-  // A question its tab's run can't answer runs in a new tab, opened as startRun opens one, over the same files, with
-  // what was picked when it was asked, under a note that says why; the new run's totals include what the check spent.
-  // The asking tab keeps its run, its answers and its chat, where the question's turn, `narr`'s, ends on a line that
-  // links to the new tab. The user is taken there if still on the asking tab with no box open over it: what is typed
-  // in the question box goes too, unsaved, as a draft left behind would split a sentence being typed.
+  // The user follows only if still on the asking tab with no box open over it, and what is typed in the question box
+  // goes along unsaved, as a draft left behind would split a sentence being typed.
   /** @param {RunTab} from @param {Narrator} narr @param {string} question @param {Picks} picked @param {Totals} [checked] */
   function runInNewTab(from, narr, question, picked, checked) {
     const at = docPositions(from);
-    const taken = from === state.shown && !boxOpen();
+    const follows = from === state.shown && !boxOpen();
     const focused = document.activeElement;
     const shownAt = state.shown.button.getBoundingClientRect().left;
-    const opened = Object.assign(copyTab(from, lastOpenedFrom(from)), { openedFrom: from });
+    const opened = openFrom(from);
     const run = { ...mode.newRun(question, opened.files, picked), lit: null, rerun: true, checked };
     const tab = Object.assign(opened, { run, turn: addTurn(opened, question) });
-    if (taken) {
+    narr.finish(newTabLine(tab, narr.askedId));
+    scrollChat(from);
+    if (follows) {
       showTabContents(tab);
       showTab('chat');
     }
-    // The chat's first line, as in a saved tab, yet told once the chat is shown: one told to a hidden chat isn't read
-    // out.
+    // The chat's first line, as in a saved tab; where the user follows, it is told once the chat is shown, to be read out.
     tab.chat.prepend(line('main', RERUN_NOTE, { dim: true }));
     playRun(tab, at);
-    // Opened behind the shown tab and before it in the row, it would else push that tab's button along, or out of view.
-    if (taken) revealTab(tab);
-    else $('run-tabs').scrollLeft += state.shown.button.getBoundingClientRect().left - shownAt;
-    // What held the focus may now be hidden, and the asking tab's own button names a tab no longer shown.
-    if (taken && (focused === from.button || !focused?.checkVisibility())) questionEl.focus();
-    narr.finish(runsInNewTab(tab, narr.askedId));
-    scrollChat(from);
+    if (follows) {
+      revealTab(tab);
+      // What held the focus may now be hidden, and the asking tab's own button names a tab no longer shown.
+      if (focused === from.button || !focused?.checkVisibility()) questionEl.focus();
+    } else {
+      // Opened before the shown tab in the row, it would else push that tab's button along, or out of view.
+      $('run-tabs').scrollLeft += state.shown.button.getBoundingClientRect().left - shownAt;
+    }
   }
 
-  // RUNS_IN_NEW_TAB, its link showing `tab`.
   /** @param {Tab} tab @param {string} askedId its question's line in the chat it was asked in */
-  function runsInNewTab(tab, askedId) {
+  function newTabLine(tab, askedId) {
     const [before, after] = RUNS_IN_NEW_TAB.split(NEW_TAB_LINK);
     const id = `to-tab-${tab.id}`;
     const show = () => {
@@ -6697,6 +6692,9 @@
     narr.log('main', first);
     return narr;
   }
+
+  /** @param {Tab} tab @param {string} question @param {string} model */
+  const checkTurn = (tab, question, model) => askTurn(tab, question, `checking · ${model}`);
 
   /** @param {RunTab} tab @param {Answer} ask */
   function addAsk(tab, ask) {
@@ -6728,7 +6726,7 @@
     const { model } = picked;
     const recorded = !run.simulated && RECORDED_ASKS.find((entry) => entry.question === question && entry.model === model);
     if (recorded) return landAsk(tab, { ...recorded, provenance: provenanceOf(run, recorded.provenance), claims: recorded.provenance.claims, source: 'recorded' });
-    if (!answerableHere(run, question)) return runInNewTab(tab, askTurn(tab, question, `checking · ${model}`), question, picked);
+    if (!answerableHere(run, question)) return runInNewTab(tab, checkTurn(tab, question, model), question, picked);
     landAsk(tab, simulatedAsk(run, question, model));
   }
 
@@ -6799,9 +6797,12 @@
     return tab;
   }
 
-  // In question order: each new tab goes after the tab it came from and those it opened before.
   /** @param {Tab} from */
   const lastOpenedFrom = (from) => /** @type {Tab} */ (state.tabs.findLast((tab) => tab === from || tab.openedFrom === from));
+
+  // In question order: each new tab goes after the tab it came from and those it opened before.
+  /** @param {Tab} from */
+  const openFrom = (from) => Object.assign(copyTab(from, lastOpenedFrom(from)), { openedFrom: from });
 
   /** @param {Tab} tab */
   const tabNumber = (tab) => state.tabs.indexOf(tab) + 1;
@@ -6887,8 +6888,9 @@
     tab.button.remove();
     tab.close.remove();
     tab.chat.remove();
-    // A link to the tab, in the chat of the tab that asked its question, would now do nothing: its words stay.
-    for (const link of $('chat-pane').querySelectorAll(`[data-tab="${tab.id}"]`)) link.replaceWith(NEW_TAB_LINK);
+    // A link to the tab, in the chat that asked its question, would now do nothing: its words stay.
+    const link = tab.openedFrom?.chat.querySelector(`[data-tab="${tab.id}"]`);
+    link?.replaceWith(link.textContent);
     if (tab === state.shown) switchTab(state.tabs[Math.min(i, state.tabs.length - 1)]);
     else updateTabs();
     state.shown.button.focus();
