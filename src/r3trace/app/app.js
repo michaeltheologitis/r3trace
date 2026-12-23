@@ -6072,7 +6072,7 @@
     const generation = placement;
     const model = typed.trim();
     if (!model) return;
-    await placing;
+    if (!placePicked && !modelWhere.hidden) await placing;
     if (typed !== modelAdd.value || generation !== placement) return;
     const endpoint = modelWhere.value;
     const id = modelId(model, endpoint);

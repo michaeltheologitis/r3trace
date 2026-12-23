@@ -1580,6 +1580,8 @@ async function folds() {
     const open = [ends[0], `${rest} more files · fold (open)`, stemsFrom(CONTEXT_DOCS, FOLDED_FILES - CONTEXT_DOCS), ends[1]].flat();
     const beforeName = `before a run, ${FOLDED_FILES} documents show the first and last ${CONTEXT_DOCS} around one fold of the other ${rest}; a click opens it above their rows, and Enter on it folds them again`;
     check('folds', beforeName, isDeepStrictEqual(rows, closed) && isDeepStrictEqual(opened, open) && isDeepStrictEqual(shut, closed), `${rows.join(', ')}; opened ${opened.length} rows; then ${shut.length}`);
+    // Opening the fold slid it above the pointer; move the pointer so Chromium drops its stale :hover before reading rest ink.
+    await page.mouse.move(0, 0);
     const ink = await page.evaluate(foldInk);
     const inkName = "a fold's first node, which opens it, counts its files bolder than a file's name, count and dots grey, in the dim colour, as the page has no fold colour";
     check('folds', inkName, ink && ink.count.color === ink.dim && ink.dots === ink.dim && ink.count.weight > ink.name.weight && ink.noFoldToken, JSON.stringify(ink));
@@ -7339,6 +7341,26 @@ async function staleModelPlacement(page) {
     check('live', `a pending add leaves the picker and the edited field alone${back ? ' even after editing back to the first name' : ''}`, unchanged, JSON.stringify({ rows, field }));
     await page.fill('#model-add', '');
   }
+  // An explicit server choice doesn't wait on the superseded placement lookup.
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  await page.route(route, async (request) => {
+    await held;
+    await request.fulfill({ json: { server: false } });
+  }, { times: 1 });
+  const first = page.waitForRequest(route);
+  await page.fill('#model-add', OTHER_MODEL);
+  const pending = await first;
+  await page.selectOption('#model-where', TEST_ENDPOINT);
+  await page.press('#model-add', 'Enter');
+  const expected = JSON.stringify([OTHER_MODEL, TEST_ENDPOINT]);
+  const { rows, field } = await page.evaluate(savedModelRows);
+  const immediate = isDeepStrictEqual(rows, [OTHER_MODEL]) && !field && (await page.inputValue('#model-pick')) === expected;
+  release();
+  await (await pending.response()).finished();
+  await nextFrame(page);
+  const kept = (await page.inputValue('#model-pick')) === expected;
+  check('live', 'adding a model after picking its server does not wait for a pending placement', immediate && kept, JSON.stringify({ rows, field, pick: await page.inputValue('#model-pick') }));
 }
 
 // Adds two servers on its server, saves a model on each, runs on one and asks on the other, asks with a model on no
