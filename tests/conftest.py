@@ -478,6 +478,23 @@ def pytest_configure(config: pytest.Config) -> None:
 
 
 @pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Refuse tests combining ``enable_socket`` and ``allow_hosts``: pytest-socket
+    returns early on ``enable_socket``, silently bypassing ``allow_hosts``."""
+    conflicting = [
+        item.nodeid
+        for item in items
+        if item.get_closest_marker("enable_socket")
+        and item.get_closest_marker("allow_hosts")
+    ]
+    if conflicting:
+        joined = ", ".join(conflicting)
+        raise pytest.UsageError(
+            f"enable_socket bypasses allow_hosts; remove enable_socket from: {joined}"
+        )
+
+
+@pytest.hookimpl(tryfirst=True)
 def pytest_runtest_setup() -> None:
     """Lifts the last test's pytest-socket guard, as pytest-socket's setup expects."""
     pytest_socket._remove_restrictions()
