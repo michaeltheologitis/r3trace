@@ -26,3 +26,4 @@ logs/
 # Eval data and runs (evals/README.md)
 evals/.cache/
 evals/runs/
+evals/results.jsonl.lock

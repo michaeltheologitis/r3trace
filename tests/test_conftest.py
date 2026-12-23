@@ -201,3 +201,39 @@ def test_a_folders_conftest_overrides_the_roots_fixture_when_the_folder_comes_up
         check=False,
     )
     assert session.stdout.splitlines()[-1].startswith("3 passed"), session.stdout
+
+
+def test_combining_enable_socket_and_allow_hosts_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    module = tmp_path / "test_conflict.py"
+    module.write_text(
+        "import pytest\n\n"
+        "@pytest.mark.enable_socket\n"
+        "@pytest.mark.allow_hosts(['127.0.0.1'])\n"
+        "def test_conflicting():\n"
+        "    pass\n"
+    )
+    monkeypatch.setenv("PYTHONPATH", str(REPO), prepend=os.pathsep)
+    session = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "tests.conftest",
+            "--disable-socket",
+            "--allow-unix-socket",
+            f"--basetemp={tmp_path / 'basetemp'}",
+            str(module),
+        ],
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=SESSION_TIMEOUT_SECONDS,
+        check=False,
+    )
+    assert session.returncode == pytest.ExitCode.USAGE_ERROR, session.stdout
+    assert "enable_socket bypasses allow_hosts" in session.stdout
+    assert "test_conflicting" in session.stdout
