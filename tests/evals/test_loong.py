@@ -1,3 +1,4 @@
+import hashlib
 import json
 import zipfile
 
@@ -62,11 +63,18 @@ def test_chinese_file_names_survive_the_pool_extraction(tmp_path, monkeypatch):
     cache = tmp_path / "loong"
     report = "doc/financial/report_000001-2024-平安银行-2024年第一季度报告.txt"
     files = {report: "平安银行的营收。", "doc/legal/legal.json": "{}"}
-    write_zip_without_utf8_flag(cache / "doc.zip", files)
+    archive, tasks = cache / "doc.zip", cache / "loong.jsonl"
+    write_zip_without_utf8_flag(archive, files)
     row = {"id": "zh", "type": "financial", "level": 1, "doc": ["平安银行"]}
     row |= {"instruction": "营收是多少？", "question": ""}
-    (cache / "loong.jsonl").write_text(json.dumps(row), encoding="utf-8")
+    tasks.write_text(json.dumps(row), encoding="utf-8")
     monkeypatch.setattr(loong, "CACHE", cache)
+    monkeypatch.setattr(
+        loong, "TASKS_SHA256", hashlib.sha256(tasks.read_bytes()).hexdigest()
+    )
+    monkeypatch.setattr(
+        loong, "DOCS_SHA256", hashlib.sha256(archive.read_bytes()).hexdigest()
+    )
 
     documents = loong.inputs(loong.rows()["zh"])[1]
 

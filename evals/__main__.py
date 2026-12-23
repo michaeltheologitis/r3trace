@@ -17,7 +17,6 @@ import functools
 import hashlib
 import json
 import logging
-import os
 import random
 import re
 import shutil
@@ -30,16 +29,17 @@ from types import ModuleType
 from typing import Any
 
 import litellm
+from filelock import FileLock
 from litellm import exceptions
 
 import r3trace
-from evals import JUDGE_MODEL, corpusqa, log, loong
+from evals import JUDGE_MODEL, atomic_write, corpusqa, log, loong
 from r3trace.config import EVIDENCE_LEVELS, EvidenceLevel, RunConfig, load_config
 from r3trace.logging_setup import configure_logging
-from r3trace.masking import masked
+from r3trace.masking import masked, masked_values
 from r3trace.pipeline import ASKS_FOLDER
 from r3trace.runs import StageRun, TaskLogger, new_run_folder
-from r3trace.runtime.llm import is_temporary
+from r3trace.runtime.llm import is_temporary, register_credentials
 
 EVALS_DIR = Path(__file__).resolve().parent
 REPO_DIR = EVALS_DIR.parent
@@ -100,21 +100,25 @@ def evaluate(
     and claims off, as the eval judges only the answers. Once every one has a record,
     return the results line; a full run also writes it to ``results``, in place of an
     earlier line of the same run. Else log what is missing and return ``None``."""
-    earlier = _results_lines(results) if limit is None else []
+    if limit is None:
+        _results_lines(results)
     config = load_config(evidence_level=evidence_level, claims=False)
-    _as_run(folder)
-    header = _start(folder, "label", config.label())
+    register_credentials(config.params)
+    shown = config.model_copy(update={"params": masked_values(config.params)})
+    options = _retry_options(limit, workers)
+    _as_run(folder, options)
+    header = _start(folder, "label", shown.label())
     selection = {name: pinned[name][:limit] for name in BENCHMARKS}
     answer = functools.partial(_answer, root=folder, config=config)
     again = f"--resume {folder}"
     if evidence_level:
         again += f" --evidence-level {evidence_level}"
-    scored = _score(selection, folder, answer, folder, workers, again)
+    scored = _score(selection, folder, answer, folder, workers, again + options)
     if scored is None:
         return None
     line = {**header, **scored, "run": folder.name}
     if limit is None:
-        _save_line(results, earlier, line)
+        _save_line(results, line)
     return line
 
 
@@ -133,8 +137,10 @@ def compare(
     run's, in ``run``'s ``asks/<model>/``, laid out as a run folder, where a task with
     a record is skipped; the results line is returned and written as :func:`evaluate`
     does."""
-    earlier = _results_lines(results) if limit is None else []
-    asked = _as_run(run)
+    if limit is None:
+        _results_lines(results)
+    options = _retry_options(limit, workers)
+    asked = _as_run(run, options)
     if "label" not in asked:
         raise SystemExit(
             f"evals: {run} is not a run: it has no {STARTED} with a label."
@@ -150,7 +156,7 @@ def compare(
     if unfinished:
         raise SystemExit(
             f"evals: {unfinished} task(s) of {run} have no record; finish it with "
-            f"--resume {run} first."
+            f"--resume {run}{options} first."
         )
     digest = hashlib.sha256(model.encode()).hexdigest()[:MODEL_HASH_CHARS]
     folder = run / ASKS_FOLDER / f"{FOLDER_UNSAFE.sub('-', model)}-{digest}"
@@ -158,11 +164,12 @@ def compare(
         folder, "answer_model", model, anew=f"delete {folder} to start it again"
     )
     answer = functools.partial(_ask, run=run, model=model)
-    again = f"--ask-over {run} --model {model}"
+    again = f"--ask-over {run} --model {model}{options}"
     scored = _score(selection, folder, answer, run, workers, again)
     if scored is None:
         return None
-    ask_of = {key: asked[key] for key in ("commit", "dirty", "label")}
+    ask_of = {key: asked[key] for key in ("commit", "dirty")}
+    ask_of["label"] = masked(asked["label"])
     line = {
         **header,
         "ask_of": {"run": run.name, **ask_of},
@@ -170,8 +177,15 @@ def compare(
         "run": f"{run.name}/{ASKS_FOLDER}/{folder.name}",
     }
     if limit is None:
-        _save_line(results, earlier, line)
+        _save_line(results, line)
     return line
+
+
+def _retry_options(limit: int | None, workers: int) -> str:
+    options = f" --limit {limit}" if limit is not None else ""
+    if workers != DEFAULT_WORKERS:
+        options += f" --workers {workers}"
+    return options
 
 
 def _score(
@@ -260,13 +274,26 @@ def _answer(
     ``root``."""
     question, documents = BENCHMARKS[name].inputs(row)
     shutil.rmtree(task_dir, ignore_errors=True)
-    answered = _answered(
-        row["id"],
-        lambda: (
-            r3trace.run(question, documents, config=config, logs_dir=task_dir).answer
-        ),
-    )
-    return {**answered, "run_dir": _relative(_run_folder(task_dir), root)}
+    diagnostics: dict[str, Any] = {}
+
+    def note(event: dict[str, Any]) -> None:
+        # The reasoning stage reports the fallback on its event, not on Answer.
+        if event["type"] == "reasoning_finished":
+            diagnostics["fallback"] = event["fallback"]
+
+    def run() -> str:
+        result = r3trace.run(
+            question, documents, config=config, logs_dir=task_dir, on_event=note
+        )
+        diagnostics["skipped"] = len(result.skipped)
+        return result.answer
+
+    answered = _answered(row["id"], run)
+    return {
+        **answered,
+        **diagnostics,
+        "run_dir": _relative(_run_folder(task_dir), root),
+    }
 
 
 def _ask(
@@ -378,15 +405,16 @@ def _start(
             f"then {anew}."
         )
     if (started["commit"], started.get(key)) != (current["commit"], value):
+        previous = masked(str(started.get(key)))
         raise SystemExit(
             f"evals: {folder} was started at commit {started['commit']} as "
-            f"{started.get(key)}, but this checkout is {current['commit']} as "
+            f"{previous}, but this checkout is {current['commit']} as "
             f"{value}. Resume it from that commit with the same settings, or {anew}."
         )
     return started
 
 
-def _as_run(folder: Path) -> dict[str, Any]:
+def _as_run(folder: Path, options: str) -> dict[str, Any]:
     """What the run in ``folder`` was started as (:func:`_start`), if it was. The
     folder of a comparison is refused, with how to finish it."""
     path = folder / STARTED
@@ -394,7 +422,7 @@ def _as_run(folder: Path) -> dict[str, Any]:
     if "answer_model" in started:
         raise SystemExit(
             f"evals: {folder} is a comparison; finish it with --ask-over "
-            f"{folder.parent.parent} --model {started['answer_model']}"
+            f"{folder.parent.parent} --model {started['answer_model']}{options}"
         )
     return started
 
@@ -423,34 +451,39 @@ def _pending(
 
 
 def _results_lines(results: Path) -> list[str]:
-    """The lines already in ``results``, blank ones skipped. A line that is not JSON
-    stops the run before any task does, rather than after a paid run."""
+    """Keep each nonblank line intact and refuse anything but JSON objects before
+    starting paid work and again before replacing the file."""
     if not results.exists():
         return []
     lines = []
-    for number, text in enumerate(results.read_text(encoding="utf-8").splitlines(), 1):
+    for number, text in enumerate(results.read_text(encoding="utf-8").split("\n"), 1):
         if not text.strip():
             continue
         try:
-            json.loads(text)
+            entry = json.loads(text)
         except json.JSONDecodeError as error:
             raise SystemExit(
                 f"evals: line {number} of {results} is not JSON ({error}); fix it first."
             ) from None
+        if not isinstance(entry, dict):
+            raise SystemExit(
+                f"evals: line {number} of {results} is not a JSON object; fix it first."
+            )
         lines.append(text)
     return lines
 
 
-def _save_line(results: Path, lines: list[str], line: dict[str, Any]) -> None:
-    """Write the run's line into ``results`` with the ``lines`` already there, in
-    place of an earlier line of the same run, else after the others."""
-    runs = [json.loads(text).get("run") for text in lines]
+def _save_line(results: Path, line: dict[str, Any]) -> None:
+    """Merge under the lock so runs that finished during scoring keep their lines."""
     text = json.dumps(line, ensure_ascii=False)
-    if line["run"] in runs:
-        lines[runs.index(line["run"])] = text
-    else:
-        lines.append(text)
-    _write_atomically(results, "".join(f"{each}\n" for each in lines))
+    with FileLock(f"{results}.lock"):
+        lines = _results_lines(results)
+        runs = [json.loads(each).get("run") for each in lines]
+        if line["run"] in runs:
+            lines[runs.index(line["run"])] = text
+        else:
+            lines.append(text)
+        _write_atomically(results, "\n".join(lines) + "\n")
     log.info("wrote the results line to %s", results)
 
 
@@ -459,10 +492,8 @@ def _write_json(path: Path, data: dict[str, Any]) -> None:
 
 
 def _write_atomically(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    partial = path.with_name(f"{path.name}.part")
-    partial.write_text(text, encoding="utf-8")
-    os.replace(partial, path)
+    with atomic_write(path) as file:
+        file.write(text.encode("utf-8"))
 
 
 def _report(future: Future, name: str, task_id: str) -> None:
@@ -544,6 +575,12 @@ def _parser() -> argparse.ArgumentParser:
         "sentences). A run resumes only at the level it started with.",
     )
     parser.add_argument(
+        "--fail-on-errors",
+        action="store_true",
+        help="Exit non-zero after reporting scores if any task recorded an "
+        "application error.",
+    )
+    parser.add_argument(
         "--draw",
         action="store_true",
         help="Re-draw evals/tasks.json from the seed, then exit.",
@@ -558,6 +595,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--ask-over and --model go together")
     if args.ask_over and args.evidence_level:
         parser.error("--ask-over reruns only reasoning; --evidence-level is the run's")
+    if args.resume is not None and not (args.resume / STARTED).is_file():
+        raise SystemExit(f"evals: cannot resume {args.resume}: missing {STARTED}.")
     configure_logging()
     log.setLevel(logging.INFO)
     if args.draw:
@@ -586,6 +625,10 @@ def main(argv: list[str] | None = None) -> int:
     if line is None:
         return 1
     print(json.dumps(line, indent=2, ensure_ascii=False))
+    if args.fail_on_errors and any(
+        group["errors"] > 0 for group in line["benchmarks"].values()
+    ):
+        return 1
     return 0
 
 

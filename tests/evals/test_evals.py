@@ -3,6 +3,8 @@ import json
 import re
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import httpx
 import litellm
@@ -11,10 +13,16 @@ from litellm import exceptions
 
 import r3trace
 from evals import JUDGE_MODEL, download
-from evals.__main__ import SEED, compare, evaluate, main, sample, spend
+from evals.__main__ import SEED, _save_line, compare, evaluate, main, sample, spend
 from r3trace.config import load_config
 from r3trace.stages.structuring.parsing import SchemaError
-from tests.fakes import ANSWERING_SCHEMA
+from tests.fakes import (
+    ANSWERING,
+    ANSWERING_CODE,
+    ANSWERING_SCHEMA,
+    reading,
+    replying_when,
+)
 
 PINNED = {
     "seed": SEED,
@@ -140,6 +148,32 @@ def test_a_full_run_scores_every_task_and_writes_its_line(
     record = read_json(task / "record.json")
     assert (record["score"], record["error"]) == (40, None)
     assert record["answer"] == read_json(task / "answer.json")["answer"]
+    assert (record["skipped"], record["fallback"]) == (0, None)
+
+
+def test_a_run_keeps_the_skip_count_and_reason_for_falling_back_to_code(
+    loong_cache, corpusqa_cache, judging_llm, refusal, cli_paths
+):
+    (cli_paths / "tasks_path").write_text(json.dumps(PINNED))
+    refused = refusal()
+    judging_llm.answers(
+        relevance=replying_when(
+            reading("Store A sold 40 units.", later_round=True),
+            {"quotes": []},
+            ANSWERING["relevance"],
+        ),
+        reasoning=[refused, ANSWERING_CODE, refused, ANSWERING_CODE],
+    )
+
+    assert main(["--limit", "1", "--workers", "1", "--fail-on-errors"]) == 0
+
+    [run] = (cli_paths / "runs_dir").iterdir()
+    task = run / "corpusqa" / "sales_en_1"
+    for path in (task / "answer.json", task / "record.json"):
+        answered = read_json(path)
+        assert answered["skipped"] == 1
+        assert answered["fallback"] == {"cause": "refusal", "error": str(refused)}
+        assert answered["error"] is None
 
 
 def test_a_partial_run_writes_no_line(
@@ -303,6 +337,58 @@ def test_a_full_run_reads_the_results_file_first_and_stops_at_a_broken_line(
     assert not (tmp_path / "run").exists()
 
 
+@pytest.mark.parametrize("value", [[], None, False, 42, "string"])
+def test_a_non_object_results_line_stops_paid_work(tmp_path, judging_llm, value):
+    results = tmp_path / "results.jsonl"
+    results.write_text('{"run": "earlier"}\n\n' + json.dumps(value))
+
+    with pytest.raises(
+        SystemExit, match="line 3 of .*results.jsonl is not a JSON object"
+    ):
+        evaluate(PINNED, tmp_path / "run", results)
+    assert not (tmp_path / "run").exists()
+    assert judging_llm.requests == []
+
+
+def test_a_run_merges_a_line_written_while_it_was_scoring(
+    loong_cache, corpusqa_cache, judging_llm, tmp_path
+):
+    results = tmp_path / "results.jsonl"
+    judging_llm.gate.clear()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(evaluate, PINNED, tmp_path / "run", results)
+        try:
+            assert judging_llm.called.wait(timeout=5)
+            results.write_text('{"run": "other"}\n')
+        finally:
+            judging_llm.gate.set()
+        line = future.result()
+
+    assert [json.loads(text) for text in results.read_text().splitlines()] == [
+        {"run": "other"},
+        line,
+    ]
+
+
+def test_concurrent_writers_keep_every_run_and_leave_other_temp_files_alone(tmp_path):
+    results = tmp_path / "results.jsonl"
+    unrelated = tmp_path / "results.jsonl.part"
+    unrelated.write_text("another writer")
+    runs = ["one", "two", "three", "four"]
+    ready = Barrier(len(runs), timeout=5)
+
+    def save(run):
+        ready.wait()
+        _save_line(results, {"run": run})
+
+    with ThreadPoolExecutor(max_workers=len(runs)) as pool:
+        list(pool.map(save, runs))
+
+    recorded = [json.loads(text)["run"] for text in results.read_text().splitlines()]
+    assert sorted(recorded) == sorted(runs)
+    assert unrelated.read_text() == "another writer"
+
+
 def test_blank_lines_in_the_results_file_are_skipped(
     loong_cache, corpusqa_cache, judging_llm, tmp_path
 ):
@@ -362,6 +448,109 @@ def test_main_prints_a_partial_runs_line_and_writes_none(
     assert re.fullmatch(r"\d{8}T\d{6}Z_[0-9a-f]{8}", line["run"])
     assert (cli_paths / "runs_dir" / line["run"] / "run.json").is_file()
     assert not (cli_paths / "results_path").exists()
+
+
+def test_labels_mask_overlay_credentials_but_requests_still_use_them(
+    loong_cache, corpusqa_cache, judging_llm, cli_paths, configs, capsys
+):
+    (cli_paths / "tasks_path").write_text(json.dumps(PINNED))
+    default = load_config().model_dump(exclude={"name", "overrides"})
+    params = {
+        "api_key": KEY,
+        "extra_headers": {"X-Gateway": f"Bearer {KEY}"},
+        "seed": 7,
+    }
+    configs(default={**default, "params": params})
+
+    assert main([]) == 0
+
+    output = capsys.readouterr()
+    line = json.loads(output.out)
+    run = cli_paths / "runs_dir" / line["run"]
+    assert KEY not in output.out + output.err
+    assert read_json(cli_paths / "results_path") == line
+    started = read_json(run / "run.json")
+    assert started["label"] == line["label"]
+    assert "api_key=REDACTED" in line["label"]
+    assert "extra_headers={'X-Gateway': 'REDACTED'}" in line["label"]
+    assert "seed=7" in line["label"]
+    assert all(
+        KEY not in path.read_text(encoding="utf-8") for path in run.rglob("*.json")
+    )
+    request = judging_llm.requests_for("reasoning")[0]
+    assert request["api_key"] == KEY
+    assert request["extra_headers"] == params["extra_headers"]
+
+    # Refusing a run from before labels were masked must not echo its key.
+    started["label"] = load_config(claims=False).label()
+    (run / "run.json").write_text(json.dumps(started))
+    with pytest.raises(SystemExit, match="was started at commit") as error:
+        main(["--resume", str(run)])
+    assert KEY not in str(error.value)
+
+
+def test_fail_on_errors_writes_and_prints_scores_before_failing(
+    loong_cache, corpusqa_cache, judging_llm, cli_paths, capsys
+):
+    def fail_on_stores(request):
+        if reading("Store A sold 40 units.")(request):
+            raise RuntimeError("failed on a CorpusQA document")
+        return "Report notes."
+
+    (cli_paths / "tasks_path").write_text(json.dumps(PINNED))
+    judging_llm.answers(relevance=fail_on_stores)
+
+    assert main(["--fail-on-errors"]) == 1
+
+    line = json.loads(capsys.readouterr().out)
+    assert line == read_json(cli_paths / "results_path")
+    assert line["benchmarks"]["loong"]["errors"] == 0
+    assert line["benchmarks"]["loong"]["avg_score"] == 70
+    assert line["benchmarks"]["corpusqa"]["errors"] == 2
+    assert line["benchmarks"]["corpusqa"]["accuracy"] == 0
+    run = cli_paths / "runs_dir" / line["run"]
+    assert main(["--resume", str(run)]) == 0
+    assert json.loads(capsys.readouterr().out) == line
+
+
+@pytest.mark.parametrize("exists", [False, True], ids=["missing", "empty"])
+def test_resume_never_starts_a_run_in_a_folder_without_run_json(
+    cli_paths, judging_llm, exists
+):
+    (cli_paths / "tasks_path").write_text(json.dumps(PINNED))
+    folder = cli_paths / "typo"
+    if exists:
+        folder.mkdir()
+
+    with pytest.raises(SystemExit, match="cannot resume .*typo.*run.json"):
+        main(["--resume", str(folder)])
+    assert folder.exists() is exists
+    assert not list(folder.glob("*"))
+    assert judging_llm.requests == []
+
+
+@pytest.mark.parametrize("comparison", [False, True], ids=["run", "comparison"])
+def test_retry_keeps_the_task_limit_and_worker_count(
+    loong_cache, corpusqa_cache, judging_llm, cli_paths, capsys, comparison
+):
+    (cli_paths / "tasks_path").write_text(json.dumps(PINNED))
+    options = ["--limit", "1", "--workers", "2"]
+    failure = exceptions.BadGatewayError(**LITELLM_ERROR)
+    if comparison:
+        assert main(options) == 0
+        [run] = (cli_paths / "runs_dir").iterdir()
+        capsys.readouterr()
+        judging_llm.answers(reasoning=failure)
+        args = ["--ask-over", str(run), "--model", ANSWER_MODEL]
+    else:
+        judging_llm.answers(schema=failure)
+        args = ["--evidence-level", "document"]
+
+    assert main([*args, *options]) == 1
+
+    [run] = (cli_paths / "runs_dir").iterdir()
+    again = args if comparison else ["--resume", str(run), *args]
+    assert "finish with " + " ".join([*again, *options]) in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("level", [None, "document"], ids=["omitted", "document"])
@@ -444,6 +633,26 @@ def test_a_download_is_kept_only_when_its_checksum_matches(tmp_path):
 
     digest = hashlib.sha256(b"{}\n").hexdigest()
     assert download(source.as_uri(), target, digest).read_text() == "{}\n"
+
+
+def test_a_corrupt_cache_is_replaced_only_by_a_verified_download(tmp_path, caplog):
+    source, target = tmp_path / "source", tmp_path / "cache" / "tasks.jsonl"
+    expected = b"pinned data"
+    digest = hashlib.sha256(expected).hexdigest()
+    target.parent.mkdir()
+    target.write_bytes(b"corrupt")
+    source.write_bytes(b"also corrupt")
+
+    with pytest.raises(ValueError, match="SHA-256"):
+        download(source.as_uri(), target, digest)
+    assert "cached" in caplog.text and "SHA-256" in caplog.text
+    assert target.read_bytes() == b"corrupt"
+
+    source.write_bytes(expected)
+    assert download(source.as_uri(), target, digest).read_bytes() == expected
+    source.unlink()
+    assert download(source.as_uri(), target, digest).read_bytes() == expected
+    assert list(target.parent.iterdir()) == [target]
 
 
 def test_a_recorded_error_never_holds_the_key(
@@ -557,6 +766,19 @@ def test_a_comparison_asks_only_over_a_finished_run(
     with pytest.raises(SystemExit, match=r"2 task\(s\) of .* have no record"):
         compare(PINNED, run, ANSWER_MODEL, results)
     assert not (run / "asks").exists()
+
+
+def test_retrying_the_unfinished_run_keeps_the_comparison_limit(tmp_path):
+    run = tmp_path / "unfinished"
+    run.mkdir()
+    (run / "run.json").write_text(json.dumps({"label": "default[...]"}))
+
+    with pytest.raises(
+        SystemExit, match=r"--resume .*unfinished --limit 1 --workers 2"
+    ):
+        compare(
+            PINNED, run, ANSWER_MODEL, tmp_path / "results.jsonl", limit=1, workers=2
+        )
 
 
 def test_a_comparison_resumes_only_from_the_commit_it_started_with(
