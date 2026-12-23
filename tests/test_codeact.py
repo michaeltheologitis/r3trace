@@ -148,6 +148,9 @@ def test_a_first_turn_commit_ends_the_loop(llm):
         ("final_answer('bare')", "bare"),
         ("<code>\nfinal_answer = 10\nfinal_answer(99)\n</code>", "99"),
         ("<code>\nfinal_answer(42)\n</code>", "42"),
+        ("final_answer(0)", "0"),
+        ("final_answer(False)", "False"),
+        ("final_answer([])", "[]"),
         ("<code>\nfinal_answer(sum(it['n'] for it in parse['items']))\n</code>", "6"),
     ],
 )
@@ -240,6 +243,9 @@ def test_bindings_persist_from_one_turn_to_the_next(llm):
         ("The final answer is four.", "final_answer("),
         ('{"《判决文书1》":"判决结果5"}', "final_answer("),
         ("Thought: oops.\n<code>\nraise RuntimeError('boom')\n</code>", "boom"),
+        ("<code>return 'oops'</code>", "return"),
+        ("<code>break</code>", "break"),
+        ("<code>continue</code>", "continue"),
         ("Thought: hang.\n<code>\nwhile True:\n    pass\n</code>", "timed out"),
     ],
 )
@@ -248,6 +254,26 @@ def test_a_turn_that_fails_is_told_why_and_the_loop_goes_on(llm, first, told):
     assert result.answer == "recovered"
     assert told in result.turns[0].error
     assert told in observation_fed_back(llm, 1)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "final_answer()",
+        "final_answer(None)",
+        "final_answer('')",
+        r"final_answer(' \n')",
+    ],
+)
+def test_an_empty_commit_is_an_error_observation_and_can_be_corrected(llm, call):
+    result = solve(llm, call, final("corrected"), max_turns=2)
+    assert result.answer == "corrected"
+    rejected, accepted = result.turns
+    assert not rejected.is_final_answer
+    assert rejected.execution is None
+    assert "final_answer" in rejected.error
+    assert rejected.error in observation_fed_back(llm, 1) == rejected.observation
+    assert accepted.is_final_answer
 
 
 def test_a_timeout_under_a_second_is_kept_as_given(llm):

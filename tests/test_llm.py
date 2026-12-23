@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from collections import UserList, deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from types import SimpleNamespace
@@ -43,6 +44,7 @@ from r3trace.runtime.llm import (
     Cancelled,
     EmptyReply,
     UnfitReply,
+    _sign_in_lock,
     _sleep,
     litellm_chat_completion,
     litellm_chat_completion_full,
@@ -208,6 +210,14 @@ class Listed(BaseModel):
     rows: list[Inner]
 
 
+class OpenRow(BaseModel, extra="allow"):
+    title: str
+
+
+class OpenTable(BaseModel, extra="allow"):
+    rows: list[OpenRow]
+
+
 class Counts(BaseModel):
     by_site: dict[str, int]
 
@@ -316,6 +326,8 @@ def sent_schema(llm, schema: type[BaseModel]) -> dict:
         (Nested, [], ["inner"]),
         (Nested, ["$defs", "Inner"], ["kind", "note"]),
         (Listed, ["$defs", "Inner"], ["kind", "note"]),
+        (OpenTable, [], ["rows"]),
+        (OpenTable, ["$defs", "OpenRow"], ["title"]),
     ],
 )
 def test_every_object_sent_in_strict_mode_is_closed_and_fully_required(
@@ -584,13 +596,13 @@ def test_a_refused_connection_is_resent(httpserver, monkeypatch, waits):
     with socket.socket() as unused:
         unused.bind(("127.0.0.1", 0))
         port = unused.getsockname()[1]
-        refusing = f"http://127.0.0.1:{port}/v1"
-        # The system's own words for a refused connection.
-        with pytest.raises(ConnectionRefusedError) as refused:
-            socket.create_connection(("127.0.0.1", port))
-        match = re.escape(refused.value.strerror)
-        with pytest.raises(openai.APIError, match=match):
-            ask_server(httpserver, api_base=refusing)
+    # macOS can time out on a port that is still bound but not listening.
+    refusing = f"http://127.0.0.1:{port}/v1"
+    with pytest.raises(ConnectionRefusedError) as refused:
+        socket.create_connection(("127.0.0.1", port))
+    match = re.escape(refused.value.strerror)
+    with pytest.raises(openai.APIError, match=match):
+        ask_server(httpserver, api_base=refusing)
     assert len(waits) == 2
 
 
@@ -802,6 +814,21 @@ def slowed_down(retry_after: str) -> litellm.RateLimitError:
     )
     error.litellm_response_headers = {"retry-after": retry_after}
     return error
+
+
+def test_a_wait_that_exhausts_the_deadline_raises_the_last_error_without_resending(
+    llm, monkeypatch, run, waits, top_draws
+):
+    monkeypatch.setattr(settings, "LLM_RETRY_MAX_TOTAL_SECONDS", 1)
+    monkeypatch.setattr(time, "monotonic", lambda: sum(waits))
+    error = slowed_down(retry_after="0.5")
+    monkeypatch.setattr(litellm, "completion", llm.replies(error, "too late"))
+    with pytest.raises(litellm.RateLimitError) as raised:
+        ask(None, run=run)
+    assert raised.value is error
+    assert waits == [1]
+    assert len(llm.requests) == run.steps[0].sends == 1
+    assert run.steps[0].resend_wait_seconds == 1
 
 
 @pytest.mark.parametrize(
@@ -1118,6 +1145,34 @@ def test_once_cancel_is_set_a_call_is_neither_sent_nor_recorded(
     assert run.steps == []
 
 
+def test_a_call_cancelled_while_waiting_to_sign_in_never_reaches_the_provider(llm, run):
+    checked = threading.Event()
+
+    class Cancel(threading.Event):
+        def is_set(self):
+            result = super().is_set()
+            checked.set()
+            return result
+
+    cancel = Cancel()
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        with _sign_in_lock:
+            waiting = worker.submit(
+                litellm_chat_completion,
+                model="github_copilot/gpt-x",
+                messages=[],
+                completion=llm.replies("too late"),
+                cancel=cancel,
+                run=run,
+            )
+            assert checked.wait(THREAD_TIMEOUT_SECONDS)
+            cancel.set()
+        with pytest.raises(Cancelled):
+            waiting.result(timeout=THREAD_TIMEOUT_SECONDS)
+    assert llm.requests == []
+    assert run.steps == []
+
+
 @pytest.mark.parametrize(
     "cancel", [None, threading.Event()], ids=["without-cancel", "with-cancel"]
 )
@@ -1241,6 +1296,7 @@ def test_a_quiet_block_in_another_thread_leaves_litellm_as_it_found_it(loud_lite
     assert litellm_settings() == LOUD
 
 
+@pytest.mark.filterwarnings("error::DeprecationWarning:r3trace.runtime.llm")
 def test_every_credential_a_request_sends_is_registered_for_masking(
     monkeypatch, router
 ):
@@ -1270,6 +1326,27 @@ def test_every_credential_a_request_sends_is_registered_for_masking(
     assert masked(f"{sent} end-user-0123456789 summaries-cache-2026 4096") == (
         "REDACTED " * 7 + "end-user-0123456789 summaries-cache-2026 4096"
     )
+
+
+@pytest.mark.parametrize("registry", [True, False], ids=["registry", "legacy"])
+def test_router_credentials_are_read_from_dicts_and_models(monkeypatch, registry):
+    deployments = [
+        {"litellm_params": {"api_key": KEY}},
+        SimpleNamespace(litellm_params=GatewayKey(api_key=PLAIN_KEY)),
+    ]
+
+    class Router:
+        def completion(self, **kwargs):
+            raise AssertionError("registering credentials made a request")
+
+    routing = Router()
+    if registry:
+        routing.registry = lambda: SimpleNamespace(all=lambda: deployments)
+    else:
+        routing.model_list = deployments
+    monkeypatch.setattr("r3trace.runtime.llm.Router", Router)
+    register_credentials({}, routing.completion)
+    assert masked(f"{KEY} {PLAIN_KEY}") == "REDACTED REDACTED"
 
 
 class Credential(BaseModel):

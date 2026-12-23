@@ -75,6 +75,9 @@ def test_an_extra_authorized_import_is_let_through():
         ("def f(:", "SyntaxError"),
         ("raise RuntimeError('boom')", "boom"),
         ("does_not_exist + 1", "does_not_exist"),
+        ("return 42", "return"),
+        ("break", "break"),
+        ("continue", "continue"),
     ],
 )
 def test_what_the_sandbox_forbids_or_cannot_run_raises_an_interpreter_error(

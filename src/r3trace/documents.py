@@ -267,7 +267,8 @@ def _html_text(name: str, html: BinaryIO) -> str:
     if not body.strip():
         _log.warning("%s: no extractable text; skipping it", name)
         return ""
-    return "\n\n".join(filter(None, [header, body]))
+    # JSON-LD can spell an unpaired surrogate as a JSON escape even in valid UTF-8.
+    return _no_lone_surrogates("\n\n".join(filter(None, [header, body])))
 
 
 def _unseen(soup: BeautifulSoup) -> list[PageElement]:

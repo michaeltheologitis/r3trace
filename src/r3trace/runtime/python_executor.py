@@ -25,11 +25,13 @@
 #     same order in every process (set order varies with the string hash seed).
 #   - Replaced upstream's `timeout` thread wrapper, which waited for the
 #     program to end before raising, with a deadline that evaluate_ast checks
-#     before each node (the `timeout` function is left in place, unused). A
-#     loop stops at the limit; one long built-in call (`time.sleep(60)`)
+#     before each node. Removed the unused `timeout` helper and its futures
+#     imports. A loop stops at the limit. One long built-in call (`time.sleep(60)`)
 #     still runs to its end. ExecutionTimeoutError is upgraded from
 #     Exception → BaseException so that evaluate_python_code's own
 #     `except Exception` does not rewrap it as InterpreterError.
+#   - Report break, continue and return that escape to evaluate_python_code
+#     as InterpreterError so the model can correct invalid top-level code.
 #
 # See THIRD-PARTY-NOTICES, distributed with this package, for a copy of the
 # License.
@@ -61,8 +63,6 @@ import re
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator, Mapping
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FuturesTimeoutError
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
@@ -359,44 +359,6 @@ class ExecutionTimeoutError(BaseException):
 
 # The running execution's deadline on time.monotonic(): infinite outside one or without a limit.
 _deadline: ContextVar[float] = ContextVar("_deadline", default=math.inf)
-
-
-def timeout(timeout_seconds: int):
-    """
-    Decorator to limit the execution time of a function using threading.
-
-    This implementation is cross-platform (works on Windows) and thread-safe (works when
-    called from any thread, not just the main thread), unlike signal-based approaches.
-
-    Args:
-        timeout_seconds (`int`): Maximum time in seconds allowed for function execution.
-
-    Raises:
-        ExecutionTimeoutError: If the function execution exceeds the timeout period.
-
-    Note:
-        If a timeout occurs, the thread running the function cannot be forcefully killed
-        in Python, so it will continue running in the background until completion. However,
-        the caller will receive a TimeoutError and can continue execution.
-    """
-
-    def decorator(func):
-        @wraps(func)
-        def wrapper(*args, **kwargs):
-            # Create a new ThreadPoolExecutor for each call to avoid threading issues
-            with ThreadPoolExecutor(max_workers=1) as executor:
-                future = executor.submit(func, *args, **kwargs)
-                try:
-                    result = future.result(timeout=timeout_seconds)
-                    return result
-                except FuturesTimeoutError:
-                    raise ExecutionTimeoutError(
-                        f"Code execution exceeded the maximum execution time of {timeout_seconds} seconds"
-                    )
-
-        return wrapper
-
-    return decorator
 
 
 def get_iterable(obj):
@@ -1736,7 +1698,7 @@ def evaluate_python_code(
             )
             is_final_answer = True
             return e.value, is_final_answer
-        except Exception as e:
+        except (Exception, BreakException, ContinueException, ReturnException) as e:
             state["_print_outputs"].value = truncate_content(
                 str(state["_print_outputs"]), max_length=max_print_outputs_length
             )

@@ -114,8 +114,9 @@ def run(
             :func:`read_documents` gives them, or as a sequence of strings, each then
             named by its index (``"0"``, ``"1"``, …, so ``documents[int(name)]`` is
             the document); no text may be blank, so that every index the run reports
-            refers to *your* documents, in their order. The names are recorded, never
-            sent to the model. A document too long for
+            refers to *your* documents, in their order. Relevance, structuring and
+            reasoning never receive the names. Only sentence-level claim linking
+            sends them to the model, alongside the quotes. A document too long for
             the model's window is read in parts.
         model: a litellm model string (e.g. ``"openai/gpt-6-luna"``,
             ``"anthropic/claude-sonnet-5-5"``, ``"hosted_vllm/Qwen/Qwen3.5-35B-A3B"``).

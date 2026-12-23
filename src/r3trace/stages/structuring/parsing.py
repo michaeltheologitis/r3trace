@@ -114,7 +114,7 @@ class SchemaError(ValueError):
     """Raised when a proposed schema is unusable (won't run, missing `Parse`, etc.)."""
 
 
-def check_schema(schema_code: str) -> type[BaseModel]:
+def check_schema(schema_code: str, *, for_merge: bool = True) -> type[BaseModel]:
     """Run ``schema_code`` in the restricted interpreter and return its ``Parse`` class.
 
     The code runs in a fresh :class:`~r3trace.runtime.python_executor.LocalPythonExecutor`
@@ -122,7 +122,8 @@ def check_schema(schema_code: str) -> type[BaseModel]:
     interpreter's base modules), with the common pydantic and typing names already
     bound. A decorator is refused before anything runs: the interpreter would build the
     method without it, so a validator would silently never run. The error message is
-    what the schema-proposal loop feeds back to the model.
+    what the schema-proposal loop feeds back to the model. With ``for_merge=False``,
+    a completed parse can be read under its original length limits.
 
     Raises:
         SchemaError: if the code uses a decorator, fails to execute in the interpreter,
@@ -130,9 +131,7 @@ def check_schema(schema_code: str) -> type[BaseModel]:
             subclass, its JSON schema cannot be generated, it contains untyped object
             fields (``dict``, ``list[dict]``, ``dict[str, X]``) that are incompatible
             with OpenAI strict structured-output mode, or any top-level ``Parse`` field
-            is not a ``list[...]`` (each document is parsed separately and the
-            per-document parses are merged by list-concatenation, so a non-list
-            top-level field would silently collapse to a single document).
+            is not a ``list[...]`` that can be empty and grow without a length limit.
     """
     decorators = _decorators(schema_code)
     if decorators:
@@ -200,6 +199,9 @@ def check_schema(schema_code: str) -> type[BaseModel]:
             "        documents: list[DocRecord]"
         )
 
+    if for_merge:
+        _check_list_lengths(json_schema)
+
     hiding = [
         f"Parse.{name}"
         for name, fld in parse_cls.model_fields.items()
@@ -218,6 +220,19 @@ def check_schema(schema_code: str) -> type[BaseModel]:
         )
 
     return parse_cls
+
+
+def _check_list_lengths(schema: dict[str, Any]) -> None:
+    """Each list must be able to hold no records or every document's records."""
+    if "$ref" in schema:  # Recursive Parse models live in $defs.
+        schema = schema["$defs"][schema["$ref"].rsplit("/", 1)[-1]]
+    for name, spec in schema.get("properties", {}).items():
+        if spec.get("minItems", 0) > 0 or "maxItems" in spec:
+            raise SchemaError(
+                f"Top-level `Parse` list `{name}` must allow zero or more records. "
+                "Remove min_length and max_length constraints so a skipped document "
+                "can contribute no records and all documents' lists can be merged."
+            )
 
 
 def _decorators(schema_code: str) -> list[str]:
@@ -498,10 +513,9 @@ def parse_documents(
             f"{len(documents)} document(s)."
         )
     attempts = _attempts(max_attempts)
+    nothing, empty_sources = _merge_with_source_docs([], parse_cls)
     if not documents:
-        return ParseResult(
-            parse=_empty_parse(parse_cls), source_docs=_empty_source_docs(parse_cls)
-        )
+        return ParseResult(parse=nothing, source_docs=empty_sources)
 
     max_workers = workers if workers is not None else active_doc_workers()
     reader = splits if splits is not None else Splits(documents, model=model)
@@ -519,8 +533,6 @@ def parse_documents(
         len(pruned),
         max_workers,
     )
-
-    nothing = _empty_parse(parse_cls)
 
     def one(i: int, _document: str) -> Parsed:
         if i in pruned:
@@ -562,7 +574,7 @@ def parse_documents(
             "parsing_finished",
             doc_id=document_ids[i],
             n_records=sum(len(getattr(merged, f)) for f in parse_cls.model_fields),
-            parse=merged.model_dump(mode="json"),
+            parse=merged.model_dump(mode="json", by_alias=False),
             provenance=provenance,
             skipped=skipped,
         )
@@ -584,22 +596,6 @@ def parse_documents(
     )
 
 
-def _empty_parse(parse_cls: type[BaseModel]) -> BaseModel:
-    """Build an empty ``Parse`` (list fields → [], everything else → None)."""
-    merged: dict[str, Any] = {}
-    for name, fld in parse_cls.model_fields.items():
-        merged[name] = [] if get_origin(fld.annotation) is list else None
-    return parse_cls.model_validate(merged)
-
-
-def _empty_source_docs(parse_cls: type[BaseModel]) -> dict[str, list[int]]:
-    return {
-        name: []
-        for name, fld in parse_cls.model_fields.items()
-        if get_origin(fld.annotation) is list
-    }
-
-
 def _merge_with_source_docs(
     per_doc: list[tuple[int, BaseModel]],
     parse_cls: type[BaseModel],
@@ -618,4 +614,4 @@ def _merge_with_source_docs(
     sources = {
         name: [i for i, p in per_doc for _ in getattr(p, name)] for name in fields
     }
-    return parse_cls.model_validate(merged), sources
+    return parse_cls.model_validate(merged, by_name=True, by_alias=False), sources

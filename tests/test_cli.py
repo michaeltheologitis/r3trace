@@ -513,6 +513,21 @@ def test_a_config_naming_a_reasoning_path_r3trace_does_not_have_exits_2_in_one_l
     assert scripted.requests == []
 
 
+@pytest.mark.parametrize("yaml", [f"params: {{api_key: {KEY}", f"- api_key: {KEY}"])
+def test_an_unreadable_config_exits_2_without_echoing_its_contents(
+    scripted, tmp_path, capsys, yaml
+):
+    folder = tmp_path / "configs"
+    folder.mkdir()
+    (folder / "bad.yaml").write_text(yaml)
+    assert r3trace("run", "Who?", str(MEMOS), "--config", "bad") == 2
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err.startswith("r3trace: config 'bad'") and err.count("\n") == 1
+    assert "Traceback" not in err and KEY not in err
+    assert scripted.requests == []
+
+
 def test_an_interrupt_exits_130_and_says_how_to_carry_on(scripted, capsys):
     scripted.replies(KeyboardInterrupt())
     source = str(MEMOS / "01_northgate.txt")
@@ -702,7 +717,6 @@ def test_a_missing_module_of_r3traces_own_is_raised_not_blamed_on_the_extra(
     assert capsys.readouterr().err == ""
 
 
-@pytest.mark.enable_socket
 @pytest.mark.allow_hosts(["127.0.0.1"])
 def test_the_app_on_a_busy_port_says_so_in_one_line_and_exits_2(capsys):
     with socket.create_server(("127.0.0.1", 0)) as taken:
@@ -802,7 +816,6 @@ def ctrl_c(app: subprocess.Popen[str]) -> int:
     return app.wait(QUIT_BOUND_SECONDS)
 
 
-@pytest.mark.enable_socket
 @pytest.mark.allow_hosts(["127.0.0.1"])
 def test_r3trace_app_keeps_its_keys_under_r3con_never_the_mac_apps(
     tmp_path, monkeypatch
@@ -826,7 +839,6 @@ def test_r3trace_app_keeps_its_keys_under_r3con_never_the_mac_apps(
 
 
 @POSIX_CTRL_C
-@pytest.mark.enable_socket
 @pytest.mark.allow_hosts(["127.0.0.1"])
 def test_ctrl_c_with_nothing_in_flight_quits_the_app_cleanly_within_its_bound(
     tmp_path,
@@ -842,7 +854,6 @@ def test_ctrl_c_with_nothing_in_flight_quits_the_app_cleanly_within_its_bound(
 
 
 @POSIX_CTRL_C
-@pytest.mark.enable_socket
 @pytest.mark.allow_hosts(["127.0.0.1"])
 def test_ctrl_c_quits_the_app_within_its_bound_though_a_model_call_never_returns(
     tmp_path,
@@ -1000,6 +1011,33 @@ def test_the_command_to_carry_on_keeps_its_options_and_names_but_hides_the_key(
         f"{carrying_on(run_dir, str(MEMOS), options=options)} (and your --api-key)"
     )
     assert KEY not in err
+
+
+@pytest.mark.parametrize("windows", [False, True], ids=["posix", "windows"])
+def test_the_resume_command_masks_url_credentials_before_quoting_them(
+    answering, monkeypatch, capsys, windows
+):
+    monkeypatch.setattr("r3trace.cli._WINDOWS", windows)
+    secret = "tenant'keyfragment2874\"value"
+    _, err = stopped_run(answering, capsys, "--base-url", f"{GATEWAY}?token={secret}")
+    assert f"{GATEWAY}?token=REDACTED" in err.splitlines()[-1]
+    assert "keyfragment2874" not in err
+
+
+@pytest.mark.parametrize("previous", [None, "7", ""])
+def test_worker_overrides_end_with_the_run_or_resume_even_on_failure(
+    answering, monkeypatch, capsys, previous
+):
+    variable = "R3TRACE_DOC_WORKERS"
+    if previous is not None:
+        monkeypatch.setenv(variable, previous)
+    run_dir, _ = stopped_run(answering, capsys, "--doc-workers", "1")
+    assert os.environ.get(variable) == previous
+    assert r3trace("resume", str(run_dir), str(MEMOS), "--doc-workers", "2") == 0
+    assert os.environ.get(variable) == previous
+    manifest = json.loads((run_dir / "manifest.json").read_text())
+    assert manifest["settings"]["doc_workers"] == 1
+    assert manifest["resumes"][0]["settings"]["doc_workers"] == 2
 
 
 def test_no_artifacts_has_no_run_to_carry_on(answering, capsys):

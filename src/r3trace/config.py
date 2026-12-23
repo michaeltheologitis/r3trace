@@ -301,7 +301,15 @@ def load_config(
     path = _find(f"{name}.yaml")
     if path is None:
         raise KeyError(f"Unknown config {name!r}. Known: {available_configs()}")
-    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as error:
+        # The parser's message includes source lines, possibly credentials.
+        mark = getattr(error, "problem_mark", None)
+        where = f" at line {mark.line + 1}" if mark is not None else ""
+        raise ValueError(f"config {name!r} has invalid YAML{where}.") from None
+    if not isinstance(raw, Mapping) or not all(isinstance(k, str) for k in raw):
+        raise ValueError(f"config {name!r} must be a YAML mapping with string keys.")
     unknown = sorted(set(raw) - _CONFIG_FIELDS)
     if unknown:
         message = (

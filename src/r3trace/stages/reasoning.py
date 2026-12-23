@@ -37,6 +37,7 @@ embed whole.
 
 from __future__ import annotations
 
+import copy
 import functools
 import json
 import logging
@@ -104,9 +105,13 @@ def cites_nothing() -> Citations:
     return Citations(summary_ids=[], parse_ids=[])
 
 
-def _documents_with_records(parse_dict: Any, document_ids: Sequence[str]) -> list[str]:
-    """The ids in ``document_ids`` that a record of ``parse_dict`` names as its
-    ``document``, in order: the documents an answer can cite for their records."""
+def _documents_with_records(
+    parse_dict: Any, document_ids: Sequence[str], sources: set[int] | None
+) -> list[str]:
+    """Citable documents in order. Only infer them from a record's own ``document``
+    field when the caller supplied no source indices."""
+    if sources is not None:
+        return [id_ for i, id_ in enumerate(document_ids) if i in sources]
     if not isinstance(parse_dict, dict):
         return []
     named = {
@@ -471,7 +476,7 @@ def _reason_with_code(
         system_prompt=prompt(block),
         user_message=user_message,
         model=model,
-        variables={"parse": parse_dict},
+        variables={"parse": copy.deepcopy(parse_dict)},
         on_first_turn_too_long=with_samples,
         **codeact_kwargs,
     )
@@ -582,10 +587,12 @@ def reason(
             ``source_docs`` names a document ``document_ids`` has no id for, or
             ``max_attempts`` is below 1.
     """
-    uncovered = sorted(
-        {i for idxs in (source_docs or {}).values() for i in idxs}
-        - set(range(len(document_ids)))
+    sources = (
+        None
+        if source_docs is None
+        else {i for idxs in source_docs.values() for i in idxs}
     )
+    uncovered = sorted((sources or set()) - set(range(len(document_ids))))
     if uncovered:
         raise ValueError(
             f"source_docs refers to document index(es) {uncovered}, but document_ids "
@@ -597,16 +604,10 @@ def reason(
         name="max_attempts",
     )
     parse_dict, parse_json = shown_parse(parsed, source_docs, document_ids)
-    citable: dict[str, list[str]] = dict(
-        zip(
-            _VIEWS,
-            [
-                citable_ids(relevance_snippets, document_ids),
-                _documents_with_records(parse_dict, document_ids),
-            ],
-            strict=True,
-        )
-    )
+    citable = {
+        "summary_ids": citable_ids(relevance_snippets, document_ids),
+        "parse_ids": _documents_with_records(parse_dict, document_ids, sources),
+    }
     splits = splits if splits is not None else Splits([], model=model)
     render = functools.partial(
         _system_prompt,
@@ -636,7 +637,7 @@ def reason(
         timeout_s=timeout_s,
         additional_authorized_imports=additional_authorized_imports,
         run=run,
-        **llm_kwargs,
+        provider_params=llm_kwargs,
     )
     if path == "coding" and parse_dict:
         return with_code()

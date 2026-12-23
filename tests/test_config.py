@@ -412,6 +412,28 @@ def test_a_long_refused_value_is_shortened():
     )
 
 
+@pytest.mark.parametrize(
+    ("text", "problem"),
+    [
+        (f"params: [api_key: {KEY}", "YAML"),
+        (f"- api_key: {KEY}", "mapping"),
+        (KEY, "mapping"),
+        ("false", "mapping"),
+        ("", "mapping"),
+    ],
+    ids=["syntax", "list", "scalar", "false", "empty"],
+)
+def test_invalid_yaml_has_a_single_safe_error_line(tmp_path, text, problem):
+    folder = tmp_path / "configs"
+    folder.mkdir()
+    (folder / "broken.yaml").write_text(text)
+    with pytest.raises(ValueError) as refused:
+        load_config("broken")
+    message = str(refused.value)
+    assert "broken" in message and problem in message
+    assert KEY not in message and "\n" not in message
+
+
 def test_a_setting_left_empty_in_a_config_file_takes_its_default(configs):
     configs(empty={**FULL, "reasoning": None, "params": None})
     config = load_config("empty")
