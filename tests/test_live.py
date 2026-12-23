@@ -1,3 +1,4 @@
+import json
 import os
 import re
 from pathlib import Path
@@ -55,7 +56,15 @@ def test_the_answer_joins_evidence_that_no_single_memo_holds(
     assert cited
     assert not any("Cafeteria refurbishment" in document for document in cited)
     assert_claims_are_slices_of_the_answer(result)
+    assert any(
+        quote["document"] in claim["documents"]
+        and texts[quote["document"]][quote["start"] : quote["end"]].strip()
+        for claim in result.provenance["claims"]
+        for quote in claim["quotes"]
+    )
     assert result.run_dir is not None
+    recorded = result.run_dir / "reasoning" / "result.json"
+    assert json.loads(recorded.read_text(encoding="utf-8"))["path"] == reasoning
     assert_cost_reported(events_in(result.run_dir), "run_finished")
 
 

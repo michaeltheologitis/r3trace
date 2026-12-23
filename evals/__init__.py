@@ -9,7 +9,11 @@ import hashlib
 import json
 import os
 import shutil
+import tempfile
 import urllib.request
+from collections.abc import Iterator
+from contextlib import contextmanager
+from io import BufferedRandom
 from pathlib import Path
 from typing import Any, TypeVar, cast
 
@@ -28,25 +32,43 @@ log = get_logger("evals")
 Verdict = TypeVar("Verdict", bound=BaseModel)
 
 
-def download(url: str, path: Path, sha256: str) -> Path:
-    """Fetch ``url`` to ``path`` once, refusing a file whose SHA-256 is not ``sha256``,
-    so a changed or truncated upstream file fails loudly instead of moving the numbers."""
-    if path.exists():
-        return path
+@contextmanager
+def atomic_write(path: Path) -> Iterator[BufferedRandom]:
+    """Replace ``path`` only after its unique temporary sibling is complete and closed."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    partial = path.with_name(f"{path.name}.part")
+    fd, partial = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w+b") as file:
+            yield file
+        os.replace(partial, path)
+    except BaseException:
+        Path(partial).unlink(missing_ok=True)
+        raise
+
+
+def download(url: str, path: Path, sha256: str) -> Path:
+    """Use a cached or freshly downloaded file only if its SHA-256 matches the pin."""
+    if path.exists():
+        with path.open("rb") as cached:
+            digest = hashlib.file_digest(cached, "sha256").hexdigest()
+        if digest == sha256:
+            return path
+        log.warning(
+            "cached %s has SHA-256 %s, expected %s. Downloading again.",
+            path,
+            digest,
+            sha256,
+        )
     log.info("downloading %s", url)
     with (
+        atomic_write(path) as out,
         urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response,
-        partial.open("wb") as out,
     ):
         shutil.copyfileobj(response, out)
-    with partial.open("rb") as file:
-        digest = hashlib.file_digest(file, "sha256").hexdigest()
-    if digest != sha256:
-        partial.unlink()
-        raise ValueError(f"{url} has SHA-256 {digest}, expected {sha256}")
-    os.replace(partial, path)
+        out.seek(0)
+        digest = hashlib.file_digest(out, "sha256").hexdigest()
+        if digest != sha256:
+            raise ValueError(f"{url} has SHA-256 {digest}, expected {sha256}")
     return path
 
 

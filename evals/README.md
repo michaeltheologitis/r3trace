@@ -34,40 +34,50 @@ From the repo root, with `OPENAI_API_KEY` set:
 
 ```bash
 uv run python -m evals                       # the full run; writes its line to results.jsonl
+uv run python -m evals --fail-on-errors      # report scores, then fail on recorded errors
 uv run python -m evals --limit 1             # one task per benchmark, to try it out
 uv run python -m evals --evidence-level document   # skip quoting sentences
 uv run python -m evals --resume evals/runs/<folder>
 uv run python -m evals --ask-over evals/runs/<folder> --model <model>   # see below
 ```
 
-The first run downloads the data (about 150 MB) into `evals/.cache/` and checks each file's
-SHA-256. Each run writes to `evals/runs/<UTC time>_<hex>/`: `run.json` (the commit and run
-label it started with), then per task `<benchmark>/<task id>/` with `answer.json` (r3trace's
-answer, or its error), r3trace's run folder, the judge's `judge/calls.json`, and
-`record.json` (the score, the judge's rationale, tokens and cost). Both folders are
-git-ignored.
+The first run downloads the data (about 150 MB) into `evals/.cache/`. The loader checks
+each download's SHA-256 before use, including cached files. A mismatch in the cache
+triggers a warning and a fresh download. Only a verified copy replaces the cached file.
 
-A manual CI run with `eval` on runs it on GitHub's runner: the job summary shows its line,
-and the `eval-run` artifact (kept 90 days) holds the run folder and `results.jsonl` with
-that line added.
+Each run writes `run.json` under `evals/runs/<UTC time>_<hex>/` with its commit and run
+label. Credentials in config parameters are masked in saved and printed labels. Each
+`<benchmark>/<task id>/` holds r3trace's run folder and the judge's `judge/calls.json`.
+Both `answer.json` and `record.json` include the answer or error. When r3trace answers,
+they also include `skipped` (the number of skipped notes and parses) and `fallback` (why
+reasoning switched from direct to coding, or `null`). The record adds the score, the
+judge's rationale, tokens and cost. Git ignores the cache and run folders.
 
-A task is left without a record when its r3trace run raises an error r3trace resends (a
-failed connection, a server error, a timeout or a rate limit) once its resends are
-spent, a refused key, access or quota, or a model the provider does not know, and when
-loading the task or judging its answer raises: the run logs it, exits non-zero and writes no line, and `--resume`
-retries it, judging a saved answer again rather than running r3trace twice. Every other
-error is recorded with the task and scored worst (Loong 1, CorpusQA 0); to retry a
-recorded task, delete its folder and resume.
+A task has no record if loading or judging fails, the provider refuses the key, access,
+quota or model, or retries run out after a connection failure, server error, timeout or
+rate limit. The run logs the failure, exits non-zero and writes no results line.
+`--resume` retries unfinished tasks and reuses any saved answer for judging.
 
-A run resumes only from the commit and run label it started with, and only from a clean
-tree: if `src/` or `evals/` had uncommitted changes to tracked files when it started, or
-has them now, the checkout may not be the code it ran, so commit first and start a new
-run. Ctrl-C cancels the tasks still queued; tasks already running finish first, since a
-thread cannot be stopped mid-call.
+Other application errors count toward the benchmark's `errors` and score worst (Loong 1,
+CorpusQA 0). By default a completed run still exits successfully. With `--fail-on-errors`,
+a run or comparison exits non-zero if any benchmark recorded an error, after writing the
+full run's line and printing the scores. Skips and reasoning fallbacks alone do not count
+as errors. To retry a recorded task, delete its task folder and resume.
 
-Only a full run (no `--limit`) writes a line, and a run has one line: finishing or
-retrying it replaces its earlier line. A full run reads `results.jsonl` before any task
-starts and stops at a line that is not JSON, so a broken file never costs a paid run.
+The manual CI `eval` job uses `--fail-on-errors`. Even when a recorded error fails the job,
+the job summary shows the new line and the `eval-run` artifact (kept 90 days) holds the
+run folder and `results.jsonl`.
+
+`--resume` requires an existing run folder containing `run.json`. Retry instructions keep
+the original `--limit` and `--workers` settings. A run resumes only from the commit and
+run label it started with. Tracked files in `src/` and `evals/` (except `results.jsonl`)
+must be clean at both start and resume. Ctrl-C cancels queued tasks and waits for
+calls already in progress to finish.
+
+Only a full run (no `--limit`) writes a line. Before starting any task, a full run checks
+that every nonblank line of `results.jsonl` is a JSON object. To save, it locks
+`results.jsonl.lock`, rereads the latest results, replaces its own previous line or appends
+a new one, then atomically replaces the file. Concurrent runs keep each other's lines.
 
 ## Comparing answering models
 

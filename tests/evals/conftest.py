@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -97,11 +98,12 @@ def loong_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     legal = json.dumps(LOONG_LEGAL, ensure_ascii=False)
     (cache / "doc" / "legal" / "legal.json").write_text(legal, encoding="utf-8")
     template = "{docs}{instruction}\n\n{question}"
-    write_jsonl(
+    digest = write_jsonl(
         cache / "loong.jsonl",
         [{"prompt_template": template, **row} for row in LOONG_ROWS],
     )
     monkeypatch.setattr("evals.loong.CACHE", cache)
+    monkeypatch.setattr("evals.loong.TASKS_SHA256", digest)
     return cache
 
 
@@ -115,7 +117,7 @@ def corpusqa_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A CorpusQA cache, already downloaded, holding two tasks over two stores."""
     cache = tmp_path / "cache" / "corpusqa"
     stores = ["Store A sold 40 units.", "Store B sold 2 units."]
-    write_jsonl(
+    digest = write_jsonl(
         cache / "128k_4domains.jsonl",
         [
             corpusqa_row("sales_en_1", "How many units were sold?", 42, stores),
@@ -123,6 +125,7 @@ def corpusqa_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         ],
     )
     monkeypatch.setattr("evals.corpusqa.CACHE", cache)
+    monkeypatch.setattr("evals.corpusqa.DATA_SHA256", digest)
     return cache
 
 
@@ -142,7 +145,9 @@ def corpusqa_row(task_id: str, question: str, answer: Any, docs: list[str]) -> d
     }
 
 
-def write_jsonl(path: Path, rows: list[dict]) -> None:
+def write_jsonl(path: Path, rows: list[dict]) -> str:
+    """Write the fixture and return the SHA-256 pin for its bytes on this platform."""
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = [json.dumps(row, ensure_ascii=False) for row in rows]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return hashlib.sha256(path.read_bytes()).hexdigest()

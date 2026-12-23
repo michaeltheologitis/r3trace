@@ -43,10 +43,6 @@ jobs:
         run: |
           version="$(uv version --short)"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          if curl -fsS -o /dev/null "https://pypi.org/pypi/r3trace/$version/json"; then
-            echo "::error::r3trace $version is already on PyPI; bump the version first."
-            exit 1
-          fi
           if [ "$GITHUB_REF_TYPE" = tag ]; then
             if [ "$GITHUB_REF_NAME" != "v$version" ]; then
               echo "::error::tag $GITHUB_REF_NAME does not match the project version $version"
@@ -76,6 +72,23 @@ jobs:
             release=true
           fi
           echo "release=$release" >> "$GITHUB_OUTPUT"
+      - name: Check availability on PyPI
+        if: steps.version.outputs.release == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          status=$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/r3trace/$VERSION/json") || status=000
+          case "$status" in
+            200)
+              echo "::error::r3trace $VERSION is already on PyPI; bump the version first."
+              exit 1
+              ;;
+            404) echo "r3trace $VERSION is available to publish." ;;
+            *)
+              echo "::error::Could not check r3trace $VERSION on PyPI (HTTP $status)."
+              exit 1
+              ;;
+          esac
       # The release commit's body is the notes; its trailers are attribution, not notes.
       - name: Build the notes
         id: notes

@@ -7,10 +7,12 @@ from pathlib import Path
 
 import litellm
 import pytest
+from litellm.exceptions import ContextWindowExceededError
 
 from r3trace import read_documents, run
 
 MEMOS = Path(__file__).resolve().parents[1] / "examples" / "memos"
+REGISTRY = "04_contractor_registry.txt"
 QUESTION = (
     "Which maintenance contractor's sites logged the most equipment incidents in Q3 "
     "in total, and how many? Give the contractor's name, not its code."
@@ -48,7 +50,7 @@ def refusing(limit: int | None):
             and len(messages) == 2
             and len(messages[1]["content"]) > limit
         ):
-            raise litellm.ContextWindowExceededError(
+            raise ContextWindowExceededError(
                 message=f"The user message is over {limit} characters.",
                 model=request["model"],
                 llm_provider="openai",
@@ -89,7 +91,8 @@ def test_a_document_read_in_parts_still_answers(
     tmp_path, grown_registry, events_in, parts, seed
 ):
     documents = read_documents(MEMOS)
-    documents["04_contractor_registry.txt"] = grown_registry(40_000, at=0.6)
+    registry_index = list(documents).index(REGISTRY)
+    documents[REGISTRY] = grown_registry(40_000, at=0.6)
     started = time.perf_counter()
     result = run(
         QUESTION,
@@ -100,13 +103,26 @@ def test_a_document_read_in_parts_still_answers(
     )
     assert result.run_dir is not None
     splits = result.run_dir / "splits.json"
-    read = json.loads(splits.read_text())["documents"]["3"] if splits.exists() else {}
+    read = (
+        json.loads(splits.read_text(encoding="utf-8"))["documents"][str(registry_index)]
+        if splits.exists()
+        else {}
+    )
+    refusals = sum(event.get("cause") == "refusal" for event in read.get("events", []))
+    stages = [result.run_dir / stage for stage in STAGES]
     totals = [
-        json.loads((result.run_dir / stage / "result.json").read_text())["totals"]
-        for stage in STAGES
+        json.loads((stage / "result.json").read_text(encoding="utf-8"))["totals"]
+        for stage in stages
     ]
+    attempts = sum(
+        call["sends"] or 1
+        for stage in stages
+        for call in json.loads((stage / "calls.json").read_text(encoding="utf-8"))
+    )
     tokens = [total["tokens"] or {"prompt": 0, "completion": 0} for total in totals]
-    records = mapping_records(result.structured_context, result.document_ids[3])
+    records = mapping_records(
+        result.structured_context, result.document_ids[registry_index]
+    )
     # The measurement, one line per case in the job's log, before anything is asserted.
     print(
         "E6",
@@ -115,11 +131,12 @@ def test_a_document_read_in_parts_still_answers(
                 "parts": parts,
                 "seed": seed,
                 "parts_read": read.get("parts", {}),
-                "refusals": len(read.get("events", [])),
+                "refusals": refusals,
                 "answer_has_halloran": "halloran" in result.answer.lower(),
                 "answer_has_11": bool(re.search(r"\b11\b", result.answer)),
                 "mapping_records": len(records),
                 "calls": sum(total["n_steps"] for total in totals),
+                "attempts": attempts,
                 "prompt_tokens": sum(t["prompt"] for t in tokens),
                 "completion_tokens": sum(t["completion"] for t in tokens),
                 "usd": events_in(result.run_dir)[-1]["usd"],
