@@ -195,7 +195,7 @@ from typing import Any, cast
 import tenacity
 import yaml
 from filelock import FileLock, Timeout
-from pydantic import BaseModel, StrictInt
+from pydantic import BaseModel, StrictFloat, StrictInt
 
 # ``normalize_model_name`` lives in ``r3trace.config`` — it's a model-identity helper
 # ``RunConfig.label()`` uses too; shared here so the transcript header below records the
@@ -783,7 +783,7 @@ class _Call(BaseModel):
     """What a resumed stage reads of each of an earlier attempt's calls."""
 
     tokens: dict[str, StrictInt] | None
-    usd: float | None
+    usd: StrictFloat | StrictInt | None
     error: str | None
 
 

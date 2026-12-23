@@ -1258,6 +1258,31 @@ def test_an_interrupted_stage_is_recorded_like_a_failure(answering_llm, tmp_path
     assert "KeyboardInterrupt" in (logger.dir / "relevance" / "error.txt").read_text()
 
 
+@pytest.mark.parametrize("blocked", ["calls.json", "error.txt"])
+def test_a_cleanup_write_error_preserves_the_stage_error_and_failure_event(
+    answering_llm, tmp_path, events_in, blocked
+):
+    logger = TaskLogger("run", root=tmp_path)
+    folder = logger.dir / "relevance"
+    (folder / blocked).mkdir(parents=True)
+    error = provider_down()
+    events = []
+    with pytest.raises(litellm.APIConnectionError) as raised:
+        answer(
+            answering_llm.answers(relevance=error),
+            logger,
+            documents=DOCS[:1],
+            on_event=events.append,
+        )
+    assert raised.value is error
+    assert any(blocked in note for note in error.__notes__)
+    assert events[-1]["type"] == "run_failed"
+    assert events[-1]["error"] == PROVIDER_DOWN_LINE
+    assert events_in(logger.dir) == events
+    other = "calls.json" if blocked == "error.txt" else "error.txt"
+    assert (folder / other).is_file()
+
+
 def test_without_a_logger_a_failure_carries_no_note(answering_llm, tmp_path):
     with pytest.raises(litellm.APIConnectionError) as failure:
         answer(answering_llm.answers(schema=provider_down()))

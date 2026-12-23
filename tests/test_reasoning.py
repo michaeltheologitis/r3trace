@@ -132,6 +132,27 @@ def test_the_parse_is_bound_in_the_sandbox_and_the_commit_returned(llm):
     )
 
 
+def test_code_can_mutate_its_parse_without_changing_the_saved_records(llm):
+    parsed = {"rows": [{"names": ["Halloran"]}]}
+    documents = {"parsed": parsed, "source_docs": {"rows": [0]}, "document_ids": IDS}
+    result = cite(
+        llm,
+        "coding",
+        "parse['rows'][0]['names'].append('Merrow')",
+        "final_answer(len(parse['rows'][0]['names']))",
+        documents=documents,
+    )
+    assert result.answer == "2"
+    assert parsed == {"rows": [{"names": ["Halloran"]}]}
+
+
+def test_provider_tools_go_to_every_coding_call_including_synthesis(llm):
+    tools = [{"type": "function", "function": {"name": "lookup"}}]
+    result = ask(llm, PRINTS, "one", path="coding", tools=tools, max_turns=1)
+    assert result.answer == "one"
+    assert [request["tools"] for request in llm.requests] == [tools, tools]
+
+
 def test_on_the_direct_path_one_call_answers_from_the_direct_prompt(
     llm, reasoning_sections, parse_shown
 ):
@@ -198,6 +219,26 @@ def test_a_document_with_no_records_cannot_be_cited_for_the_parse(llm, caplog, p
     ]
     if path == "direct":
         assert citable_lists(llm.requests[0])["parse_ids"]["items"]["enum"] == IDS[:2]
+
+
+@PATHS
+@pytest.mark.parametrize(
+    ("sources", "expected"),
+    [({"rows": [0]}, [IDS[0]]), ({}, []), (None, [IDS[1]])],
+)
+def test_only_the_source_index_can_identify_a_records_document_when_provided(
+    llm, path, sources, expected
+):
+    documents = {
+        "parsed": {"rows": [{"document": IDS[1]}]},
+        "document_ids": IDS[:2],
+        "source_docs": sources,
+    }
+    result = cite(llm, path, citing(path, parse_ids=IDS[:2]), documents=documents)
+    assert result.citations["parse_ids"] == expected
+    if path == "direct":
+        items = citable_lists(llm.requests[0])["parse_ids"]["items"]
+        assert items.get("enum", []) == expected
 
 
 @PATHS

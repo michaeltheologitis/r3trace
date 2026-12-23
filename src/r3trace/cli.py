@@ -28,7 +28,8 @@ import re
 import shlex
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from functools import wraps
 from pathlib import Path
 
 from dotenv import find_dotenv, load_dotenv
@@ -40,7 +41,7 @@ from r3trace.config import (
     load_config,
 )
 from r3trace.documents import read_documents
-from r3trace.logging_setup import configure_logging, get_logger
+from r3trace.logging_setup import configure_logging
 from r3trace.masking import masked, masked_values
 from r3trace.pipeline import (
     ASKS_FOLDER,
@@ -61,7 +62,7 @@ from r3trace.runs import SKIPPED, RunFolderBusy, TaskLogger, new_run_folder
 from r3trace.runtime.llm import register_credentials
 from r3trace.settings import active_logs_dir, check_cap, settings_snapshot
 
-_log = get_logger("cli")
+_DOC_WORKERS = "R3TRACE_DOC_WORKERS"
 # The packages of the app extra, and what to install when one is missing.
 APP_PACKAGES = frozenset({"keyring", "platformdirs", "starlette", "uvicorn"})
 APP_EXTRA_HINT = (
@@ -264,6 +265,34 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _with_doc_workers(
+    command: Callable[[argparse.Namespace], int],
+) -> Callable[[argparse.Namespace], int]:
+    """Limit a worker override to one invocation, including its failure paths."""
+
+    @wraps(command)
+    def run(args: argparse.Namespace) -> int:
+        if args.doc_workers is None:
+            return command(args)
+        try:
+            check_cap("doc_workers", args.doc_workers, name="--doc-workers")
+        except ValueError as error:
+            _error(str(error))
+            return EXIT_REFUSED
+        previous = os.environ.get(_DOC_WORKERS)
+        try:
+            os.environ[_DOC_WORKERS] = str(args.doc_workers)
+            return command(args)
+        finally:
+            if previous is None:
+                os.environ.pop(_DOC_WORKERS, None)
+            else:
+                os.environ[_DOC_WORKERS] = previous
+
+    return run
+
+
+@_with_doc_workers
 def _run(args: argparse.Namespace) -> int:
     try:
         configure_logging("INFO" if args.verbose else None)
@@ -274,7 +303,7 @@ def _run(args: argparse.Namespace) -> int:
             reasoning=args.reasoning,
             evidence_level=args.evidence_level,
         )
-        _use_settings(args)
+        settings_snapshot()
         documents = _read_sources(args.documents)
     except (FileNotFoundError, ValueError) as e:
         _error(str(e))
@@ -315,10 +344,11 @@ def _run(args: argparse.Namespace) -> int:
     return code
 
 
+@_with_doc_workers
 def _resume(args: argparse.Namespace) -> int:
     try:
         configure_logging("INFO" if args.verbose else None)
-        _use_settings(args)
+        settings_snapshot()
         # The folder first: a mistyped one is refused before any document is read.
         run_dir = resumable_folder(Path(args.run_dir))
         resumable = read_resume(run_dir, _read_sources(args.documents))
@@ -371,15 +401,6 @@ def _describe(skip: Skip) -> str:
     return f"{call} of {part}{skip.doc_name} ({skip.reason})"
 
 
-def _use_settings(args: argparse.Namespace) -> None:
-    """Check the runtime settings, ``--doc-workers`` in force."""
-    if args.doc_workers is not None:
-        check_cap("doc_workers", args.doc_workers, name="--doc-workers")
-        # The stages read this through settings.active_doc_workers() at call time.
-        os.environ["R3TRACE_DOC_WORKERS"] = str(args.doc_workers)
-    settings_snapshot()
-
-
 def _read_sources(sources: Sequence[str]) -> dict[str, str]:
     """The documents ``sources`` name (:func:`r3trace.read_documents`).
 
@@ -410,6 +431,8 @@ def _carry_on(run_dir: Path, args: argparse.Namespace) -> None:
     if args.doc_workers is not None:
         command += ["--doc-workers", str(args.doc_workers)]
     key = " (and your --api-key)" if args.api_key else ""
+    # Quoting can split a credential containing a quote into unrecognizable pieces.
+    command = [masked(word) for word in command]
     if _WINDOWS and not os.environ.get("MSYSTEM"):
         line = " ".join(map(_windows_quoted, command))
     else:

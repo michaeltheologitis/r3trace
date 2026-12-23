@@ -648,6 +648,17 @@ def test_a_web_page_starts_with_what_its_metadata_says_it_is(
     assert read_documents(page) == {"page.html": text}
 
 
+def test_escaped_unpaired_surrogates_in_json_ld_leave_the_page_writable(tmp_path):
+    header = json_ld(
+        {"@type": "Article", "name": "Q3\ud800", "author": "\udc00 Lin \ud83d\ude00"}
+    )
+    page = tmp_path / "page.html"
+    page.write_text(f"{header}<p>Incidents: 7.</p>", encoding="utf-8")
+    text = read_documents(page)["page.html"]
+    assert text == "Title: Q3\ufffd\nAuthor: \ufffd Lin \U0001f600\n\nIncidents: 7."
+    assert text.encode("utf-8")
+
+
 @pytest.mark.parametrize(
     ("page", "text"),
     [

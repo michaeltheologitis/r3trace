@@ -34,17 +34,20 @@ from __future__ import annotations
 import ast
 import functools
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, cast
 
 import litellm
 from litellm.exceptions import BadRequestError, ContextWindowExceededError
 
-from r3trace import settings
 from r3trace.logging_setup import get_logger
 from r3trace.runs import StageRun
-from r3trace.runtime.llm import litellm_chat_completion, quiet_litellm
+from r3trace.runtime.llm import (
+    litellm_chat_completion,
+    quiet_litellm,
+    resolve_call_limit,
+)
 from r3trace.runtime.python_executor import (
     ExecutionTimeoutError,
     InterpreterError,
@@ -298,14 +301,6 @@ def _format_observation(text: str) -> str:
     return f"<observation>\n{body}\n</observation>"
 
 
-def _stringify_final_answer(value: Any) -> str:
-    """Coerce whatever was passed to ``final_answer`` into an answer string.
-
-    ``str()`` returns a string unchanged, so this also passes strings through.
-    """
-    return str(value)
-
-
 def run_codeact(
     *,
     system_prompt: str,
@@ -318,6 +313,7 @@ def run_codeact(
     additional_authorized_imports: list[str] | None = None,
     run: StageRun | None = None,
     on_first_turn_too_long: Callable[[ContextWindowExceededError], str] | None = None,
+    provider_params: Mapping[str, Any] | None = None,
     **llm_kwargs: Any,
 ) -> CodeActResult:
     """Run the multi-turn CodeAct loop and return the committed answer.
@@ -327,8 +323,9 @@ def run_codeact(
     output back as the next user message wrapped in
     ``<observation>...</observation>``. The agent commits by calling
     ``final_answer(answer, provenance_ids)`` inside its code, ``provenance_ids`` and any
-    other keyword argument optional (:attr:`CodeActResult.arguments`); that returns
-    control here.
+    other keyword argument optional (:attr:`CodeActResult.arguments`). A missing
+    answer, ``None`` or a blank string gets an error observation and another turn
+    if one remains.
 
     Variable bindings persist across turns inside the executor — the agent can
     ``rows = [...]`` in turn 1 and refer to ``rows`` in turn 2.
@@ -345,6 +342,9 @@ def run_codeact(
             via the executor's ``additional_functions``. ``final_answer`` is
             always registered as the terminator and is a reserved name —
             passing it here raises ``ValueError``.
+        provider_params: request options passed through to the model, including a
+            provider's ``tools``, separate from the sandbox callables. These take
+            precedence over the same keys in ``llm_kwargs``.
         max_turns: hard cap on the number of LLM calls; ``None`` reads
             ``settings.REASONING_MAX_TURNS`` when the call runs. On exhaustion we make
             one final plain-prose call to synthesize a best-effort answer from the work
@@ -370,14 +370,9 @@ def run_codeact(
         history (response / code / observation / is_final_answer per turn),
         and the termination reason.
     """
-    if max_turns is None:
-        max_turns = settings.REASONING_MAX_TURNS
-    if max_turns < 1:
-        raise ValueError(
-            f"max_turns must be >= 1, got {max_turns}. "
-            f"Override via settings.REASONING_MAX_TURNS (current default: "
-            f"{settings.REASONING_MAX_TURNS})."
-        )
+    max_turns = resolve_call_limit("reasoning_max_turns", max_turns, "max_turns")
+    if provider_params is not None:
+        llm_kwargs.update(provider_params)
     if tools and "final_answer" in tools:
         raise ValueError(
             "'final_answer' is reserved as the CodeAct terminator and cannot be "
@@ -451,6 +446,26 @@ def run_codeact(
                 _log.info("%s refused `stop`; this run's turns go without it", model)
                 stop = None
 
+    def record(
+        text: str, execution: ExecutionResult | None = None, *, final: bool = False
+    ) -> None:
+        """Save this turn and feed its observation back unless the answer is final."""
+        observation = _format_observation(text)
+        turns.append(
+            CodeActTurn(
+                response=response,
+                raw_response=raw_response,
+                code=code,
+                execution=execution,
+                observation=observation,
+                error=text if execution is None else None,
+                is_final_answer=final,
+            )
+        )
+        if not final:
+            messages.append({"role": "assistant", "content": response})
+            messages.append({"role": "user", "content": observation})
+
     for turn_idx in range(max_turns):
         _log.info("codeact turn %d/%d", turn_idx + 1, max_turns)
         raw_response = ask(
@@ -463,35 +478,14 @@ def run_codeact(
         # ``raw_response`` keeps the unmodified output for the logs.
         response = _clip_assistant_response(raw_response)
 
-        # Extract code from the response. On failure, feed the wrapping
-        # instructions back as an observation and continue (don't end).
+        code = None
         try:
             code = fix_final_answer_code(_extract_code_from_response(response))
+            out = executor(code)
         except CodeExecutionError as e:
             _log.info("codeact turn %d: no runnable code, re-prompting", turn_idx + 1)
-            observation = _format_observation(e.message)
-            turns.append(
-                CodeActTurn(
-                    response=response,
-                    raw_response=raw_response,
-                    code=None,
-                    execution=None,
-                    observation=observation,
-                    error=e.message,
-                    is_final_answer=False,
-                )
-            )
-            messages.append({"role": "assistant", "content": response})
-            messages.append({"role": "user", "content": observation})
+            record(e.message)
             continue
-
-        # Execute the code in the persistent sandbox. The smolagents-vendored
-        # executor raises FinalAnswerException when ``final_answer`` is
-        # called; upstream catches it and surfaces it as
-        # ``is_final_answer=True`` on the CodeOutput, not as an exception
-        # we see here.
-        try:
-            out = executor(code)
         except (ExecutionTimeoutError, InterpreterError) as e:
             err = (
                 f"Program timed out after {timeout_s}s"
@@ -503,69 +497,30 @@ def run_codeact(
                 turn_idx + 1,
                 err.splitlines()[0][:100],
             )
-            observation = _format_observation(err)
-            turns.append(
-                CodeActTurn(
-                    response=response,
-                    raw_response=raw_response,
-                    code=code,
-                    execution=None,
-                    observation=observation,
-                    error=err,
-                    is_final_answer=False,
-                )
-            )
-            messages.append({"role": "assistant", "content": response})
-            messages.append({"role": "user", "content": observation})
+            record(err)
             continue
 
         execution = ExecutionResult(stdout=out.logs)
-
         if out.is_final_answer:
-            # The model committed: ``out.output`` is what final_answer returned.
+            committed, arguments = out.output
+            if committed is None or (
+                isinstance(committed, str) and not committed.strip()
+            ):
+                record("final_answer requires a non-blank answer. Please try again.")
+                continue
             _log.info(
                 "codeact: committed final_answer on turn %d/%d", turn_idx + 1, max_turns
             )
-            committed, arguments = out.output
-            answer = _stringify_final_answer(committed)
+            answer = str(committed)
             received = [f"final_answer received: {answer}"] + [
                 f"{name} received: {_shown(value)}" for name, value in arguments.items()
             ]
-            observation = _format_observation("\n".join(received))
-            turns.append(
-                CodeActTurn(
-                    response=response,
-                    raw_response=raw_response,
-                    code=code,
-                    execution=execution,
-                    observation=observation,
-                    error=None,
-                    is_final_answer=True,
-                )
-            )
-            return CodeActResult(
-                answer=answer,
-                turns=turns,
-                terminated_by="final_answer",
-                arguments=arguments,
-            )
+            record("\n".join(received), execution, final=True)
+            return CodeActResult(answer=answer, turns=turns, arguments=arguments)
 
-        observation = _format_observation(execution.stdout)
+        record(execution.stdout, execution)
         if execution.stdout.strip():
             last_nonempty_observation = execution.stdout.strip()
-        turns.append(
-            CodeActTurn(
-                response=response,
-                raw_response=raw_response,
-                code=code,
-                execution=execution,
-                observation=observation,
-                error=None,
-                is_final_answer=False,
-            )
-        )
-        messages.append({"role": "assistant", "content": response})
-        messages.append({"role": "user", "content": observation})
 
     # Loop exhausted max_turns without a final_answer commit. The agent has
     # usually done real work across the turns; make ONE plain LLM call over the

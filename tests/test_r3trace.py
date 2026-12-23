@@ -23,7 +23,7 @@ from r3trace import Answer, RunConfig
 from r3trace import r3trace as namespace
 from r3trace.config import EVIDENCE_LEVELS, PROMPT_STAGES, REASONING_PATHS, load_config
 from r3trace.documents import read_documents
-from r3trace.pipeline import OtherDocuments
+from r3trace.pipeline import OtherDocuments, read_resume, resume_pipeline
 from r3trace.provenance import RULES
 from r3trace.r3trace import ask, resume, run, trace
 from tests.documents import write_pdf, write_tree
@@ -542,6 +542,15 @@ def test_a_run_names_each_document_by_its_key_or_else_its_position(
     assert events[0]["document_names"] == names
     recorded = json.loads((result.run_dir / "names.json").read_text())
     assert recorded == dict(zip(result.document_ids, names, strict=True))
+
+
+def test_only_sentence_level_linking_receives_document_names(quoted_run, answering_llm):
+    stages = {
+        stage_of(request)
+        for request in answering_llm.requests
+        if any(name in str(request["messages"]) for name in NAMES)
+    }
+    assert stages == {"linking"}
 
 
 def test_a_run_folder_without_names_can_be_asked_and_names_documents_by_index(
@@ -1417,14 +1426,19 @@ def test_trace_from_inside_an_asks_folder_reads_the_run_it_asked_over(
     assert trace(".") == asked.provenance
 
 
+@pytest.mark.parametrize("destination", ["another-run", "sibling"])
 def test_an_asks_folder_moved_out_of_its_runs_asks_is_refused(
-    answering_llm, cited_run, tmp_path
+    answering_llm, cited_run, tmp_path, destination
 ):
     asked = ask(cited_run, "Who else?", completion=answering_llm)
-    # In the asks/ of another run folder, which has a manifest but another name.
-    other = tmp_path / "other"
-    moved = shutil.copytree(asked.run_dir, other / "asks" / asked.run_dir.name)
-    shutil.copy(cited_run.run_dir / "manifest.json", other / "manifest.json")
+    if destination == "another-run":
+        other = tmp_path / "other"
+        moved = shutil.copytree(asked.run_dir, other / "asks" / asked.run_dir.name)
+        shutil.copy(cited_run.run_dir / "manifest.json", other / "manifest.json")
+    else:
+        moved = shutil.copytree(
+            asked.run_dir, cited_run.run_dir / "other" / asked.run_dir.name
+        )
     refusal = (
         f"{moved} is an ask's folder, but not in the asks/ of {cited_run.run_dir.name}, "
         "the run folder it asked over."
@@ -1530,6 +1544,20 @@ def test_an_ask_reports_its_own_events_into_its_folder(
     assert finished["tokens"] == {"prompt": 10, "completion": 20, "total": 30}
     assert events_in(folder) == asked
     assert events_in(built.run_dir) == ran
+
+
+def test_an_interrupted_ask_reports_ask_failed_during_claims(
+    answering_llm, quoted_run, events_in
+):
+    events = []
+    answering_llm.answers(claims=KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        ask(quoted_run, "Who else?", completion=answering_llm, on_event=events.append)
+    assert [e["type"] for e in events if e["type"].endswith("_failed")] == [
+        "ask_failed"
+    ]
+    assert events[-1]["stage"] == "claims"
+    assert events_in(Path(events[0]["ask_dir"])) == events
 
 
 def test_a_failed_ask_reports_ask_failed_into_its_folder(
@@ -1739,6 +1767,27 @@ def test_a_failed_run_writes_and_logs_no_key_but_keeps_the_documents_text(
     assert REFUSED_LINE in (run_dir / "relevance" / "error.txt").read_text()
     assert "Incorrect API key provided: REDACTED" in caplog.text
     assert NAMES_A_KEY in call["prompt"][1]["content"]
+
+
+@pytest.mark.parametrize(
+    ("param", "original", "effective"),
+    [
+        ("api_key", KEY, "new-provider-key"),
+        ("api_base", f"https://gateway.example/?key={KEY}", "https://new.example/"),
+    ],
+)
+def test_credentials_overridden_in_params_stay_masked_in_the_manifest_and_logs(
+    answering_llm, monkeypatch, caplog, param, original, effective
+):
+    answering_llm.replies(litellm.InternalServerError(**ECHOING))
+    monkeypatch.setattr(litellm, "completion", answering_llm)
+    result = run("Who?", DOCS[:1], params={param: original}, **{param: effective})
+    assert all(request[param] == effective for request in answering_llm.requests)
+    assert files_holding(KEY, result.run_dir) == []
+    manifest = json.loads((result.run_dir / "manifest.json").read_text())
+    assert manifest["config"]["params"][param] == original.replace(KEY, "REDACTED")
+    assert "Incorrect API key provided: REDACTED" in caplog.text
+    assert KEY not in caplog.text
 
 
 @pytest.mark.parametrize("sent_by", ["router", "extra_headers"])
@@ -2092,6 +2141,24 @@ def test_an_event_that_differs_from_the_result_reused_is_not_replayed(
     replayed = [event["type"] for event in seen]
     assert "schema_finished" not in replayed
     assert replayed.count("relevance_finished") == len(MEMOS_BY_NAME) * 2
+
+
+def test_parse_events_replay_only_with_matching_counts_and_skips(
+    answering_llm, tmp_path, events_in
+):
+    run_dir = failed_run(answering_llm.answers(reasoning=bad_key()), tmp_path)
+    events = events_in(run_dir)
+    parses = [event for event in events if event["type"] == "parsing_finished"]
+    parses[0]["n_records"] += 1
+    parses[1]["skipped"] = [{"part": None, "reason": "schema error"}]
+    del parses[2]["skipped"]  # A run from before skips were recorded.
+    rewritten(run_dir, [json.dumps(event) for event in events])
+    seen = []
+    answering_llm.answers(reasoning=ANSWERING["reasoning"])
+    result, requests = resumed(answering_llm, run_dir, on_event=seen.append)
+    assert [e for e in seen if e["type"] == "parsing_finished"] == parses[2:]
+    assert requests == [("reasoning", None)]
+    assert result.answer == "; ".join(MEMOS_BY_NAME.values())
 
 
 def predating_document_text(run_dir: Path) -> None:
@@ -2501,6 +2568,29 @@ def test_a_document_read_in_parts_resumes_in_the_same_parts_with_the_same_ids(
         assert ids == [answer.document_ids[0], *parts, answer.document_ids[2]]
 
 
+def test_a_resume_reloads_cuts_made_after_its_preliminary_check(
+    answering_llm, tmp_path, grown_registry
+):
+    documents = [grown_registry(40_000)]
+    llm = answering_llm.answers(relevance=bad_key()).refuses_over(28_000)
+    run_dir = failed_run(llm, tmp_path, documents, model=QWEN)
+    earlier = read_resume(run_dir, documents)
+    assert len(earlier.splits.parts(0)) == 2
+    with pytest.raises(litellm.AuthenticationError):
+        resume(run_dir, documents, completion=llm.refuses_over(REFUSED_OVER_CHARS))
+    latest = read_resume(run_dir, documents).splits.parts(0)
+    assert len(latest) == 4
+
+    sent = len(llm.requests)
+    llm.refuses_over().answers(relevance=ANSWERING["relevance"])
+    resume_pipeline(earlier, completion=llm)
+    assert [
+        r["messages"][1]["content"] for r in llm.requests[sent : sent + 4]
+    ] == latest
+    saved = json.loads((run_dir / "splits.json").read_text())
+    assert len(saved["documents"]["0"]["cuts"]) == 3
+
+
 def test_a_document_whose_parts_were_not_all_saved_is_read_again_in_that_round(
     answering_llm, one_worker, events_in, grown_registry, tmp_path
 ):
@@ -2561,6 +2651,96 @@ def test_a_snippet_with_a_quote_r3trace_did_not_write_is_read_again(
     assert [r for r in requests if r[0] == "relevance"] == [
         ("relevance", line) for line in ["Halloran memo", *LAST_THREE]
     ]
+
+
+@pytest.mark.parametrize("interrupted", ["parsing", "reasoning"])
+def test_a_parse_saved_by_field_name_is_reused_with_top_level_and_nested_aliases(
+    answering_llm, one_worker, tmp_path, interrupted
+):
+    schema = """
+class Row(BaseModel):
+    who: str = Field(alias="person")
+    person: str = Field(alias="who")
+
+class Parse(BaseModel):
+    rows: list[Row] = Field(alias="entries", default_factory=list)
+"""
+
+    def aliased(request):
+        return {"entries": [{"person": first_line(request), "who": "someone else"}]}
+
+    llm = answering_llm.answers(schema=schema, parsing=aliased)
+    if interrupted == "parsing":
+        llm.answers(parsing=failing_once(reading("Calder memo"), aliased))
+    else:
+        llm.answers(reasoning=bad_key())
+    run_dir = failed_run(llm, tmp_path)
+    llm.answers(reasoning=ANSWERING["reasoning"])
+    seen = []
+    result, requests = resumed(llm, run_dir, on_event=seen.append)
+    resent = LAST_THREE if interrupted == "parsing" else []
+    assert [line for stage, line in requests if stage == "parsing"] == resent
+    assert result.answer == "; ".join(MEMOS_BY_NAME.values())
+    assert result.source_docs == {"rows": list(range(len(MEMOS_BY_NAME)))}
+    parses = [e["parse"] for e in seen if e["type"] == "parsing_finished"]
+    assert parses == [
+        {"rows": [{"who": line, "person": "someone else"}]}
+        for line in MEMOS_BY_NAME.values()
+    ]
+
+
+def test_a_finished_parse_with_an_old_length_limit_needs_no_new_merge(
+    answering_llm, tmp_path
+):
+    run_dir = failed_run(answering_llm.answers(reasoning=bad_key()), tmp_path)
+
+    def limited(result):
+        result["schema_code"] += " = Field(max_length=5)"
+
+    in_json("structuring/schema/result.json", limited)(run_dir)
+    answering_llm.answers(reasoning=ANSWERING["reasoning"])
+    answer, requests = resumed(answering_llm, run_dir)
+    assert requests == [("reasoning", None)]
+    assert answer.answer == "; ".join(MEMOS_BY_NAME.values())
+
+
+def test_a_parse_previously_serialized_by_alias_is_reused_and_replayed(
+    answering_llm, tmp_path, events_in
+):
+    run_dir = failed_run(answering_llm.answers(reasoning=bad_key()), tmp_path)
+
+    def aliased(result):
+        result["schema_code"] = """
+from pydantic import ConfigDict
+
+class Row(BaseModel):
+    model_config = ConfigDict(serialize_by_alias=True)
+    who: str = Field(alias="person")
+
+class Parse(BaseModel):
+    model_config = ConfigDict(serialize_by_alias=True, validate_by_name=True)
+    rows: list[Row] = Field(alias="entries")
+"""
+
+    def by_alias(parse):
+        return {"entries": [{"person": row["who"]} for row in parse["rows"]]}
+
+    def legacy(result):
+        result["parsed"] = by_alias(result["parsed"])
+
+    in_json("structuring/schema/result.json", aliased)(run_dir)
+    in_json("structuring/parsing/result.json", legacy)(run_dir)
+    events = events_in(run_dir)
+    parses = [e for e in events if e["type"] == "parsing_finished"]
+    for event in parses:
+        event["parse"] = by_alias(event["parse"])
+    rewritten(run_dir, [json.dumps(e) for e in events])
+    seen = []
+    answering_llm.answers(reasoning=ANSWERING["reasoning"])
+    answer, requests = resumed(answering_llm, run_dir, on_event=seen.append)
+    assert requests == [("reasoning", None)]
+    assert answer.answer == "; ".join(MEMOS_BY_NAME.values())
+    assert [e for e in seen if e["type"] == "parsing_finished"] == parses
 
 
 def test_a_parse_saved_under_a_strict_schema_is_reused(

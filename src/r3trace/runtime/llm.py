@@ -240,6 +240,17 @@ def raise_if_cancelled(cancel: threading.Event | None) -> None:
         raise Cancelled(_CANCELLED)
 
 
+def resolve_call_limit(key: str, value: int | None, name: str) -> int:
+    """Check a stage's attempt or turn limit, retaining its override advice."""
+    default = getattr(settings, key.upper())
+    try:
+        return settings.check_cap(key, default if value is None else value, name=name)
+    except ValueError as error:
+        raise ValueError(
+            f"{error} Override via settings.{key.upper()} (current default: {default})."
+        ) from None
+
+
 def _sleep(seconds: float, cancel: threading.Event | None) -> None:
     """Wait ``seconds`` before a resend, or with ``cancel``, until it is set if that is
     sooner."""
@@ -266,7 +277,7 @@ def _enforce_strict_objects(schema: Any) -> Any:
     """
     for node in _dicts_in(schema):
         if node.get("type") == "object" and "properties" in node:
-            node.setdefault("additionalProperties", False)
+            node["additionalProperties"] = False
             node["required"] = list(node["properties"].keys())
     return schema
 
@@ -413,15 +424,17 @@ def litellm_chat_completion_full(
                 **outcome,
             )
 
-    try:
-        with _one_sign_in(model, request):
+    with _one_sign_in(model, request):
+        # A different worker's first sign-in may have held us here for minutes.
+        raise_if_cancelled(cancel)
+        try:
             if completion is None and _CALLER_RETRY_SETTINGS.isdisjoint(request):
                 response = _resend_temporary_errors(request, resends, cancel)
             else:
                 response = (completion or litellm.completion)(**request)
-    except Exception as error:
-        record(response={}, usd=0.0, error=one_line(error))
-        raise
+        except Exception as error:
+            record(response={}, usd=0.0, error=one_line(error))
+            raise
 
     body = {} if reply_body is None else reply_body()
     record(
@@ -662,8 +675,15 @@ def register_credentials(
             register_key(words[1])
     router = getattr(completion, "__self__", None)
     if isinstance(router, Router):
-        for deployment in router.model_list:
-            register_credentials(deployment.get("litellm_params") or {})
+        registry = getattr(router, "registry", None)
+        deployments = registry().all() if registry else router.model_list
+        for deployment in deployments:
+            deployment_params = (
+                deployment.get("litellm_params")
+                if isinstance(deployment, Mapping)
+                else deployment.litellm_params
+            )
+            register_credentials(plain(deployment_params) or {})
 
 
 def _credentials(data: Any, name: str = "", *, secret: bool = False) -> Iterator[str]:
@@ -766,9 +786,19 @@ def _resend_temporary_errors(
     Each wait before a resend ends once ``cancel`` is set, and raises
     :class:`Cancelled` instead of resending."""
 
+    last_error: BaseException | None = None
+
+    def retry(error: BaseException) -> bool:
+        nonlocal last_error
+        last_error = error
+        return is_temporary(error)
+
     def count(state: tenacity.RetryCallState) -> None:
-        resends["sends"] = state.attempt_number
         resends["resend_wait_seconds"] = round(state.idle_for, _SECONDS_DIGITS)
+        # Tenacity decides to stop before sleeping and clears the outcome on waking.
+        if last_error is not None and _seconds_left(state) <= 0:
+            raise last_error
+        resends["sends"] = state.attempt_number
 
     def wait(seconds: float) -> None:
         _sleep(seconds, cancel)
@@ -776,7 +806,7 @@ def _resend_temporary_errors(
 
     resending = tenacity.Retrying(
         sleep=wait,
-        retry=tenacity.retry_if_exception(is_temporary),
+        retry=tenacity.retry_if_exception(retry),
         stop=_give_up,
         wait=_wait_before_resending,
         before=count,
@@ -820,7 +850,7 @@ def _wait_before_resending(retry_state: tenacity.RetryCallState) -> float:
 
 
 def _seconds_left(retry_state: tenacity.RetryCallState) -> float:
-    elapsed = retry_state.seconds_since_start or 0.0
+    elapsed = time.monotonic() - retry_state.start_time
     return settings.LLM_RETRY_MAX_TOTAL_SECONDS - elapsed
 
 

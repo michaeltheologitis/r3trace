@@ -340,6 +340,23 @@ def test_an_unusable_schema_is_refused_with_what_to_fix(code, error):
         check_schema(textwrap.dedent(code))
 
 
+@pytest.mark.parametrize("limit", ["min_length=1", "max_length=1", "max_length=0"])
+def test_top_level_lists_must_accept_empty_and_merged_records(limit):
+    code = f'class Parse(BaseModel):\n    rows: list[str] = Field(alias="entries", {limit})'
+    with pytest.raises(SchemaError, match=r"entries.*min_length.*max_length"):
+        check_schema(code)
+
+
+def test_only_incompatible_top_level_length_limits_are_refused():
+    check_schema("""
+class Row(BaseModel):
+    values: list[str] = Field(min_length=1, max_length=2)
+
+class Parse(BaseModel):
+    rows: list[Row] = Field(min_length=0)
+""")
+
+
 def test_a_schema_whose_records_declare_document_is_accepted_with_one_warning(caplog):
     caplog.set_level(logging.WARNING, logger="r3trace.structuring.parsing")
     parse_cls = check_schema(DOCUMENT_FIELD)
@@ -664,6 +681,30 @@ def test_the_merge_keeps_document_order_and_each_records_source(llm):
         f"{document}#{part}" for document in DOCS for part in "ab"
     ]
     assert result.source_docs == {"rows": [0, 0, 1, 1, 2, 2]}
+
+
+@pytest.mark.parametrize("documents", [[], DOCS])
+def test_a_merge_uses_field_names_even_when_the_provider_uses_aliases(llm, documents):
+    code = """
+class Row(BaseModel):
+    who: str = Field(alias="person")
+
+class Parse(BaseModel):
+    rows: list[Row] = Field(alias="entries", default_factory=list)
+"""
+    llm.answers(parsing=lambda request: {"entries": [{"person": parsed(request)}]})
+    result = parse_documents(
+        documents=documents,
+        document_ids=IDS[: len(documents)],
+        schema_code=code,
+        parse_cls=check_schema(code),
+        task="Who?",
+        prompt_version="v4",
+        model=MODEL,
+        completion=llm,
+    )
+    assert result.parse.model_dump() == {"rows": [{"who": doc} for doc in documents]}
+    assert result.source_docs == {"rows": list(range(len(documents)))}
 
 
 def test_no_documents_parse_to_empty_lists_without_a_request(llm):

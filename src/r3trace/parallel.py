@@ -10,7 +10,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import TypeVar
+from threading import Event, Lock
+from typing import TypeVar, cast
 
 T = TypeVar("T")
 R = TypeVar("R")
@@ -36,5 +37,24 @@ def parallel_map(
     """
     if max_workers <= 1 or len(items) <= 1:
         return [func(i, item) for i, item in enumerate(items)]
+    failed = Event()
+    failure_lock = Lock()
+    first_failure = len(items)
+
+    def call(i: int, item: T) -> R | None:
+        nonlocal first_failure
+        # Earlier indices are already off the FIFO queue, but their threads may
+        # have been descheduled. Let them finish so map can raise in input order.
+        if failed.is_set() and i > first_failure:
+            return None
+        try:
+            return func(i, item)
+        except BaseException:
+            with failure_lock:
+                first_failure = min(first_failure, i)
+                failed.set()
+            raise
+
     with ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as ex:
-        return list(ex.map(func, range(len(items)), items))
+        # A skipped call implies map raises, so no placeholder can reach the caller.
+        return cast(list[R], list(ex.map(call, range(len(items)), items)))

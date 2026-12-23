@@ -486,6 +486,17 @@ def test_a_resumed_stage_run_writes_its_earlier_calls_back_first_and_counts_them
     )
 
 
+@pytest.mark.parametrize("usd", ["0.75", True])
+def test_a_resumed_stage_leaves_out_a_malformed_cost(logger, caplog, usd):
+    logger.write_json(
+        "relevance/calls", [{"tokens": TOKENS, "usd": usd, "error": None}]
+    )
+    run = StageRun(stage="relevance", task_logger=logger, resumed=True)
+    run.add_step(messages=[], response=reply(), tokens=TOKENS, usd=1)
+    assert run.compute_totals() == {"n_steps": 1, "tokens": TOKENS, "usd": 1.0}
+    assert "calls.json can't be read" in caplog.text
+
+
 def test_a_resumed_stage_run_starts_afresh_from_a_calls_json_it_cannot_read(
     logger, caplog
 ):

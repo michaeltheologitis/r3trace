@@ -412,6 +412,15 @@ class _StageRecord:
 
 
 @contextmanager
+def _save_after_failure(error: BaseException, artifact: str) -> Iterator[None]:
+    """Keep the original exception and still attempt the other artifacts."""
+    try:
+        yield
+    except Exception as cleanup:  # noqa: BLE001 — cleanup must not replace the failure
+        error.add_note(f"r3trace: could not save {artifact}: {one_line(cleanup)}")
+
+
+@contextmanager
 def _recorded_stage(
     task_logger: TaskLogger | None,
     stage: str,
@@ -439,8 +448,9 @@ def _recorded_stage(
     recorded) and ``error.txt`` with the traceback, keys masked, adds a note naming the
     run folder to the exception, emits ``failed`` with the stage's name as its events
     give it (``schema`` for ``structuring/schema``) and the error in one line
-    (:func:`r3trace.masking.one_line`), and re-raises. Without a logger it records
-    nothing, but still emits ``failed``.
+    (:func:`r3trace.masking.one_line`), and re-raises. If saving either artifact
+    fails, a note on the original exception identifies it. Without a logger it
+    records nothing, but still emits ``failed``.
     """
     run = (
         None
@@ -461,8 +471,12 @@ def _recorded_stage(
             (run.dir / "error.txt").unlink(missing_ok=True)
     except BaseException as error:
         if run is not None:
-            run.flush(write_transcript=transcript)
-            run.task_logger.write_text(f"{stage}/error", masked(traceback.format_exc()))
+            with _save_after_failure(error, f"{stage}/calls.json or transcript"):
+                run.flush(write_transcript=transcript)
+            with _save_after_failure(error, f"{stage}/error.txt"):
+                run.task_logger.write_text(
+                    f"{stage}/error", masked(traceback.format_exc())
+                )
             error.add_note(f"r3trace: partial artifacts in {run.task_logger.dir}")
         emit(failed, stage=stage.rpartition("/")[2], error=one_line(error))
         raise
@@ -482,41 +496,55 @@ def _spent(
     return {"tokens": summed["tokens"], "usd": summed["usd"]}
 
 
+@dataclass(frozen=True, kw_only=True)
+class _Answering:
+    """The question and request settings shared by reasoning and claims."""
+
+    task: str
+    config: RunConfig
+    caps: Mapping[str, int]
+    llm_kwargs: dict[str, Any]
+    task_logger: TaskLogger | None
+    emit: Emit
+    splits: Splits
+    cancel: threading.Event | None
+    failed: str
+    resumed: bool = False
+
+    @property
+    def run_dir(self) -> Path | None:
+        return self.task_logger.dir if self.task_logger is not None else None
+
+
 def _claims_stage(
+    context: _Answering,
     answer: str,
     relevant: RelevantTrail,
     *,
-    task: str,
     relevance: RelevantContext,
     document_ids: list[str],
-    config: RunConfig,
-    max_attempts: int,
-    workers: int,
-    splits: Splits,
-    llm_kwargs: dict[str, Any],
-    task_logger: TaskLogger | None,
-    emit: Emit,
-    resumed: bool = False,
 ) -> tuple[AnswerProvenance, StageRun | None]:
     """The provenance of ``answer``, whose relevant trail is ``relevant``, with its
-    claims (:func:`r3trace.provenance.with_claims`), at most ``workers`` linking calls
-    under way at once, and the stage run that found them, under ``claims/``."""
+    claims (:func:`r3trace.provenance.with_claims`) and the stage run that found
+    them, under ``claims/``."""
+    config, emit = context.config, context.emit
     if not config.claims:
         return with_claims(relevant, []), None
     emit("claims_started")
     # No cancel here: a cancelled claims call leaves no claims, a cancelled linking call
     # its claim no quotes, and the run finishes.
     with _recorded_stage(
-        task_logger,
+        context.task_logger,
         "claims",
         config.model,
         transcript=True,
         emit=emit,
         cancel=None,
-        resumed=resumed,
+        failed=context.failed,
+        resumed=context.resumed,
     ) as record:
         claims = find_claims(
-            question=task,
+            question=context.task,
             answer=answer,
             relevant_trail=relevant,
             relevance=relevance,
@@ -524,11 +552,11 @@ def _claims_stage(
             evidence_level=config.evidence_level,
             prompts=config.prompts,
             model=config.model,
-            max_attempts=max_attempts,
-            splits=splits,
-            workers=workers,
+            max_attempts=context.caps["reasoning_max_attempts"],
+            splits=context.splits,
+            workers=context.caps["doc_workers"],
             run=record.run,
-            **llm_kwargs,
+            **context.llm_kwargs,
         )
         answered = with_claims(relevant, claims)
         record.result = {"claims": claims, "evidence_trail": answered["evidence_trail"]}
@@ -639,7 +667,7 @@ def run_pipeline(
     - ``run_finished``: ``run_dir`` as in ``run_started``, then the run's ``tokens``
       and ``usd``, as a stage's ``totals`` gives them (``None`` without a run folder).
     - ``run_failed``, when a stage raises, before the exception propagates: ``stage``
-      (``relevance``, ``schema``, ``parsing`` or ``reasoning``) and ``error``, the
+      (``relevance``, ``schema``, ``parsing``, ``reasoning`` or ``claims``) and ``error``, the
       error on one line, keys masked (:func:`r3trace.masking.one_line`): its class and
       its message, or each of a ``ValidationError``'s errors as ``loc: msg``.
 
@@ -906,93 +934,49 @@ def _build_and_answer(
                 pruned=relevance.pruned,
                 **llm_kwargs,
             )
+            parsed = extraction.parse.model_dump(mode="json", by_alias=False)
             record.result = {
-                "parsed": extraction.parse,
+                "parsed": parsed,
                 "source_docs": extraction.source_docs,
                 "source_ids": _sources_as_ids(extraction.source_docs, document_ids),
                 "provenance": extraction.provenance,
                 "skipped": extraction.skipped,
             }
         stage_runs.append(record.run)
-    parsed = extraction.parse
+    else:
+        parsed = extraction.parse.model_dump(mode="json", by_alias=False)
 
     # --- Stage 3: reasoning over the parse + the relevant context. ---
     _log.info("stage 3/3 · reasoning")
-    emit("reasoning_started", question=task, model=model)
-    with _recorded_stage(
-        task_logger,
-        "reasoning",
-        model,
-        transcript=True,
-        emit=emit,
-        cancel=cancel,
-        resumed=resumed,
-    ) as record:
-        result = reasoning.reason(
-            task=task,
-            schema_code=proposal.schema_code,
-            parsed=parsed,
-            source_docs=extraction.source_docs,
-            relevance_snippets=relevance_snippets,
-            model=model,
-            prompts=config.prompts,
-            path=config.reasoning,
-            document_ids=document_ids,
-            max_attempts=caps["reasoning_max_attempts"],
-            max_turns=caps["reasoning_max_turns"],
-            timeout_s=reasoning_timeout_s,
-            run=record.run,
-            splits=splits,
-            **llm_kwargs,
-        )
-        _log.info(
-            "reasoning done on the %s path (%s, %d turn(s)): %s",
-            result.path,
-            result.terminated_by,
-            len(result.turns),
-            _preview(result.answer),
-        )
-        relevant = build_provenance(
-            result.citations,
-            relevance=relevance,
-            parsing_provenance=extraction.provenance,
-            names=names,
-        )
-        record.result = _reasoning_record(result, relevant)
-    stage_runs.append(record.run)
-    emit("reasoning_finished", **_reasoning_outcome(result, relevant))
-    answered, claims_run = _claims_stage(
-        result.answer,
-        relevant,
+    skipped = _skips(relevance, extraction.skipped, names)
+    context = _Answering(
         task=task,
-        relevance=relevance,
-        document_ids=document_ids,
         config=config,
-        max_attempts=caps["reasoning_max_attempts"],
-        workers=caps["doc_workers"],
-        splits=splits,
+        caps=caps,
         llm_kwargs=llm_kwargs,
         task_logger=task_logger,
         emit=emit,
+        splits=splits,
+        cancel=cancel,
+        failed="run_failed",
         resumed=resumed,
     )
-    stage_runs.append(claims_run)
-    skipped = _skips(relevance, extraction.skipped, names)
-    if task_logger is not None:
-        task_logger.write_json(SKIPPED, [asdict(skip) for skip in skipped])
-    emit("run_finished", run_dir=run_dir, **_spent(stage_runs, saved.totals))
-    return _answer(
-        result,
-        provenance=answered,
+    answer, reasoning_run, claims_run = _answer_stages(
+        context,
+        names=names,
         relevance=relevance,
         schema_code=proposal.schema_code,
         parsed=parsed,
         source_docs=extraction.source_docs,
         parsing_provenance=extraction.provenance,
-        names=names,
-        run_dir=run_dir,
         skipped=skipped,
+        timeout_s=reasoning_timeout_s,
     )
+    if task_logger is not None:
+        task_logger.write_json(SKIPPED, [asdict(skip) for skip in skipped])
+    spent = _spent([*stage_runs, reasoning_run, claims_run], saved.totals)
+    emit("run_finished", run_dir=run_dir, **spent)
+    return answer
 
 
 class Resumable(NamedTuple):
@@ -1113,6 +1097,10 @@ def resume_pipeline(
         _refuse_finished(run_dir, config)
         document_ids = list(resumable.names)
         with _readable(run_dir):
+            # Another attempt may have split a document since read_resume.
+            recorded = run_dir / "splits.json"
+            if recorded.is_file():
+                splits = Splits.restored(resumable.texts, _read_json(recorded))
             saved = _read_saved(
                 run_dir, document_ids, resumable.texts, config.summary_rounds, splits
             )
@@ -1310,7 +1298,7 @@ def _read_saved(
         skipped += unfit + len(reported)
     else:
         code = schema_result["schema_code"]
-        parse_cls = check_schema(code)
+        parse_cls = check_schema(code, for_merge=parsing_result is None)
         saved.proposal = ProposalResult(schema_code=code, parse_cls=parse_cls)
         replayed += _last_reporting(events, "schema_finished", schema_code=code)
         if parsing_result is None:
@@ -1318,11 +1306,16 @@ def _read_saved(
             replayed += fitting
             skipped += unfit + len(reported) - len(saved.parses)
         else:
-            saved.extraction = _extraction(parsing_result, parse_cls)
+            extraction = _extraction(parsing_result, parse_cls)
+            saved.extraction = extraction
+            by_doc = _parses_by_document(parsing_result, parse_cls, len(document_ids))
             replayed += [
                 at
                 for doc, (at, event) in reported.items()
-                if (event.parse, event.provenance) == _parse_of(parsing_result, doc)
+                if event.parse == by_doc[doc]
+                and event.provenance == extraction.provenance[doc]
+                and event.skipped_parts() == extraction.skipped[doc]
+                and event.n_records == sum(map(len, by_doc[doc].values()))
             ]
     if unreadable or skipped:
         _log.warning(
@@ -1417,9 +1410,13 @@ class _SkippedPart(BaseModel):
 
 
 class _ParseEvent(_DocumentEvent):
+    n_records: StrictInt
     parse: dict[str, Any]
     provenance: list[str]
     skipped: list[_SkippedPart] = []
+
+    def skipped_parts(self) -> list[SkippedPart]:
+        return [SkippedPart(part=s.part, reason=s.reason) for s in self.skipped]
 
 
 _Event = TypeVar("_Event", bound=_DocumentEvent)
@@ -1590,6 +1587,23 @@ def _last_reporting(
     return reported[-1:]
 
 
+def _saved_parse(parse_cls: type[BaseModel], data: Mapping[str, Any]) -> BaseModel:
+    """Prefer the field names we write, even when an alias names another field.
+
+    A legacy parse serialized by alias may fail that check or silently fill in
+    defaults. Accept aliases only if reading by name did not round-trip the data.
+    """
+    raw = json.dumps(data)
+    try:
+        parsed = parse_cls.model_validate_json(raw, by_name=True, by_alias=False)
+    except ValidationError:
+        pass
+    else:
+        if parsed.model_dump(mode="json", by_alias=False) == data:
+            return parsed
+    return parse_cls.model_validate_json(raw, by_name=True)
+
+
 def _fitting_parses(
     reported: Mapping[int, tuple[int, _ParseEvent]], parse_cls: type[BaseModel]
 ) -> tuple[dict[int, Parsed], list[int]]:
@@ -1600,11 +1614,14 @@ def _fitting_parses(
     positions: list[int] = []
     for doc, (at, event) in reported.items():
         try:
-            parse = parse_cls.model_validate_json(json.dumps(event.parse))
+            parse = _saved_parse(parse_cls, event.parse)
         except ValidationError:
             continue
-        skipped = [SkippedPart(part=s.part, reason=s.reason) for s in event.skipped]
-        parses[doc] = Parsed(parse, event.provenance, skipped)
+        if event.n_records != sum(
+            len(getattr(parse, f)) for f in parse_cls.model_fields
+        ):
+            continue
+        parses[doc] = Parsed(parse, event.provenance, event.skipped_parts())
         positions.append(at)
     return parses, positions
 
@@ -1614,7 +1631,7 @@ def _extraction(result: Mapping[str, Any], parse_cls: type[BaseModel]) -> ParseR
     JSON into ``parse_cls``, and no part skipped when it lists none, as one written
     before r3trace skipped."""
     return ParseResult(
-        parse=parse_cls.model_validate_json(json.dumps(result["parsed"])),
+        parse=_saved_parse(parse_cls, result["parsed"]),
         source_docs=result["source_docs"],
         provenance=result["provenance"],
         skipped=_parts_skipped(result),
@@ -1628,17 +1645,24 @@ def _parts_skipped(result: Mapping[str, Any]) -> list[list[SkippedPart]]:
     return result.get("skipped", [[] for _ in result["provenance"]])
 
 
-def _parse_of(result: Mapping[str, Any], doc: int) -> tuple[dict[str, Any], list[str]]:
-    """Document ``doc``'s parse and the ids it used, as the parsing stage's
-    ``result.json``, ``result``, holds them among every document's."""
+def _parses_by_document(
+    result: Mapping[str, Any], parse_cls: type[BaseModel], n_docs: int
+) -> list[dict[str, list[Any]]]:
+    """Regroup the merged records once, including each document's empty lists."""
     parsed, sources = result["parsed"], result["source_docs"]
-    records = {
-        name: [
-            r for r, at in zip(parsed[name], sources[name], strict=True) if at == doc
-        ]
-        for name in sources
-    }
-    return records, result["provenance"][doc]
+    by_doc: list[dict[str, list[Any]]] = [{} for _ in range(n_docs)]
+    for name, indices in sources.items():
+        # Older runs could serialize the parse and events by alias. The source
+        # indices have always used field names.
+        if name not in parsed:
+            name = parse_cls.model_fields[name].serialization_alias or name
+        for records in by_doc:
+            records[name] = []
+        for row, doc in zip(parsed[name], indices, strict=True):
+            if not 0 <= doc < n_docs:
+                raise ValueError(f"Invalid source document index {doc} for {name}.")
+            by_doc[doc][name].append(row)
+    return by_doc
 
 
 def read_representation(run_dir: Path) -> Representation:
@@ -1756,7 +1780,11 @@ def _run_of(folder: Path) -> Path:
     if ask_of is None:
         return folder
     run_dir = folder.parent.parent
-    if run_dir.name != ask_of or not (run_dir / "manifest.json").is_file():
+    if (
+        folder.parent.name != ASKS_FOLDER
+        or run_dir.name != ask_of
+        or not (run_dir / "manifest.json").is_file()
+    ):
         raise FileNotFoundError(
             f"{folder} is an ask's folder, but not in the {ASKS_FOLDER}/ of {ask_of}, "
             "the run folder it asked over."
@@ -1869,17 +1897,6 @@ def ask_config(
     )
 
 
-class _Ask(NamedTuple):
-    """An ask under way: its settings, what each request is sent with, its folder, its
-    events, and the model's window."""
-
-    caps: dict[str, int]
-    llm_kwargs: dict[str, Any]
-    task_logger: TaskLogger
-    emit: Emit
-    splits: Splits
-
-
 def _start_ask(
     built: Representation,
     config: RunConfig,
@@ -1891,7 +1908,7 @@ def _start_ask(
     completion: Callable[..., Any] | None,
     on_event: Callable[[dict[str, Any]], None] | None,
     cancel: threading.Event | None,
-) -> _Ask:
+) -> _Answering:
     """An ask of ``task`` over ``built`` under ``config``, begun: its manifest written
     in its folder, a new one in the run's ``asks/`` unless ``task_logger`` gives it,
     and ``ask_started`` emitted."""
@@ -1920,7 +1937,17 @@ def _start_ask(
     splits = Splits(
         [], model=config.model, margin_percent=caps["window_margin_percent"]
     )
-    return _Ask(caps, llm_kwargs, task_logger, emit, splits)
+    return _Answering(
+        task=task,
+        config=config,
+        caps=caps,
+        llm_kwargs=llm_kwargs,
+        task_logger=task_logger,
+        emit=emit,
+        splits=splits,
+        cancel=cancel,
+        failed="ask_failed",
+    )
 
 
 def ask_pipeline(
@@ -1955,7 +1982,7 @@ def ask_pipeline(
         on_event=on_event,
         cancel=cancel,
     )
-    return _answer_ask(built, config, asking, task=task, cancel=cancel)
+    return _answer_ask(built, asking)
 
 
 def ask_if_answerable(
@@ -2005,7 +2032,7 @@ def ask_if_answerable(
         transcript=False,
         emit=asking.emit,
         cancel=cancel,
-        failed="ask_failed",
+        failed=asking.failed,
     ) as record:
         judged = is_answerable(
             task,
@@ -2025,86 +2052,33 @@ def ask_if_answerable(
         record.result = judged._asdict()
     asking.emit("answerable_finished", **judged._asdict())
     if judged.answerable:
-        return _answer_ask(
-            built, config, asking, task=task, cancel=cancel, checked=record.run
-        )
-    asking.emit(
-        "ask_finished", ask_dir=str(asking.task_logger.dir), **_spent([record.run])
-    )
+        return _answer_ask(built, asking, checked=record.run)
+    asking.emit("ask_finished", ask_dir=str(asking.run_dir), **_spent([record.run]))
     return None
 
 
 def _answer_ask(
     built: Representation,
-    config: RunConfig,
-    asking: _Ask,
+    asking: _Answering,
     *,
-    task: str,
-    cancel: threading.Event | None,
     checked: StageRun | None = None,
 ) -> Answer:
     """The answer to the ask ``asking`` began: its reasoning, then its claims, as
     :func:`ask_pipeline` says, totalled with its check, ``checked``, if any."""
-    caps, llm_kwargs, task_logger, emit, splits = asking
-    emit("reasoning_started", question=task, model=config.model)
-    document_ids = list(built.names)
-    with _recorded_stage(
-        task_logger,
-        "reasoning",
-        config.model,
-        transcript=True,
-        emit=emit,
-        cancel=cancel,
-        failed="ask_failed",
-    ) as record:
-        result = reasoning.reason(
-            task=task,
-            schema_code=built.schema_code,
-            parsed=built.parsed,
-            source_docs=built.source_docs,
-            relevance_snippets=built.relevance.snippets,
-            model=config.model,
-            prompts=config.prompts,
-            path=config.reasoning,
-            document_ids=document_ids,
-            max_attempts=caps["reasoning_max_attempts"],
-            max_turns=caps["reasoning_max_turns"],
-            run=record.run,
-            splits=splits,
-            built_for=None if task.strip() == built.task.strip() else built.task,
-            **llm_kwargs,
-        )
-        relevant = _relevant_trail_over(built, result.citations)
-        record.result = _reasoning_record(result, relevant)
-    emit("reasoning_finished", **_reasoning_outcome(result, relevant))
-    answered, claims_run = _claims_stage(
-        result.answer,
-        relevant,
-        task=task,
-        relevance=built.relevance,
-        document_ids=document_ids,
-        config=config,
-        max_attempts=caps["reasoning_max_attempts"],
-        workers=caps["doc_workers"],
-        splits=splits,
-        llm_kwargs=llm_kwargs,
-        task_logger=task_logger,
-        emit=emit,
-    )
-    spent = _spent([checked, record.run, claims_run])
-    emit("ask_finished", ask_dir=str(task_logger.dir), **spent)
-    return _answer(
-        result,
-        provenance=answered,
+    answer, reasoning_run, claims_run = _answer_stages(
+        asking,
+        names=built.names,
         relevance=built.relevance,
         schema_code=built.schema_code,
         parsed=built.parsed,
         source_docs=built.source_docs,
         parsing_provenance=built.parsing_provenance,
-        names=built.names,
-        run_dir=task_logger.dir,
         skipped=built.skipped,
+        built_for=None if asking.task.strip() == built.task.strip() else built.task,
     )
+    spent = _spent([checked, reasoning_run, claims_run])
+    asking.emit("ask_finished", ask_dir=str(asking.run_dir), **spent)
+    return answer
 
 
 def _llm_kwargs(
@@ -2119,6 +2093,8 @@ def _llm_kwargs(
     transport and ``cancel``. Each credential among them, a Router's included, is
     registered for masking (:func:`r3trace.runtime.llm.register_credentials`), so call
     this before writing ``manifest.json``."""
+    # The manifest keeps the original params even when transport overrides them.
+    register_credentials(params, completion)
     llm_kwargs: dict[str, Any] = {**params}
     if api_base:
         llm_kwargs["api_base"] = api_base
@@ -2130,7 +2106,7 @@ def _llm_kwargs(
         llm_kwargs["completion"] = completion
     if cancel is not None:
         llm_kwargs["cancel"] = cancel
-    register_credentials(llm_kwargs, completion)
+    register_credentials(llm_kwargs)
     return llm_kwargs
 
 
@@ -2222,41 +2198,91 @@ def _reasoning_record(
     }
 
 
-def _answer(
-    result: reasoning.ReasoningResult,
+def _answer_stages(
+    context: _Answering,
     *,
-    provenance: AnswerProvenance,
+    names: dict[str, str],
     relevance: RelevantContext,
     schema_code: str,
-    parsed: BaseModel | dict[str, Any],
+    parsed: dict[str, Any],
     source_docs: dict[str, list[int]],
     parsing_provenance: list[list[str]],
-    names: dict[str, str],
-    run_dir: Path | None,
     skipped: list[Skip],
-) -> Answer:
-    """The :class:`Answer` that reasoning's ``result`` makes, with its
-    ``provenance``, over what it reasoned over, ``names`` giving each document's name
-    by its id, in document order, and what the run ``skipped``."""
-    return Answer(
+    timeout_s: float | None = DEFAULT_EXEC_TIMEOUT_S,
+    built_for: str | None = None,
+) -> tuple[Answer, StageRun | None, StageRun | None]:
+    """Reason over the two views, trace the citations and link claims. Return both
+    stages with the answer so each caller can total its own earlier work."""
+    config, emit = context.config, context.emit
+    document_ids = list(names)
+    emit("reasoning_started", question=context.task, model=config.model)
+    with _recorded_stage(
+        context.task_logger,
+        "reasoning",
+        config.model,
+        transcript=True,
+        emit=emit,
+        cancel=context.cancel,
+        failed=context.failed,
+        resumed=context.resumed,
+    ) as record:
+        result = reasoning.reason(
+            task=context.task,
+            schema_code=schema_code,
+            parsed=parsed,
+            source_docs=source_docs,
+            relevance_snippets=relevance.snippets,
+            model=config.model,
+            prompts=config.prompts,
+            path=config.reasoning,
+            document_ids=document_ids,
+            max_attempts=context.caps["reasoning_max_attempts"],
+            max_turns=context.caps["reasoning_max_turns"],
+            timeout_s=timeout_s,
+            run=record.run,
+            splits=context.splits,
+            built_for=built_for,
+            **context.llm_kwargs,
+        )
+        _log.info(
+            "reasoning done on the %s path (%s, %d turn(s)): %s",
+            result.path,
+            result.terminated_by,
+            len(result.turns),
+            _preview(result.answer),
+        )
+        relevant = build_provenance(
+            result.citations,
+            relevance=relevance,
+            parsing_provenance=parsing_provenance,
+            names=names,
+        )
+        record.result = _reasoning_record(result, relevant)
+    emit("reasoning_finished", **_reasoning_outcome(result, relevant))
+    provenance, claims_run = _claims_stage(
+        context,
+        result.answer,
+        relevant,
+        relevance=relevance,
+        document_ids=document_ids,
+    )
+    answer = Answer(
         answer=result.answer,
         relevant_context=[join_parts(s) for s in relevance.snippets],
-        # the parse reasoning saw, as plain data
         structured_context=reasoning.tag_source_documents(
-            parsed.model_dump(mode="json") if isinstance(parsed, BaseModel) else parsed,
-            source_docs,
-            list(names),
+            parsed, source_docs, document_ids
         ),
         schema_code=schema_code,
         source_docs=source_docs,
-        run_dir=run_dir,
-        document_ids=list(names),
+        run_dir=context.run_dir,
+        document_ids=document_ids,
         document_names=list(names.values()),
         provenance=provenance,
         relevance_provenance=relevance.provenance,
         parsing_provenance=parsing_provenance,
         skipped=skipped,
     )
+    return answer, record.run, claims_run
 
 
 def _skips(

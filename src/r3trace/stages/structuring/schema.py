@@ -18,11 +18,10 @@ from typing import Any, cast
 
 from pydantic import BaseModel
 
-from r3trace import settings
 from r3trace.logging_setup import get_logger
 from r3trace.prompts import load_prompt
 from r3trace.runs import StageRun
-from r3trace.runtime.llm import litellm_chat_completion
+from r3trace.runtime.llm import litellm_chat_completion, resolve_call_limit
 from r3trace.stages.relevance import Snippet, render_relevance
 from r3trace.stages.structuring.parsing import SchemaError, check_schema
 
@@ -181,14 +180,9 @@ def propose_schema(
             message references the last attempt's error.
         ValueError: if ``max_attempts`` is not positive.
     """
-    if max_attempts is None:
-        max_attempts = settings.SCHEMA_MAX_ATTEMPTS
-    if max_attempts < 1:
-        raise ValueError(
-            f"max_attempts must be >= 1, got {max_attempts}. "
-            f"Override via settings.SCHEMA_MAX_ATTEMPTS (current default: "
-            f"{settings.SCHEMA_MAX_ATTEMPTS})."
-        )
+    max_attempts = resolve_call_limit(
+        "schema_max_attempts", max_attempts, "max_attempts"
+    )
 
     system_prompt = load_prompt(
         "structuring/schema",

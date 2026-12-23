@@ -1,3 +1,4 @@
+import threading
 import time
 
 import pytest
@@ -64,3 +65,24 @@ def test_the_lowest_indexed_failure_is_the_one_raised():
 
     with pytest.raises(RuntimeError, match="item 1"):
         parallel_map(fails, list(range(5)), max_workers=5)
+
+
+def test_a_failure_stops_the_queue_while_an_earlier_result_is_pending():
+    started = []
+    both_running = threading.Barrier(2, timeout=5)
+    unexpected_work = threading.Event()
+
+    def work(i, x):
+        started.append(i)
+        if i < 2:
+            both_running.wait()
+        if i == 0:
+            unexpected_work.wait(0.2)
+        elif i == 1:
+            raise RuntimeError("second")
+        else:
+            unexpected_work.set()
+
+    with pytest.raises(RuntimeError, match="second"):
+        parallel_map(work, range(10), max_workers=2)
+    assert sorted(started) == [0, 1]

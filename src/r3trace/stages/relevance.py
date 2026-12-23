@@ -78,14 +78,13 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from r3trace import settings
 from r3trace.config import EvidenceLevel, PromptStage
 from r3trace.logging_setup import get_logger
 from r3trace.parallel import parallel_map
 from r3trace.prompts import load_prompt
 from r3trace.quotes import Quote, locate_quotes
 from r3trace.runs import Emit, StageRun, no_events
-from r3trace.runtime.llm import UnusableReply, error_line
+from r3trace.runtime.llm import UnusableReply, error_line, resolve_call_limit
 from r3trace.settings import active_doc_workers
 from r3trace.splitting import Splits, call_kind
 from r3trace.stages.citing import (
@@ -436,23 +435,6 @@ def _report_snippets(
         )
 
 
-def _attempts(max_attempts: int | None) -> int:
-    """``max_attempts``, or ``settings.RELEVANCE_MAX_ATTEMPTS`` for ``None``.
-
-    Raises:
-        ValueError: if it is not positive.
-    """
-    if max_attempts is None:
-        max_attempts = settings.RELEVANCE_MAX_ATTEMPTS
-    if max_attempts < 1:
-        raise ValueError(
-            f"max_attempts must be >= 1, got {max_attempts}. "
-            f"Override via settings.RELEVANCE_MAX_ATTEMPTS (current default: "
-            f"{settings.RELEVANCE_MAX_ATTEMPTS})."
-        )
-    return max_attempts
-
-
 def relevance_snippet(
     *,
     task: str,
@@ -490,7 +472,9 @@ def relevance_snippet(
             (:func:`~r3trace.runtime.llm.send_until_valid`), which
             :func:`surface_relevance` skips instead.
     """
-    attempts = _attempts(max_attempts)
+    attempts = resolve_call_limit(
+        "relevance_max_attempts", max_attempts, "max_attempts"
+    )
     shown = {id_: s.strip() for id_, s in other_snippets.items() if s.strip()}
     summary, quotes, provenance = _read(
         _request(task, shown, prompts, evidence_level),
@@ -573,7 +557,9 @@ def surface_relevance(
             f"{len(set(document_ids))} distinct of {len(document_ids)} for "
             f"{len(documents)} document(s)."
         )
-    attempts = _attempts(max_attempts)
+    attempts = resolve_call_limit(
+        "relevance_max_attempts", max_attempts, "max_attempts"
+    )
     # rounds < 1 = "no relevance summaries at all" (a deliberate rounds=0 re-run); an
     # empty document corpus is likewise empty. Both short-circuit BEFORE round 1 runs
     # (the loop's first run_round below) — a `return`, not a fall-through.
