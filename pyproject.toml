@@ -88,7 +88,7 @@ mac-app = ["toga-cocoa>=0.5.7,<0.6; sys_platform == 'darwin'"]
 windows-app = ["toga-winforms>=0.5.7,<0.6; sys_platform == 'win32'"]
 # [build-system]'s backend, locked so that the desktop apps' builds of this project use
 # uv.lock's version and files. If the two ranges part, those builds fail in pip.
-build-backend = ["uv_build>=0.9.17,<0.10.0"]
+build-backend = ["uv_build>=0.13.0,<0.15.0"]
 
 [project.scripts]
 r3trace = "r3trace.cli:main"
@@ -185,5 +185,5 @@ markers = [
 omit = ["*/r3trace/runtime/python_executor.py"]
 
 [build-system]
-requires = ["uv_build>=0.9.17,<0.10.0"]
+requires = ["uv_build>=0.13.0,<0.15.0"]
 build-backend = "uv_build"
