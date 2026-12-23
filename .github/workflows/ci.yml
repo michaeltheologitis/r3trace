@@ -59,7 +59,7 @@ jobs:
       - run: uv sync --locked
       - name: Install Playwright and Chromium
         run: |
-          npm install --prefix "$RUNNER_TEMP/playwright" --no-save --no-audit --no-fund playwright@1.52.0
+          npm install --prefix "$RUNNER_TEMP/playwright" --no-save --no-audit --no-fund playwright@1.66.1
           "$RUNNER_TEMP/playwright/node_modules/.bin/playwright" install --with-deps chromium
       - name: Check the app in Chromium
         env:
