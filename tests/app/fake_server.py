@@ -8,7 +8,8 @@ are), quoting that line, and each parse its first line as a memo's title, its ot
 lines nested under it, or nothing for a document holding ``UNPARSED``; each round
 after the first cites the first summary it is shown, each parse its own document's
 note, and the answer, two sentences, the first two documents' summaries and parses.
-An ask's check finds its run can answer it, unless its question holds ``UNANSWERABLE``.
+An ask's check finds its run can answer it, unless its question holds ``UNANSWERABLE``
+or ``CHECK_MISFITS``, for which the check's reply never fits its schema.
 Of the answer's claims, its first sentence rests on the first two pieces of evidence the
 claims call is shown, or at the sentence level its linking call, and its second on none.
 A document holding ``FADES`` gets no summary from its ``FADES_FROM_READ``-th read on,
@@ -78,6 +79,7 @@ BROKEN_STAGES = {
     CLAIMS_BREAK: "claims",
 }
 UNANSWERABLE = "(the run can't answer this)"
+CHECK_MISFITS = "(the check never fits)"
 RELEASE = "release"
 RELEASE_POLL_SECONDS = 0.05
 EMPTY_REPLY = "{}"
@@ -148,6 +150,8 @@ def content(request: dict[str, Any], stage: str) -> str:
         raise unscripted(request)
     schema = request["response_format"]["json_schema"]["schema"]
     if stage == "answerable":
+        if CHECK_MISFITS in user:
+            return EMPTY_REPLY
         return json.dumps({"answerable": UNANSWERABLE not in user})
     if stage == "claims":
         supported = shown_evidence(request)[:CITED_PER_VIEW]

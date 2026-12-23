@@ -1,3 +1,4 @@
+import json
 from collections.abc import Callable
 
 import pytest
@@ -11,6 +12,7 @@ from tests.app.build_sample import (
     ask_entry,
     build_sample,
     built_blocks,
+    js_block,
     load,
 )
 from tests.fakes import (
@@ -45,6 +47,16 @@ def todays_run(
 def test_app_js_holds_the_block_its_run_folder_builds(name: str) -> None:
     app = APP_JS.read_text(encoding="utf-8")
     assert app_block(app, name) == built_blocks()[name]
+
+
+@pytest.mark.parametrize("value", [{"mémos": [{"text": "a\nb"}]}, [[1, 2]], []])
+def test_short_nested_values_stay_inline_inside_a_readable_block(value):
+    block = js_block("SAMPLE", value)
+    assert app_block(block, "SAMPLE") == block
+    assert len(block.splitlines()) == (3 if value else 2)
+    assert (
+        json.loads(block.removeprefix("  const SAMPLE = ").removesuffix(";\n")) == value
+    )
 
 
 def test_a_run_and_ask_this_r3trace_saves_build_with_their_saved_provenance(

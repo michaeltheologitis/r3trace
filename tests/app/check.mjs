@@ -6170,6 +6170,44 @@ function tabEnded(i) {
 }
 
 async function tabs() {
+  const before = serving((script) => script.replace('  init();', `
+    window.retained = () => ({
+      parents: state.tabs.filter((tab) => tab.openedFrom).length,
+      closedClaims: Object.values(litClaims).filter((ref) => ref && !state.tabs.includes(ref.tab)).length,
+      parts: trailParts.size,
+      detached: [...trailParts.keys()].filter((el) => !el.isConnected).length,
+    });
+    init();`));
+  await withPage('tabs', { before }, async (page) => {
+    const retained = () => page.evaluate(() => window.retained());
+    await inspect(page, 'doc-0');
+    const doc = await retained();
+    await page.evaluate(() => document.querySelector('.node[data-id="r1-0"]').click());
+    const summary = await retained();
+    await page.keyboard.press('Escape');
+    const closed = await retained();
+    await page.click('#tab-files');
+    await page.click('#file-list .file >> nth=0');
+    const file = await retained();
+    await page.click('#file-back');
+    const back = await retained();
+    const cleaned = doc.parts > 0 && summary.parts > 0 && !summary.detached && !closed.parts && file.parts > 0 && !back.parts;
+    check('tabs', 'replacing or closing an inspector or file view releases its trail callbacks immediately', cleaned, JSON.stringify({ doc, summary, closed, file, back }));
+
+    await page.click('#tab-chat');
+    await askOverRun(page, OFF_RUN_QUESTION);
+    await waitLit(page);
+    const linked = await retained();
+    await showRunTab(page, 0);
+    await openClaimByKey(page);
+    const evidence = await page.evaluate(claimNote);
+    await page.locator('.tab-close').first().click();
+    const released = await becomes(page, () => !document.getElementById('claim-note').childElementCount);
+    const remaining = await retained();
+    const cleared = evidence && released && !remaining.closedClaims && !remaining.parents && !remaining.parts;
+    check('tabs', 'closing the asking tab releases its evidence buttons and the reference from the tab it opened', linked.parents === 1 && cleared, JSON.stringify({ linked, remaining }));
+  });
+
   const asks = recordedAsks();
   await withPage('tabs', {}, async (page) => {
     const one = await page.evaluate(tabRow);
@@ -6691,12 +6729,13 @@ async function tabFiles() {
 
 // Drops `items` on the element with id `on`, and returns what the overlay said while they were over it and whether
 // it covered that element. An item is [name, text or { bytes } or { fails: true }] for a file, or [name, items] for
-// a folder. A script's DataTransfer has no file system behind it, so webkitGetAsEntry is stubbed with entries that
+// a folder, with an optional third value saying how many entries it gives before a read error.
+// A script's DataTransfer has no file system behind it, so webkitGetAsEntry is stubbed with entries that
 // read as a dropped folder's do, its reader handing them out in batches until one is empty, as Chromium's does.
 function dropItems({ on, items }) {
   const BATCH = 2;
   const file = (name, content) => new File([typeof content === 'string' ? content : new Uint8Array(content.bytes)], name);
-  const entry = (path, [name, content]) => {
+  const entry = (path, [name, content, failAfter]) => {
     const fullPath = `${path}/${name}`;
     if (!Array.isArray(content)) {
       const read = (done, fail) => (content.fails ? fail(new DOMException('gone', 'NotFoundError')) : done(file(name, content)));
@@ -6705,7 +6744,8 @@ function dropItems({ on, items }) {
     const children = content.map((child) => entry(fullPath, child));
     const createReader = () => {
       let next = 0;
-      const readEntries = (done) => {
+      const readEntries = (done, fail) => {
+        if (next === failAfter) return fail(new DOMException('gone', 'NotFoundError'));
         const batch = children.slice(next, next + BATCH);
         next += BATCH;
         done(batch);
@@ -6780,6 +6820,15 @@ const LOOSE_FILE = ['loose.py', "print('dropped on its own')\n"];
 const filesSaid = (page) => page.textContent('#files-said');
 
 async function dropArea() {
+  await withPage('drop', { sample: false }, async (page) => {
+    await openEmptyTab(page);
+    const items = [['missing', [], 0], ['folder', [['child', [['lost', [], 0]]], ['ok.txt', 'Read before the error.']], 2]];
+    await page.evaluate(dropItems, { on: 'panel', items });
+    await removeButton(page, 'ok.txt').waitFor();
+    const error = await filesError(page);
+    check('drop', 'unreadable folders are named even after a successful batch, and readable files are kept', error === `Not added: missing, child/lost, folder. ${BROWSER_COULD_NOT_READ}`, error);
+  });
+
   await withPage('drop', { sample: false }, async (page) => {
     await openEmptyTab(page);
     const over = await page.evaluate(dropItems, { on: 'panel', items: [['panel_memo.txt', 'A memo dropped on the panel.\n']] });
@@ -7219,6 +7268,79 @@ function menuGroups() {
   return Object.fromEntries([...groups].map((g) => [g.label, [...g.children].map((o) => o.textContent)]));
 }
 
+// A restart keeps the provider key and the page's model choice, but forgets servers.
+async function liveRememberedServer(url) {
+  await withPage('live', { url, sample: false }, async (page) => {
+    const id = JSON.stringify([DEFAULT_MODEL, SECOND_ENDPOINT]);
+    await page.evaluate(([key, saved, model, endpoint, id]) => {
+      localStorage.setItem(key, id);
+      localStorage.setItem(saved, JSON.stringify([{ model, endpoint }]));
+    }, [MODEL_KEY, SAVED_MODELS_KEY, DEFAULT_MODEL, SECOND_ENDPOINT, id]);
+    await page.reload();
+    const keyed = await becomes(page, () => document.getElementById('state-openai').textContent === 'from OPENAI_API_KEY');
+    await addMemos(page);
+    const sent = [];
+    page.on('request', (request) => {
+      if (request.method() !== 'POST' || !new URL(request.url()).pathname.startsWith('/api/runs')) return;
+      const { model, endpoint } = request.postDataJSON();
+      sent.push([model, endpoint]);
+    });
+    const picker = await page.evaluate(pickerState);
+    const label = await page.textContent('#model-pick option:checked');
+    await send(page, NEW_QUESTION);
+    await page.click('#run-btn');
+    const status = await page.textContent('#run-status');
+    const kept = await page.evaluate((key) => localStorage.getItem(key), MODEL_KEY);
+    const refused = sent.length === 0 && (await page.inputValue('#question')) === NEW_QUESTION && (await count(page, '.turn')) === 0;
+    const named = picker.value === id && kept === id && label.includes('unavailable') && label.includes(SECOND_ENDPOINT);
+    check('live', 'after a restart the missing server is named and neither Enter nor ask sends its documents to the keyed OpenAI model of the same name',
+      keyed && picker.models.includes(DEFAULT_MODEL) && named && refused && status.includes('settings or pick another model'), JSON.stringify({ picker, label, status, sent }));
+
+    await page.selectOption('#model-pick', DEFAULT_MODEL);
+    const available = await page.textContent('#run-status');
+    await page.selectOption('#model-pick', id);
+    check('live', 'explicitly picking a hosted model clears the missing-server warning', available === `${SAMPLE_DOCS} documents ready · ${DEFAULT_MODEL}` && await page.textContent('#run-status') === status, available);
+
+    await page.click('#settings-btn');
+    await page.fill('#endpoint-other', SECOND_ENDPOINT);
+    const added = await saveByEnter(page, '#endpoint-other');
+    await page.keyboard.press('Escape');
+    await page.click('#run-btn');
+    const done = await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
+    check('live', 'adding the missing server back sends the retained question to that endpoint', added && done && isDeepStrictEqual(sent, [[DEFAULT_MODEL, SECOND_ENDPOINT]]), JSON.stringify(sent));
+    await page.selectOption('#model-pick', DEFAULT_MODEL);
+    await askOverRun(page, 'Which memo is the registry?');
+    const asked = await becomes(page, lastTurnSays, [SCRIPTED_ANSWER], LIVE_RUN_MS);
+    check('live', 'only an explicit choice of hosted OpenAI sends the next ask there', asked && isDeepStrictEqual(sent, [[DEFAULT_MODEL, SECOND_ENDPOINT], [DEFAULT_MODEL, null]]), JSON.stringify(sent));
+  });
+}
+
+// Hold a placement across edits, including an edit back to the same name.
+async function staleModelPlacement(page) {
+  const route = '**/api/models/place?*';
+  for (const back of [false, true]) {
+    let release;
+    const held = new Promise((resolve) => (release = resolve));
+    await page.route(route, async (request) => {
+      await held;
+      await request.fulfill({ json: { server: true } });
+    }, { times: 1 });
+    const first = page.waitForRequest(route);
+    await page.fill('#model-add', OTHER_MODEL);
+    const pending = await first;
+    await page.press('#model-add', 'Enter');
+    await page.fill('#model-add', PROVIDER_MODEL);
+    if (back) await page.fill('#model-add', OTHER_MODEL);
+    release();
+    await (await pending.response()).finished();
+    await nextFrame(page);
+    const { rows, field } = await page.evaluate(savedModelRows);
+    const unchanged = !rows.length && field === (back ? OTHER_MODEL : PROVIDER_MODEL) && (await page.inputValue('#model-pick')) === DEFAULT_MODEL;
+    check('live', `a pending add leaves the picker and the edited field alone${back ? ' even after editing back to the first name' : ''}`, unchanged, JSON.stringify({ rows, field }));
+    await page.fill('#model-add', '');
+  }
+}
+
 // Adds two servers on its server, saves a model on each, runs on one and asks on the other, asks with a model on no
 // server, then removes a server.
 async function liveServers(url) {
@@ -7266,9 +7388,11 @@ async function liveServers(url) {
     check('live', "a model's place asked of r3trace app out of reach says so in the status", lost, await page.textContent('#run-status'));
     await page.fill('#model-add', onFirst);
     await page.press('#model-add', 'Enter');
+    await page.waitForFunction(() => document.querySelectorAll('#model-list li').length === 1);
     await page.fill('#model-add', onSecond);
     await page.selectOption('#model-where', SECOND_ENDPOINT);
     await page.press('#model-add', 'Enter');
+    await page.waitForFunction(() => document.querySelectorAll('#model-list li').length === 2);
     await page.keyboard.press('Escape');
     const menu = await page.evaluate(menuGroups);
     const stored = await page.evaluate((key) => JSON.parse(localStorage.getItem(key)), SAVED_MODELS_KEY);
@@ -7326,6 +7450,13 @@ async function liveServers(url) {
     await unsaved.close();
     check('live', 'a model remembered on a server and saved nowhere is picked, named with its server', named && picked === rememberedOn, picked);
   });
+
+  // This context has no saved models. The server still has its first endpoint.
+  await withPage('live', { url, sample: false }, async (page) => {
+    await page.click('#settings-btn');
+    await page.waitForSelector('#model-where');
+    await staleModelPlacement(page);
+  });
 }
 
 async function liveCutStream(url) {
@@ -7338,6 +7469,32 @@ async function liveCutStream(url) {
     const whole = done && summary === scriptedSummary(recordedSample().docs[0].text);
     const cutName = 'a stream read one byte at a time, every frame split across reads, draws the same run';
     check('live', cutName, whole, `${nodes} nodes; ${await page.textContent('#run-status')}`);
+  });
+}
+
+// Have the first stream fail just after run_started, then replay the real completed calls without their starts.
+async function liveReplayCompletions(url) {
+  await withPage('live', { url, sample: false, memos: true }, async (page) => {
+    const stream = (route, events) => route.fulfill({ contentType: 'text/event-stream', body: events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('') });
+    let replay;
+    await page.route('**/api/runs/*/events', async (route) => {
+      const response = await route.fetch();
+      const [start, ...events] = (await response.text()).trim().split('\n\n').map((frame) => JSON.parse(frame.slice('data: '.length)));
+      const starts = ['relevance_started', 'schema_started', 'parsing_started'];
+      replay = [start, { type: 'run_resumed', reused: {} }, ...events.filter((e) => !starts.includes(e.type))];
+      await stream(route, [start, { type: 'run_failed', stage: null, error: 'interrupted' }]);
+    }, { times: 1 });
+    await page.click('#run-btn');
+    await page.waitForSelector(CONTINUE_BUTTON, { timeout: LIVE_RUN_MS });
+    await page.route('**/api/runs/*/continue', (route) => route.fulfill({ status: 202, json: { run_id: 'replayed' } }));
+    await page.route('**/api/runs/replayed/events', (route) => stream(route, replay));
+    await page.click(CONTINUE_BUTTON);
+    const done = await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
+    const ended = await continuedRun(page);
+    const expected = { nodes: SAMPLE_COUNTS.nodes, once: true, unsettled: 0, repeated: [], offered: 0 };
+    const summary = done && await inspect(page, 'r1-0', '#inspector .insp-text');
+    const whole = summary === scriptedSummary(recordedSample().docs[0].text) && isDeepStrictEqual(ended, expected);
+    check('live', 'continue creates the missing relevance, schema and parse nodes on replayed completions', whole, JSON.stringify(ended));
   });
 }
 
@@ -8538,6 +8695,33 @@ async function liveAnswers(url) {
     const costed = await becomes(page, (start) => document.getElementById('inspector').textContent.includes(start), `${LIVE_ASK} · ${DEFAULT_MODEL} · `, LIVE_RUN_MS);
     const costName = "a live ask's open popup shows its tokens and cost once it finishes";
     check('live', costName, !beforeEnd.includes(' tokens') && costed, await page.textContent('#inspector .k:last-child'));
+  });
+}
+
+// A check whose reply never fits the schema cannot say what the documents cover.
+async function liveUnusableCheck(url) {
+  const before = (page) => page.addInitScript(recordEvents);
+  await withPage('live', { url, sample: false, memos: true, before }, async (page) => {
+    await page.click('#run-btn');
+    await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
+    const started = runPostedLater(page);
+    const question = 'Which memo is longest? (the check never fits)';
+    await send(page, question);
+    const sent = (await started).postDataJSON().question;
+    const done = await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
+    const checked = await page.evaluate(() => window.events.find((e) => e.type === 'answerable_finished'));
+    const note = (await page.evaluate(chatShown))[0];
+    const html = await savedHtml(page);
+    await showRunTab(page, 0);
+    const linked = await page.evaluate(lastHeadIs, 'The answerability check failed, so the question runs in a new tab.');
+    const explains = note === 'The answerability check failed. R3Trace is running the question again over all the documents.';
+    const ran = done && sent === question && checked?.unusable != null && !checked.answerable;
+    check('live', 'an unusable check reruns the question and both tabs explain the failure', ran && explains && linked, JSON.stringify({ checked, note, linked }));
+
+    await page.evaluate(dropItems, { on: 'panel', items: [[SAVED_NAME, html]] });
+    const opened = await becomes(page, () => document.querySelectorAll('.run-tab').length === 3, null, LIVE_RUN_MS);
+    const restored = (await page.evaluate(chatShown))[0];
+    check('live', 'a saved rerun keeps the failed check explanation when imported', opened && explains && restored === note, restored);
   });
 }
 
@@ -10282,26 +10466,33 @@ async function liveStopBeforeUnanswered(url, server) {
 // Stop is pressed once the ask's last event, its check finding the run can't answer, has landed and before its stream
 // closes: the stop wins, and no tab opens for the question.
 async function liveStopAfterUnanswered(url) {
-  const before = (page) => page.addInitScript(holdAskEnd);
-  await withPage('live', { url, sample: false, memos: true, before }, async (page) => {
-    const posts = postsOf(page);
-    await page.click('#run-btn');
-    await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
-    const chatBefore = await page.evaluate(chatShown);
-    await send(page, `Which memo is longest? ${UNANSWERABLE}`);
-    const held = await becomes(page, () => window.askEnded === true, null, LIVE_RUN_MS);
-    await pressStop(page);
-    await page.evaluate(() => (window.release = true));
-    const ended = await becomes(page, lastHeadIs, 'stopped', LIVE_RUN_MS);
-    const kept = {
-      runs: posts.filter((path) => path === '/api/runs').length,
-      tabs: (await page.evaluate(tabRow)).length,
-      chat: (await page.evaluate(chatShown)).slice(0, chatBefore.length),
-      status: await page.textContent('#run-status'),
+  for (const refuse of [false, true]) {
+    const before = async (page) => {
+      await page.addInitScript(holdAskEnd);
+      if (refuse) await page.route('**/api/asks/*/cancel', (route) => route.fulfill({ status: 404, json: { error: CANCEL_REFUSED } }));
     };
-    const name = "a stop pressed after the check finds the run can't answer, before the ask's stream closes, wins: the tab keeps its run, no tab opens, and no run starts";
-    check('live', name, held && ended && isDeepStrictEqual(kept, { runs: 1, tabs: 1, chat: chatBefore, status: '● ask stopped' }), JSON.stringify(kept));
-  });
+    const expectedErrors = refuse ? [NOT_FOUND_LOG] : [];
+    await withPage('live', { url, sample: false, memos: true, before, expectedErrors }, async (page) => {
+      const posts = postsOf(page);
+      await page.click('#run-btn');
+      await becomes(page, statusMatches, LIVE_DONE.source, LIVE_RUN_MS);
+      const chatBefore = await page.evaluate(chatShown);
+      await send(page, `Which memo is longest? ${UNANSWERABLE}`);
+      const held = await becomes(page, () => window.askEnded === true, null, LIVE_RUN_MS);
+      await pressStop(page);
+      const refused = !refuse || (await becomes(page, statusIs, `● couldn't stop · ${CANCEL_REFUSED}`));
+      await page.evaluate(() => (window.release = true));
+      const ended = await becomes(page, lastHeadIs, 'stopped', LIVE_RUN_MS);
+      const kept = {
+        runs: posts.filter((path) => path === '/api/runs').length,
+        tabs: (await page.evaluate(tabRow)).length,
+        chat: (await page.evaluate(chatShown)).slice(0, chatBefore.length),
+        status: await page.textContent('#run-status'),
+      };
+      const name = "a stop pressed after the check finds the run can't answer, before the ask's stream closes, wins: the tab keeps its run, no tab opens, and no run starts";
+      check('live', refuse ? `${name}, even after cancel is refused` : name, held && refused && ended && isDeepStrictEqual(kept, { runs: 1, tabs: 1, chat: chatBefore, status: '● ask stopped' }), JSON.stringify(kept));
+    });
+  }
 }
 
 // Its cancel is answered 404, so the run, held at its answer, goes on to the end.
@@ -10480,6 +10671,28 @@ const withoutClaims = (b) => ({ ...b, run: { ...b.run, answers: b.run.answers.ma
 const asVersion1 = (b) => ({ ...withoutClaims(b), version: 1 });
 // Each answer's claims made to overlap: its second starting where its first does.
 const withClaimsOverlapping = (b) => ({ ...b, run: { ...b.run, answers: b.run.answers.map((a) => ({ ...a, claims: [a.claims[0], { ...a.claims[1], start: a.claims[0].start }] })) } });
+// End a document and an answer with an astral letter, quoted and claimed up to the last code point.
+// Moving any end one point beyond it still fits the string's UTF-16 length.
+const atBoundary = (change = () => {}) => (block) => {
+  const letter = '\u{10428}';
+  const texts = JSON.parse(gunzipSync(Buffer.from(block.texts, 'base64')).toString());
+  const snippet = block.representation['relevance/result.json'].rounds[0].snippets[0];
+  const document = snippet.id.split('.')[0];
+  const index = block.representation['ids.json'][document];
+  const start = [...texts[index]].length;
+  texts[index] += letter;
+  block.texts = gzipSync(JSON.stringify(texts)).toString('base64');
+  const quote = { text: letter, start, end: start + 1 };
+  snippet.quotes.push(quote, { text: 'unlocated', start: null, end: null });
+  const answer = block.run.answers[0];
+  const at = [...answer.text].length;
+  answer.text += letter;
+  const claim = { text: letter, start: at, end: at + 1, documents: [document], quotes: [{ document, start, end: start + 1 }] };
+  answer.claims.push(claim);
+  change(quote, claim);
+  return block;
+};
+
 // Code points past any answer's end, and a document id no run here has.
 const PAST_ANSWER = 1000;
 const UNKNOWN_DOCUMENT = 'ffffff';
@@ -10565,6 +10778,30 @@ async function liveImport(url, server) {
     check('live', halvesName, isDeepStrictEqual(shown, { snippet: true, harmless: false }), JSON.stringify(shown));
   });
 
+  // Inspect the reader's parse arrays before the inspector hides empty fields.
+  const before = serving((script) => script.replace('  init();', '  window.readSaved = readSaved;\n  init();'));
+  await withPage('live', { url, sample: false, before }, async (page) => {
+    const block = savedBlockOf(html);
+    const representation = block.representation;
+    const result = representation['structuring/parsing/result.json'];
+    result.parsed = { items: ['first', 'second', 'pruned', 'third'], empty: [] };
+    result.source_docs = { items: [1, 0, 2, 1], empty: [] };
+    result.skipped = block.files.map((_, d) => d === 1 ? [{ part: 0, reason: 'skipped' }] : []);
+    const pruned = Object.keys(representation['ids.json']).find((id) => representation['ids.json'][id] === 2);
+    representation['relevance/result.json'].pruned_after = { [pruned]: ROUNDS };
+    const read = await page.evaluate(async (data) => {
+      const { run } = await window.readSaved(data);
+      return { first: run.parsed[0], second: run.parsed[1], hole: !(2 in run.parsed), empty: run.parsed[3].parse };
+    }, JSON.stringify(block));
+    const expected = {
+      first: { parse: { items: ['second'], empty: [] }, provenance: result.provenance[0], skipped: [] },
+      second: { parse: { items: ['first', 'third'], empty: [] }, provenance: result.provenance[1], skipped: result.skipped[1] },
+      hole: true,
+      empty: { items: [], empty: [] },
+    };
+    check('live', 'interleaved saved records keep their order, empty fields, provenance, skips and pruned holes', isDeepStrictEqual(read, expected), JSON.stringify(read));
+  });
+
   const bomb = gzipSync(JSON.stringify(['x'.repeat(MAX_SAVED_TEXT_BYTES + 1)])).toString('base64');
   const tampered = {
     'a version this page has no reader for': [withBlock(html, (b) => ({ ...b, version: UNREAD_VERSION })), NEWER_SAVE],
@@ -10572,6 +10809,13 @@ async function liveImport(url, server) {
     "a file named with ..": [withBlock(html, (b) => ({ ...b, files: [{ ...b.files[0], name: '../escape.txt' }, ...b.files.slice(1)] })), DAMAGED_SAVE],
     "a run file named with ..": [withBlock(html, (b) => ({ ...b, representation: { ...b.representation, '../escape.json': {} } })), DAMAGED_SAVE],
     'a run set to reason with code the model writes': [withBlock(html, withConfig({ reasoning: 'coding' })), UNREADABLE_IMPORT],
+    'a snippet quote with only its end': [withBlock(html, atBoundary((q) => { q.start = null; })), DAMAGED_SAVE],
+    'a snippet quote with only its start': [withBlock(html, atBoundary((q) => { q.end = null; })), DAMAGED_SAVE],
+    'a backwards snippet quote': [withBlock(html, atBoundary((q) => { q.end = q.start - 1; })), DAMAGED_SAVE],
+    'a negative snippet quote offset': [withBlock(html, atBoundary((q) => { q.start = -1; })), DAMAGED_SAVE],
+    'a snippet quote past its document by one code point': [withBlock(html, atBoundary((q) => { q.end += 1; })), DAMAGED_SAVE],
+    'a claim past its answer by one code point': [withBlock(html, atBoundary((_, c) => { c.end += 1; })), DAMAGED_SAVE],
+    'a claim quote past its document by one code point': [withBlock(html, atBoundary((_, c) => { c.quotes[0].end += 1; })), DAMAGED_SAVE],
     'a claim past the end of its answer': [withBlock(html, withAnswerClaims((c) => ({ ...c, end: c.end + PAST_ANSWER }))), DAMAGED_SAVE],
     'a claim naming a document not in the run': [withBlock(html, withAnswerClaims((c) => ({ ...c, documents: [...c.documents, UNKNOWN_DOCUMENT] }))), DAMAGED_SAVE],
     "a claim's quote naming a document not in the run": [withBlock(html, withAnswerClaims((c) => ({ ...c, quotes: [...c.quotes, { document: UNKNOWN_DOCUMENT, start: 0, end: 1 }] }))), DAMAGED_SAVE],
@@ -10582,12 +10826,15 @@ async function liveImport(url, server) {
   };
   await withPage('live', { url, sample: false, expectedErrors: [REFUSED_LOG] }, async (page) => {
     const runs = runFolders(server);
+    const posts = postsOf(page);
     for (const [what, [file, why]] of Object.entries(tampered)) {
+      const before = posts.length;
       await page.evaluate(dropItems, { on: 'panel', items: [[SAVED_NAME, file]] });
       const said = await becomes(page, (text) => document.getElementById('files-error').textContent === text, `Not added: ${SAVED_NAME}. ${why}`, LIVE_RUN_MS);
       const left = { tabs: await tabCount(page), files: await page.textContent('#files-count'), runs: runFolders(server) };
       const name = `a saved tab's file with ${what} is refused in one plain line, opens no tab and writes nothing`;
-      check('live', name, said && isDeepStrictEqual(left, { tabs: 1, files: '0', runs }), `${await filesError(page)}; ${JSON.stringify(left)}`);
+      const local = why !== DAMAGED_SAVE || posts.length === before;
+      check('live', name, said && local && isDeepStrictEqual(left, { tabs: 1, files: '0', runs }), `${await filesError(page)}; ${JSON.stringify(left)}`);
     }
   });
 }
@@ -10675,6 +10922,20 @@ async function liveSaved(url) {
       check('live', 'a version-1 file, saved before the page linked sentences, opens as it was, its answers plain, with no links and no linking line', opened && asBefore, JSON.stringify(shown.claims));
     });
 
+    const boundary = join(dir, 'boundary.html');
+    writeFileSync(boundary, withBlock(html, atBoundary()));
+    await withPage('live', { url: pathToFileURL(boundary).href, sample: false }, async (page) => {
+      const opened = await becomes(page, statusMatches, LIVE_DONE.source);
+      const shown = await page.$$eval('.line .claim', (links) => links.map((link) => link.textContent));
+      check('live', 'a saved file accepts paired null offsets and claims through the final astral character', opened && shown.includes('\u{10428}'), JSON.stringify(shown));
+    });
+    const damaged = join(dir, 'damaged.html');
+    writeFileSync(damaged, withBlock(html, atBoundary((quote) => { quote.end += 1; })));
+    await withPage('live', { url: pathToFileURL(damaged).href, sample: false }, async (page) => {
+      const refused = await becomes(page, statusIs, `● ${DAMAGED_SAVE}`);
+      check('live', 'an out-of-range saved quote is rejected before drawing any nodes', refused && !(await count(page, '.node')), await page.textContent('#run-status'));
+    });
+
     const unread = join(dir, 'unread.html');
     writeFileSync(unread, html.replace(`{"version":${SAVED_VERSION},`, `{"version":${UNREAD_VERSION},`));
     await withPage('live', { url: pathToFileURL(unread).href, sample: false }, async (page) => {
@@ -10712,6 +10973,11 @@ async function savedThroughDialog(page, question) {
 // In the Mac app, whose web view has no downloads, a tab is saved through r3trace app's Save dialog.
 async function liveSaveDialog(url, server) {
   const saved = (name) => join(server.logsDir, DIALOG_FOLDER, name);
+  await withPage('live', { url, sample: false, memos: true }, async (page) => {
+    const stem = 'a'.repeat(59) + '\u{10428}';
+    const { answered, status } = await savedThroughDialog(page, stem + 'tail');
+    check('live', 'the save name keeps the whole astral letter at character 60', answered === 204 && LIVE_DONE.test(status) && existsSync(saved(stem + '.html')), `${answered}; ${status}`);
+  });
   await withPage('live', { url, sample: false, memos: true }, async (page) => {
     const { answered, status, downloads } = await savedThroughDialog(page, SAVED_QUESTION);
     const held = existsSync(saved(SAVED_NAME)) && JSON.parse(SAVED_BLOCK.exec(readFileSync(saved(SAVED_NAME), 'utf8'))[1]);
@@ -10967,8 +11233,10 @@ async function live() {
     await liveStart(url);
     await liveFirstRead(url);
     await liveCutStream(url);
+    await liveReplayCompletions(url);
     await liveAnswers(url);
     await liveAskChecked(url);
+    await liveUnusableCheck(url);
     await liveNewTabSaved(url);
     await liveLog(url);
     await liveAskAfterFailed(url);
@@ -11018,6 +11286,7 @@ async function live() {
   const stateful = [livePruned, liveFromRound1, liveSaved, liveImport, liveSession, liveKeySaves, liveLoadProblem, liveAskGoing, liveNewTabBehind, liveNewTabTaken, liveNewTabUnderBox, liveGoingThenLost, liveStop, liveStopEarly, liveStopAsk, liveStopUnsent, liveStopBeforeUnanswered, liveContinueFailed, liveContinueStopped, liveContinueRefused, liveContinueFixable, liveContinueRedrawn, liveContinueStopEarly, liveContinueLost, liveFolds, liveFoldsStopped, liveFoldsJoined, liveSkips, liveContinueOlderEvents];
   for (const body of stateful) await withFakeServer(body);
   await withFakeServer(liveKeyStates, { GEMINI_API_KEY: ENVIRONMENT_KEY });
+  await withFakeServer(liveRememberedServer, { OPENAI_API_KEY: ENVIRONMENT_KEY });
   await withFakeServer(liveServers);
   await withFakeServer(liveStoppedUnstarted, { R3TRACE_DOC_WORKERS: '0' });
   await withFakeServer(liveSaveDialog, {}, [SAVE_DIALOG]);

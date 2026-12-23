@@ -60,6 +60,8 @@ APP_JS = REPO / "src" / "r3trace" / "app" / "app.js"
 
 # check.mjs reads the sample as a run of r3trace's default two rounds.
 SAMPLE_ROUNDS = 2
+# Short records and lists stay on one line inside the two delimited blocks.
+INLINE_CHARS = 300
 # What the page reads of each quote: its text, and where it is in its document, in code points.
 QUOTE_FIELDS = ("text", "start", "end")
 # A note's or a parse's call kind's suffix on its resends, as calls.json records them.
@@ -249,10 +251,27 @@ def ask_entry(folder: Path) -> dict[str, Any]:
     }
 
 
+def _sample_json(value: Any, indent: str = "") -> str:
+    flat = json.dumps(value, ensure_ascii=False)
+    if not isinstance(value, (dict, list)) or (
+        indent and len(indent) + len(flat) <= INLINE_CHARS
+    ):
+        return flat
+    deeper = indent + " "
+    if isinstance(value, dict):
+        lines = [
+            f"{deeper}{json.dumps(key, ensure_ascii=False)}: {_sample_json(item, deeper)}"
+            for key, item in value.items()
+        ]
+    else:
+        lines = [deeper + _sample_json(item, deeper) for item in value]
+    body = ",\n".join(lines)
+    return flat[0] + "\n" + (body + "\n" if body else "") + indent + flat[-1]
+
+
 def js_block(name: str, value: Any) -> str:
-    """``value`` as app.js's ``const`` named ``name``."""
-    blob = json.dumps(value, ensure_ascii=False, indent=1)
-    return f"  const {name} = {blob};\n"
+    """``value`` as app.js's ``const`` named ``name``, outer delimiters on their own lines."""
+    return f"  const {name} = {_sample_json(value)};\n"
 
 
 def built_blocks() -> dict[str, str]:

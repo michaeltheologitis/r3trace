@@ -229,7 +229,6 @@ def test_round_trip_gives_up_on_a_store_that_does_not_answer(
         round_trip(stalled)
 
 
-@pytest.mark.enable_socket
 @pytest.mark.allow_hosts(["127.0.0.1"])
 def test_encrypted_pdf_text_is_what_the_served_app_reads_from_an_aes_256_pdf(
     tmp_path: Path,

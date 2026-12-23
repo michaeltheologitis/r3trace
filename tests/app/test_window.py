@@ -13,6 +13,8 @@ import threading
 import time
 import tomllib
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from ctypes import wintypes
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -40,7 +42,7 @@ from tests.fakes import (
     fake_ns_make_rect,
 )
 
-pytestmark = [pytest.mark.enable_socket, pytest.mark.allow_hosts(["127.0.0.1"])]
+pytestmark = pytest.mark.allow_hosts(["127.0.0.1"])
 PYPROJECT = Path(__file__).parents[2] / "pyproject.toml"
 TIMEOUT_SECONDS = 10
 TOGA_WINDOW_SIZE = (640, 480)
@@ -313,6 +315,7 @@ class FakeWin32:
         self, *windows: FakeTopWindow, program: str | None = APP_PROGRAM
     ) -> None:
         self.mutexes: set[str] = set()
+        self.mutex_handle: int | None = 1
         self.windows = windows
         self.program = program
         self.front: FakeTopWindow | None = None
@@ -321,15 +324,21 @@ class FakeWin32:
     def WinDLL(self, name: str, **options: object) -> SimpleNamespace:
         """The library ``name``, each function taking a ``restype``, as ctypes'."""
         functions = {f: partial(getattr(self, f)) for f in WIN32_FUNCTIONS[name]}
-        return SimpleNamespace(**functions)
+        library = SimpleNamespace(**functions)
+        if name == "kernel32":
+            self.kernel32 = library
+        return library
 
     def get_last_error(self) -> int:
+        assert self.mutex_handle, "a failed CreateMutexW can't report an existing mutex"
         return self.last_error
 
-    def CreateMutexW(self, security: None, owned: bool, name: str) -> int:
+    def CreateMutexW(self, security: None, owned: bool, name: str) -> int | None:
+        if not self.mutex_handle:
+            return None
         self.last_error = ERROR_ALREADY_EXISTS if name in self.mutexes else 0
         self.mutexes.add(name)
-        return 1
+        return self.mutex_handle
 
     def _programs(self) -> dict[int, str | None]:
         """Each process's program, by its id: this one's, then each window's."""
@@ -489,19 +498,27 @@ class FakeApp:
 
 
 @pytest.fixture
-def opened(monkeypatch: pytest.MonkeyPatch, objc: FakeObjC) -> list[FakeApp]:
+def opened(
+    monkeypatch: pytest.MonkeyPatch, objc: FakeObjC, own_port: int
+) -> list[FakeApp]:
     """The apps the window opens, in a Mac app without Sparkle."""
     monkeypatch.setattr(window, "WINDOWS", False)
     return opening(monkeypatch)
 
 
 @pytest.fixture
-def opened_on_windows(
+def windows_apps(
     monkeypatch: pytest.MonkeyPatch, winsparkle_dll: FakeWinSparkle
 ) -> list[FakeApp]:
     """The apps the window opens, in the Windows app, WinSparkle.dll beside it."""
     monkeypatch.setattr(window, "WINDOWS", True)
     return opening(monkeypatch)
+
+
+@pytest.fixture
+def opened_on_windows(windows_apps: list[FakeApp], own_port: int) -> list[FakeApp]:
+    """A first launch, which serves the page. A second launch needs no port."""
+    return windows_apps
 
 
 def opening(monkeypatch: pytest.MonkeyPatch) -> list[FakeApp]:
@@ -541,7 +558,7 @@ def own_instance(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(window, "INSTANCE_MUTEX", mutex)
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def own_port(monkeypatch: pytest.MonkeyPatch) -> int:
     """The window's port, one free when the test starts, never the Mac app's own."""
     with listen(0) as probe:
@@ -967,6 +984,38 @@ def test_a_save_cancelled_in_the_windows_dialog_is_answered_quietly(
     assert (app.saved.status_code, len(app.main_window.dialogs)) == (204, 1)
 
 
+def test_quitting_while_a_save_is_scheduled_cancels_it_and_prevents_later_dialogs(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    dialogs = window.SaveDialogs()
+    scheduled, quitting = threading.Event(), threading.Event()
+    pending: Future[Path | None] = Future()
+    app = SimpleNamespace(main_window=FakeWindow(), loop=object())
+    monkeypatch.setattr(toga, "App", SimpleNamespace(app=app))
+
+    def schedule(coroutine: Any, loop: object) -> Future[Path | None]:
+        coroutine.close()
+        assert loop is app.loop
+        assert not scheduled.is_set(), "a save after quit must never reach the loop"
+        scheduled.set()
+        assert quitting.wait(TIMEOUT_SECONDS)
+        return pending
+
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", schedule)
+    with ThreadPoolExecutor(max_workers=1) as server:
+        saving = server.submit(dialogs.choose_save_path, SAVED_NAME)
+        try:
+            assert scheduled.wait(TIMEOUT_SECONDS)
+            quitting.set()
+            dialogs.close()
+            assert pending.cancelled()
+            assert saving.result(TIMEOUT_SECONDS) is None
+        finally:
+            pending.cancel()
+    assert not dialogs.open_dialogs
+    assert dialogs.choose_save_path(SAVED_NAME) is None
+
+
 def test_quitting_with_a_save_dialog_open_cancels_its_save_and_stops_the_server(
     opened: list[FakeApp], monkeypatch: pytest.MonkeyPatch
 ):
@@ -1102,7 +1151,9 @@ def test_python_m_r3trace_opens_the_window_in_the_mac_app(
     assert app.page.status_code == 200
 
 
-def test_the_server_stops_when_toga_cannot_start(monkeypatch: pytest.MonkeyPatch):
+def test_the_server_stops_when_toga_cannot_start(
+    monkeypatch: pytest.MonkeyPatch, own_port: int
+):
     def no_app(**handlers: Any) -> FakeApp:
         raise RuntimeError("Toga has no backend for this platform")
 
@@ -1266,13 +1317,26 @@ def test_on_windows_the_first_launch_takes_the_apps_name_and_a_later_one_finds_i
     launches = [on_win32(system, monkeypatch, window.open_already) for _ in range(2)]
     assert launches == [False, True]
     assert system.mutexes == {window.INSTANCE_MUTEX}
+    assert system.kernel32.CreateMutexW.restype is wintypes.HANDLE
+
+
+def test_a_null_mutex_handle_stops_the_launch_and_logs_why(
+    windows_apps: list[FakeApp],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    system = FakeWin32()
+    system.mutex_handle = None
+    on_win32(system, monkeypatch, window.main)
+    assert not windows_apps
+    assert "Windows couldn't create the instance mutex" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
     "spelled", [APP_PROGRAM, APP_PROGRAM.upper()], ids=["alike", "in another case"]
 )
 def test_on_windows_a_second_launch_restores_the_apps_window_and_no_other_of_its_title(
-    opened_on_windows: list[FakeApp],
+    windows_apps: list[FakeApp],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     spelled: str,
@@ -1284,7 +1348,7 @@ def test_on_windows_a_second_launch_restores_the_apps_window_and_no_other_of_its
     system.mutexes.add(window.INSTANCE_MUTEX)
     monkeypatch.setenv("R3TRACE_LOG_LEVEL", "INFO")
     on_win32(system, monkeypatch, window.main)
-    assert opened_on_windows == []
+    assert windows_apps == []
     assert (first.minimized, folder.minimized, system.front) == (False, True, first)
     brought = (
         f"{window.FORMAL_NAME} is open already: its window is brought to the front."
@@ -1303,7 +1367,7 @@ def test_on_windows_a_second_launch_restores_the_apps_window_and_no_other_of_its
     ids=["another program's", "hidden to quit", "an ended program's", "its dialog"],
 )
 def test_on_windows_a_second_launch_that_finds_no_window_of_the_apps_ends_and_says_so(
-    opened_on_windows: list[FakeApp],
+    windows_apps: list[FakeApp],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     other: FakeTopWindow,
@@ -1312,7 +1376,7 @@ def test_on_windows_a_second_launch_that_finds_no_window_of_the_apps_ends_and_sa
     system.mutexes.add(window.INSTANCE_MUTEX)
     monkeypatch.setenv("R3TRACE_LOG_LEVEL", "INFO")
     on_win32(system, monkeypatch, window.main)
-    assert opened_on_windows == []
+    assert windows_apps == []
     assert (other.minimized, system.front) == (True, None)
     assert NOTHING_TO_SHOW in capsys.readouterr().err
 

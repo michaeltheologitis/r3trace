@@ -136,7 +136,8 @@
    * @property {string | null} [lit]
    * @property {EvidenceLevel} [evidence] a live run's, as sent
    * @property {number | null} [cap] a live run's token cap, as sent, null for none
-   * @property {boolean} [rerun] whether it runs a question asked over another run, which couldn't answer it
+   * @property {boolean} [rerun] whether it runs a question asked over another run
+   * @property {boolean} [checkFailed] whether that run's answerability check failed
    * @property {Totals} [checked] for such a run, what the check over that other run spent, which its totals include
    */
   /**
@@ -230,7 +231,7 @@
    * @property {{ name: string, size: number, folder?: string }[]} files
    * @property {string} texts the files' texts, a JSON list in their order, gzipped, in base64
    * @property {[string, boolean][]} folders
-   * @property {Pick<Run, 'totals' | 'rerun'> & { answers: SavedAnswer[] }} run
+   * @property {Pick<Run, 'totals' | 'rerun' | 'checkFailed'> & { answers: SavedAnswer[] }} run
    * @property {Representation} representation
    */
   /** @typedef {{ id: string, summary: string, quotes: Quote[], provenance: string[], skipped?: string | null }} Snippet A relevance summary as r3trace writes it. */
@@ -254,7 +255,7 @@
    */
   /** @typedef {Tab & { run: Run, turn: HTMLElement }} RunTab A tab with a run, the only kind with nodes other than documents. */
   /** @typedef {ReturnType<typeof narrator>} Narrator */
-  /** @typedef {{ kind: 'run' | 'ask', tab: Tab, job: Run | Answer, stopping: boolean }} Stream */
+  /** @typedef {{ kind: 'run' | 'ask', tab: Tab, job: Run | Answer, stopping: boolean, rerunVetoed: boolean }} Stream */
   /** @typedef {{ tab: RunTab, answer: string, link: Link, el: HTMLElement }} ClaimRef A linked sentence in the chat, and its answer's node. */
   /**
    * An event r3trace app streams, with the fields this page reads (r3trace.pipeline.run_pipeline lists
@@ -343,194 +344,59 @@
    "text": "APPROVED CONTRACTOR REGISTRY (extract, revised July)\n\nCT-118 .... Halloran Services Ltd — mechanical and electrical maintenance\nCT-204 .... Merrow Facilities Group — HVAC and compressed air\nCT-311 .... Bellweather Grounds — landscaping (seasonal)\n\nCodes are used in site paperwork; the registry is the authority for the mapping.\n",
    "size": 335
   },
-  {
-   "name": "05_cafeteria.txt",
-   "text": "MEMO — Cafeteria refurbishment, phase 2\n\nThe serving counter will be replaced during the October shutdown. Seating\ncapacity rises from 60 to 82. Catering staff should expect two weeks of\nreduced service. No impact on production areas.\n",
-   "size": 237
-  }
+  {"name": "05_cafeteria.txt", "text": "MEMO — Cafeteria refurbishment, phase 2\n\nThe serving counter will be replaced during the October shutdown. Seating\ncapacity rises from 60 to 82. Catering staff should expect two weeks of\nreduced service. No impact on production areas.\n", "size": 237}
  ],
- "ids": [
-  "17f027",
-  "964bc2",
-  "9e02b3",
-  "d9add2",
-  "7109a9"
- ],
+ "ids": ["17f027", "964bc2", "9e02b3", "d9add2", "7109a9"],
  "rounds": [
   [
    {
     "summary": "A Q3 operations-review memo for the Northgate site. It reports 5 equipment incidents and identifies contractor code CT-118 as responsible for planned maintenance at the site, contributing Northgate’s incident count to the contractor comparison.",
     "provenance": [],
-    "quotes": [
-     {
-      "text": "Equipment incidents logged this quarter: 5.",
-      "start": 45,
-      "end": 88,
-      "snippet": "17f027"
-     },
-     {
-      "text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "start": 141,
-      "end": 218,
-      "snippet": "17f027"
-     }
-    ]
+    "quotes": [{"text": "Equipment incidents logged this quarter: 5.", "start": 45, "end": 88, "snippet": "17f027"}, {"text": "Planned maintenance at this site is carried out under contractor code CT-118.", "start": 141, "end": 218, "snippet": "17f027"}]
    },
    {
     "summary": "A Q3 operations review memo for the Eastfield site. It reports 9 equipment incidents and identifies maintenance contractor code CT-204; this is one site's contribution to the overall contractor comparison.",
     "provenance": [],
-    "quotes": [
-     {
-      "text": "Equipment incidents logged this quarter: 9.",
-      "start": 45,
-      "end": 88,
-      "snippet": "964bc2"
-     },
-     {
-      "text": "Planned maintenance at this site is carried out under contractor code CT-204.",
-      "start": 136,
-      "end": 213,
-      "snippet": "964bc2"
-     }
-    ]
+    "quotes": [{"text": "Equipment incidents logged this quarter: 9.", "start": 45, "end": 88, "snippet": "964bc2"}, {"text": "Planned maintenance at this site is carried out under contractor code CT-204.", "start": 136, "end": 213, "snippet": "964bc2"}]
    },
    {
     "summary": "A Q3 operations review memo for the Riverside site. It reports 6 equipment incidents and identifies maintenance contractor code CT-118, contributing a total of 6 incidents for that contractor in this document.",
     "provenance": [],
-    "quotes": [
-     {
-      "text": "Equipment incidents logged this quarter: 6.",
-      "start": 45,
-      "end": 88,
-      "snippet": "9e02b3"
-     },
-     {
-      "text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "start": 164,
-      "end": 241,
-      "snippet": "9e02b3"
-     }
-    ]
+    "quotes": [{"text": "Equipment incidents logged this quarter: 6.", "start": 45, "end": 88, "snippet": "9e02b3"}, {"text": "Planned maintenance at this site is carried out under contractor code CT-118.", "start": 164, "end": 241, "snippet": "9e02b3"}]
    },
    {
     "summary": "An approved contractor registry excerpt mapping contractor codes to names and maintenance scopes. It may help identify contractors in site paperwork: CT-118 is Halloran Services Ltd (mechanical and electrical maintenance), and CT-204 is Merrow Facilities Group (HVAC and compressed air). It provides no Q3 equipment-incident counts, so it cannot establish which contractor had the most incidents.",
     "provenance": [],
     "quotes": [
-     {
-      "text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance",
-      "start": 54,
-      "end": 127,
-      "snippet": "d9add2"
-     },
-     {
-      "text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air",
-      "start": 128,
-      "end": 189,
-      "snippet": "d9add2"
-     },
-     {
-      "text": "Codes are used in site paperwork; the registry is the authority for the mapping.",
-      "start": 248,
-      "end": 328,
-      "snippet": "d9add2"
-     }
+     {"text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance", "start": 54, "end": 127, "snippet": "d9add2"},
+     {"text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air", "start": 128, "end": 189, "snippet": "d9add2"},
+     {"text": "Codes are used in site paperwork; the registry is the authority for the mapping.", "start": 248, "end": 328, "snippet": "d9add2"}
     ]
    },
-   {
-    "summary": "",
-    "provenance": [],
-    "quotes": []
-   }
+   {"summary": "", "provenance": [], "quotes": []}
   ],
   [
    {
     "summary": "A Q3 operations memo for the Northgate site, reporting 5 equipment incidents under contractor code CT-118. The registry identifies CT-118 as Halloran Services Ltd; these incidents add to that contractor’s overall tally.",
-    "provenance": [
-     2,
-     3
-    ],
-    "quotes": [
-     {
-      "text": "Equipment incidents logged this quarter: 5.",
-      "start": 45,
-      "end": 88,
-      "snippet": "17f027"
-     },
-     {
-      "text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "start": 141,
-      "end": 218,
-      "snippet": "17f027"
-     }
-    ]
+    "provenance": [2, 3],
+    "quotes": [{"text": "Equipment incidents logged this quarter: 5.", "start": 45, "end": 88, "snippet": "17f027"}, {"text": "Planned maintenance at this site is carried out under contractor code CT-118.", "start": 141, "end": 218, "snippet": "17f027"}]
    },
    {
     "summary": "A Q3 operations-review memo for the Eastfield site. It reports 9 equipment incidents and identifies contractor code CT-204 for planned maintenance; the contractor registry maps CT-204 to Merrow Facilities Group. This adds 9 incidents to that contractor’s total.",
-    "provenance": [
-     3
-    ],
-    "quotes": [
-     {
-      "text": "Equipment incidents logged this quarter: 9.",
-      "start": 45,
-      "end": 88,
-      "snippet": "964bc2"
-     },
-     {
-      "text": "Planned maintenance at this site is carried out under contractor code CT-204.",
-      "start": 136,
-      "end": 213,
-      "snippet": "964bc2"
-     }
-    ]
+    "provenance": [3],
+    "quotes": [{"text": "Equipment incidents logged this quarter: 9.", "start": 45, "end": 88, "snippet": "964bc2"}, {"text": "Planned maintenance at this site is carried out under contractor code CT-204.", "start": 136, "end": 213, "snippet": "964bc2"}]
    },
    {
     "summary": "A Q3 operations-review memo for the Riverside site. It reports 6 equipment incidents under maintenance contractor code CT-118, identified in the contractor registry as Halloran Services Ltd; this is Riverside’s contribution to the contractor comparison.",
-    "provenance": [
-     3
-    ],
-    "quotes": [
-     {
-      "text": "Equipment incidents logged this quarter: 6.",
-      "start": 45,
-      "end": 88,
-      "snippet": "9e02b3"
-     },
-     {
-      "text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "start": 164,
-      "end": 241,
-      "snippet": "9e02b3"
-     }
-    ]
+    "provenance": [3],
+    "quotes": [{"text": "Equipment incidents logged this quarter: 6.", "start": 45, "end": 88, "snippet": "9e02b3"}, {"text": "Planned maintenance at this site is carried out under contractor code CT-118.", "start": 164, "end": 241, "snippet": "9e02b3"}]
    },
    {
     "summary": "An approved contractor-registry extract that maps site paperwork codes to contractor names. It identifies CT-118 as Halloran Services Ltd; the site reports show CT-118 sites logged 11 incidents in total, more than CT-204’s 9, so this document supplies the contractor name for the leading total.",
-    "provenance": [
-     0,
-     1,
-     2
-    ],
-    "quotes": [
-     {
-      "text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance",
-      "start": 54,
-      "end": 127,
-      "snippet": "d9add2"
-     },
-     {
-      "text": "Codes are used in site paperwork; the registry is the authority for the mapping.",
-      "start": 248,
-      "end": 328,
-      "snippet": "d9add2"
-     }
-    ]
+    "provenance": [0, 1, 2],
+    "quotes": [{"text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance", "start": 54, "end": 127, "snippet": "d9add2"}, {"text": "Codes are used in site paperwork; the registry is the authority for the mapping.", "start": 248, "end": 328, "snippet": "d9add2"}]
    },
-   {
-    "summary": "",
-    "provenance": [],
-    "quotes": []
-   }
+   {"summary": "", "provenance": [], "quotes": []}
   ]
  ],
  "schema": {
@@ -538,97 +404,20 @@
   "thought": "The comparison must be computed across site-level reports, then linked to contractor names using registry mappings. Capture each report’s site, period, incident type, count, and contractor code, plus each code-to-name mapping; do not precompute totals."
  },
  "parsed": [
+  {"parse": {"equipment_incident_reports": [{"site": "Northgate", "period": "Q3", "incident_type": "equipment incidents", "incident_count": 5, "contractor_code": "CT-118"}], "contractor_mappings": []}, "provenance": []},
+  {"parse": {"equipment_incident_reports": [{"site": "Eastfield", "period": "Q3", "incident_type": "equipment incidents", "incident_count": 9, "contractor_code": "CT-204"}], "contractor_mappings": []}, "provenance": []},
+  {"parse": {"equipment_incident_reports": [{"site": "Riverside", "period": "Q3", "incident_type": "equipment incidents", "incident_count": 6, "contractor_code": "CT-118"}], "contractor_mappings": []}, "provenance": []},
   {
-   "parse": {
-    "equipment_incident_reports": [
-     {
-      "site": "Northgate",
-      "period": "Q3",
-      "incident_type": "equipment incidents",
-      "incident_count": 5,
-      "contractor_code": "CT-118"
-     }
-    ],
-    "contractor_mappings": []
-   },
+   "parse": {"equipment_incident_reports": [], "contractor_mappings": [{"contractor_code": "CT-118", "contractor_name": "Halloran Services Ltd"}, {"contractor_code": "CT-204", "contractor_name": "Merrow Facilities Group"}, {"contractor_code": "CT-311", "contractor_name": "Bellweather Grounds"}]},
    "provenance": []
   },
-  {
-   "parse": {
-    "equipment_incident_reports": [
-     {
-      "site": "Eastfield",
-      "period": "Q3",
-      "incident_type": "equipment incidents",
-      "incident_count": 9,
-      "contractor_code": "CT-204"
-     }
-    ],
-    "contractor_mappings": []
-   },
-   "provenance": []
-  },
-  {
-   "parse": {
-    "equipment_incident_reports": [
-     {
-      "site": "Riverside",
-      "period": "Q3",
-      "incident_type": "equipment incidents",
-      "incident_count": 6,
-      "contractor_code": "CT-118"
-     }
-    ],
-    "contractor_mappings": []
-   },
-   "provenance": []
-  },
-  {
-   "parse": {
-    "equipment_incident_reports": [],
-    "contractor_mappings": [
-     {
-      "contractor_code": "CT-118",
-      "contractor_name": "Halloran Services Ltd"
-     },
-     {
-      "contractor_code": "CT-204",
-      "contractor_name": "Merrow Facilities Group"
-     },
-     {
-      "contractor_code": "CT-311",
-      "contractor_name": "Bellweather Grounds"
-     }
-    ]
-   },
-   "provenance": []
-  },
-  {
-   "parse": {
-    "equipment_incident_reports": [],
-    "contractor_mappings": []
-   },
-   "provenance": []
-  }
+  {"parse": {"equipment_incident_reports": [], "contractor_mappings": []}, "provenance": []}
  ],
  "answer": {
   "text": "Halloran Services Ltd’s sites logged the most equipment incidents in Q3, with 11 in total (5 at Northgate and 6 at Riverside).",
   "provenance": {
    "relevant_trail": {
-    "cited": {
-     "summary_ids": [
-      "17f027",
-      "9e02b3",
-      "964bc2",
-      "d9add2"
-     ],
-     "parse_ids": [
-      "17f027",
-      "9e02b3",
-      "964bc2",
-      "d9add2"
-     ]
-    },
+    "cited": {"summary_ids": ["17f027", "9e02b3", "964bc2", "d9add2"], "parse_ids": ["17f027", "9e02b3", "964bc2", "d9add2"]},
     "rule": "through-summaries",
     "nodes": [
      "answer",
@@ -650,231 +439,41 @@
      "document:d9add2"
     ],
     "edges": [
-     [
-      "answer",
-      "summary:2:17f027",
-      "cites"
-     ],
-     [
-      "answer",
-      "summary:2:9e02b3",
-      "cites"
-     ],
-     [
-      "answer",
-      "summary:2:964bc2",
-      "cites"
-     ],
-     [
-      "answer",
-      "summary:2:d9add2",
-      "cites"
-     ],
-     [
-      "answer",
-      "parse:17f027",
-      "cites"
-     ],
-     [
-      "answer",
-      "parse:9e02b3",
-      "cites"
-     ],
-     [
-      "answer",
-      "parse:964bc2",
-      "cites"
-     ],
-     [
-      "answer",
-      "parse:d9add2",
-      "cites"
-     ],
-     [
-      "summary:2:17f027",
-      "summary:1:9e02b3",
-      "cites"
-     ],
-     [
-      "summary:2:17f027",
-      "summary:1:d9add2",
-      "cites"
-     ],
-     [
-      "summary:2:17f027",
-      "document:17f027",
-      "summarizes"
-     ],
-     [
-      "summary:2:9e02b3",
-      "summary:1:d9add2",
-      "cites"
-     ],
-     [
-      "summary:2:9e02b3",
-      "document:9e02b3",
-      "summarizes"
-     ],
-     [
-      "summary:2:964bc2",
-      "summary:1:d9add2",
-      "cites"
-     ],
-     [
-      "summary:2:964bc2",
-      "document:964bc2",
-      "summarizes"
-     ],
-     [
-      "summary:2:d9add2",
-      "summary:1:17f027",
-      "cites"
-     ],
-     [
-      "summary:2:d9add2",
-      "summary:1:964bc2",
-      "cites"
-     ],
-     [
-      "summary:2:d9add2",
-      "summary:1:9e02b3",
-      "cites"
-     ],
-     [
-      "summary:2:d9add2",
-      "document:d9add2",
-      "summarizes"
-     ],
-     [
-      "summary:1:9e02b3",
-      "document:9e02b3",
-      "summarizes"
-     ],
-     [
-      "summary:1:d9add2",
-      "document:d9add2",
-      "summarizes"
-     ],
-     [
-      "summary:1:17f027",
-      "document:17f027",
-      "summarizes"
-     ],
-     [
-      "summary:1:964bc2",
-      "document:964bc2",
-      "summarizes"
-     ]
+     ["answer", "summary:2:17f027", "cites"],
+     ["answer", "summary:2:9e02b3", "cites"],
+     ["answer", "summary:2:964bc2", "cites"],
+     ["answer", "summary:2:d9add2", "cites"],
+     ["answer", "parse:17f027", "cites"],
+     ["answer", "parse:9e02b3", "cites"],
+     ["answer", "parse:964bc2", "cites"],
+     ["answer", "parse:d9add2", "cites"],
+     ["summary:2:17f027", "summary:1:9e02b3", "cites"],
+     ["summary:2:17f027", "summary:1:d9add2", "cites"],
+     ["summary:2:17f027", "document:17f027", "summarizes"],
+     ["summary:2:9e02b3", "summary:1:d9add2", "cites"],
+     ["summary:2:9e02b3", "document:9e02b3", "summarizes"],
+     ["summary:2:964bc2", "summary:1:d9add2", "cites"],
+     ["summary:2:964bc2", "document:964bc2", "summarizes"],
+     ["summary:2:d9add2", "summary:1:17f027", "cites"],
+     ["summary:2:d9add2", "summary:1:964bc2", "cites"],
+     ["summary:2:d9add2", "summary:1:9e02b3", "cites"],
+     ["summary:2:d9add2", "document:d9add2", "summarizes"],
+     ["summary:1:9e02b3", "document:9e02b3", "summarizes"],
+     ["summary:1:d9add2", "document:d9add2", "summarizes"],
+     ["summary:1:17f027", "document:17f027", "summarizes"],
+     ["summary:1:964bc2", "document:964bc2", "summarizes"]
     ],
-    "documents": [
-     {
-      "document": "17f027",
-      "name": "0"
-     },
-     {
-      "document": "964bc2",
-      "name": "1"
-     },
-     {
-      "document": "9e02b3",
-      "name": "2"
-     },
-     {
-      "document": "d9add2",
-      "name": "3"
-     }
-    ],
+    "documents": [{"document": "17f027", "name": "0"}, {"document": "964bc2", "name": "1"}, {"document": "9e02b3", "name": "2"}, {"document": "d9add2", "name": "3"}],
     "quotes": [
-     {
-      "document": "17f027",
-      "name": "0",
-      "start": 45,
-      "end": 88,
-      "text": "Equipment incidents logged this quarter: 5.",
-      "document_text": "Equipment incidents logged this quarter: 5.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "17f027",
-      "name": "0",
-      "start": 141,
-      "end": 218,
-      "text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "964bc2",
-      "name": "1",
-      "start": 45,
-      "end": 88,
-      "text": "Equipment incidents logged this quarter: 9.",
-      "document_text": "Equipment incidents logged this quarter: 9.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "964bc2",
-      "name": "1",
-      "start": 136,
-      "end": 213,
-      "text": "Planned maintenance at this site is carried out under contractor code CT-204.",
-      "document_text": "Planned maintenance at this site is carried out under contractor code CT-204.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "9e02b3",
-      "name": "2",
-      "start": 45,
-      "end": 88,
-      "text": "Equipment incidents logged this quarter: 6.",
-      "document_text": "Equipment incidents logged this quarter: 6.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "9e02b3",
-      "name": "2",
-      "start": 164,
-      "end": 241,
-      "text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "d9add2",
-      "name": "3",
-      "start": 54,
-      "end": 127,
-      "text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance",
-      "document_text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "d9add2",
-      "name": "3",
-      "start": 128,
-      "end": 189,
-      "text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air",
-      "document_text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "d9add2",
-      "name": "3",
-      "start": 248,
-      "end": 328,
-      "text": "Codes are used in site paperwork; the registry is the authority for the mapping.",
-      "document_text": "Codes are used in site paperwork; the registry is the authority for the mapping.",
-      "match": "exact",
-      "score": null
-     }
+     {"document": "17f027", "name": "0", "start": 45, "end": 88, "text": "Equipment incidents logged this quarter: 5.", "document_text": "Equipment incidents logged this quarter: 5.", "match": "exact", "score": null},
+     {"document": "17f027", "name": "0", "start": 141, "end": 218, "text": "Planned maintenance at this site is carried out under contractor code CT-118.", "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.", "match": "exact", "score": null},
+     {"document": "964bc2", "name": "1", "start": 45, "end": 88, "text": "Equipment incidents logged this quarter: 9.", "document_text": "Equipment incidents logged this quarter: 9.", "match": "exact", "score": null},
+     {"document": "964bc2", "name": "1", "start": 136, "end": 213, "text": "Planned maintenance at this site is carried out under contractor code CT-204.", "document_text": "Planned maintenance at this site is carried out under contractor code CT-204.", "match": "exact", "score": null},
+     {"document": "9e02b3", "name": "2", "start": 45, "end": 88, "text": "Equipment incidents logged this quarter: 6.", "document_text": "Equipment incidents logged this quarter: 6.", "match": "exact", "score": null},
+     {"document": "9e02b3", "name": "2", "start": 164, "end": 241, "text": "Planned maintenance at this site is carried out under contractor code CT-118.", "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.", "match": "exact", "score": null},
+     {"document": "d9add2", "name": "3", "start": 54, "end": 127, "text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance", "document_text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance", "match": "exact", "score": null},
+     {"document": "d9add2", "name": "3", "start": 128, "end": 189, "text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air", "document_text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air", "match": "exact", "score": null},
+     {"document": "d9add2", "name": "3", "start": 248, "end": 328, "text": "Codes are used in site paperwork; the registry is the authority for the mapping.", "document_text": "Codes are used in site paperwork; the registry is the authority for the mapping.", "match": "exact", "score": null}
     ]
    },
    "claims": [
@@ -882,252 +481,55 @@
      "text": "Halloran Services Ltd’s sites logged the most equipment incidents in Q3, with 11 in total (5 at Northgate and 6 at Riverside).",
      "start": 0,
      "end": 126,
-     "documents": [
-      "17f027",
-      "964bc2",
-      "9e02b3",
-      "d9add2"
-     ],
+     "documents": ["17f027", "964bc2", "9e02b3", "d9add2"],
      "quotes": [
-      {
-       "document": "17f027",
-       "start": 45,
-       "end": 88
-      },
-      {
-       "document": "17f027",
-       "start": 141,
-       "end": 218
-      },
-      {
-       "document": "964bc2",
-       "start": 45,
-       "end": 88
-      },
-      {
-       "document": "964bc2",
-       "start": 136,
-       "end": 213
-      },
-      {
-       "document": "9e02b3",
-       "start": 45,
-       "end": 88
-      },
-      {
-       "document": "9e02b3",
-       "start": 164,
-       "end": 241
-      },
-      {
-       "document": "d9add2",
-       "start": 54,
-       "end": 127
-      },
-      {
-       "document": "d9add2",
-       "start": 128,
-       "end": 189
-      }
+      {"document": "17f027", "start": 45, "end": 88},
+      {"document": "17f027", "start": 141, "end": 218},
+      {"document": "964bc2", "start": 45, "end": 88},
+      {"document": "964bc2", "start": 136, "end": 213},
+      {"document": "9e02b3", "start": 45, "end": 88},
+      {"document": "9e02b3", "start": 164, "end": 241},
+      {"document": "d9add2", "start": 54, "end": 127},
+      {"document": "d9add2", "start": 128, "end": 189}
      ]
     }
    ],
    "evidence_trail": {
     "from": "claims",
-    "documents": [
-     {
-      "document": "17f027",
-      "name": "0"
-     },
-     {
-      "document": "964bc2",
-      "name": "1"
-     },
-     {
-      "document": "9e02b3",
-      "name": "2"
-     },
-     {
-      "document": "d9add2",
-      "name": "3"
-     }
-    ],
+    "documents": [{"document": "17f027", "name": "0"}, {"document": "964bc2", "name": "1"}, {"document": "9e02b3", "name": "2"}, {"document": "d9add2", "name": "3"}],
     "quotes": [
-     {
-      "document": "17f027",
-      "name": "0",
-      "start": 45,
-      "end": 88,
-      "text": "Equipment incidents logged this quarter: 5.",
-      "document_text": "Equipment incidents logged this quarter: 5.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "17f027",
-      "name": "0",
-      "start": 141,
-      "end": 218,
-      "text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "964bc2",
-      "name": "1",
-      "start": 45,
-      "end": 88,
-      "text": "Equipment incidents logged this quarter: 9.",
-      "document_text": "Equipment incidents logged this quarter: 9.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "964bc2",
-      "name": "1",
-      "start": 136,
-      "end": 213,
-      "text": "Planned maintenance at this site is carried out under contractor code CT-204.",
-      "document_text": "Planned maintenance at this site is carried out under contractor code CT-204.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "9e02b3",
-      "name": "2",
-      "start": 45,
-      "end": 88,
-      "text": "Equipment incidents logged this quarter: 6.",
-      "document_text": "Equipment incidents logged this quarter: 6.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "9e02b3",
-      "name": "2",
-      "start": 164,
-      "end": 241,
-      "text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "d9add2",
-      "name": "3",
-      "start": 54,
-      "end": 127,
-      "text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance",
-      "document_text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "d9add2",
-      "name": "3",
-      "start": 128,
-      "end": 189,
-      "text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air",
-      "document_text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air",
-      "match": "exact",
-      "score": null
-     }
+     {"document": "17f027", "name": "0", "start": 45, "end": 88, "text": "Equipment incidents logged this quarter: 5.", "document_text": "Equipment incidents logged this quarter: 5.", "match": "exact", "score": null},
+     {"document": "17f027", "name": "0", "start": 141, "end": 218, "text": "Planned maintenance at this site is carried out under contractor code CT-118.", "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.", "match": "exact", "score": null},
+     {"document": "964bc2", "name": "1", "start": 45, "end": 88, "text": "Equipment incidents logged this quarter: 9.", "document_text": "Equipment incidents logged this quarter: 9.", "match": "exact", "score": null},
+     {"document": "964bc2", "name": "1", "start": 136, "end": 213, "text": "Planned maintenance at this site is carried out under contractor code CT-204.", "document_text": "Planned maintenance at this site is carried out under contractor code CT-204.", "match": "exact", "score": null},
+     {"document": "9e02b3", "name": "2", "start": 45, "end": 88, "text": "Equipment incidents logged this quarter: 6.", "document_text": "Equipment incidents logged this quarter: 6.", "match": "exact", "score": null},
+     {"document": "9e02b3", "name": "2", "start": 164, "end": 241, "text": "Planned maintenance at this site is carried out under contractor code CT-118.", "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.", "match": "exact", "score": null},
+     {"document": "d9add2", "name": "3", "start": 54, "end": 127, "text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance", "document_text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance", "match": "exact", "score": null},
+     {"document": "d9add2", "name": "3", "start": 128, "end": 189, "text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air", "document_text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air", "match": "exact", "score": null}
     ]
    }
   }
  },
  "calls": {
-  "r1-4": {
-   "step": 1,
-   "tokens": 1011,
-   "usd": 0.0001263
-  },
-  "r1-2": {
-   "step": 2,
-   "tokens": 1077,
-   "usd": 0.00015729999999999997
-  },
-  "r1-0": {
-   "step": 3,
-   "tokens": 1071,
-   "usd": 0.00015549999999999999
-  },
-  "r1-1": {
-   "step": 4,
-   "tokens": 1074,
-   "usd": 0.00015739999999999998
-  },
-  "r1-3": {
-   "step": 5,
-   "tokens": 1158,
-   "usd": 0.00019259999999999997
-  },
-  "r2-4": {
-   "step": 6,
-   "tokens": 1508,
-   "usd": 0.0002128
-  },
-  "r2-1": {
-   "step": 7,
-   "tokens": 1657,
-   "usd": 0.00030605
-  },
-  "r2-3": {
-   "step": 8,
-   "tokens": 1668,
-   "usd": 0.000319425
-  },
-  "r2-2": {
-   "step": 9,
-   "tokens": 1752,
-   "usd": 0.0003543
-  },
-  "r2-0": {
-   "step": 10,
-   "tokens": 1740,
-   "usd": 0.0003498
-  },
-  "parsed-4": {
-   "step": 1,
-   "tokens": 2305,
-   "usd": 5.3335e-05
-  },
-  "parsed-3": {
-   "step": 2,
-   "tokens": 2512,
-   "usd": 0.000402425
-  },
-  "parsed-1": {
-   "step": 3,
-   "tokens": 2496,
-   "usd": 0.000148835
-  },
-  "parsed-0": {
-   "step": 4,
-   "tokens": 2656,
-   "usd": 0.00022846
-  },
-  "parsed-2": {
-   "step": 5,
-   "tokens": 2987,
-   "usd": 0.000392085
-  },
-  "schema": {
-   "step": 1,
-   "tokens": 2382,
-   "usd": 0.0004960499999999999
-  },
-  "answer": {
-   "step": 1,
-   "tokens": 3346,
-   "usd": 0.00047705
-  }
+  "r1-4": {"step": 1, "tokens": 1011, "usd": 0.0001263},
+  "r1-2": {"step": 2, "tokens": 1077, "usd": 0.00015729999999999997},
+  "r1-0": {"step": 3, "tokens": 1071, "usd": 0.00015549999999999999},
+  "r1-1": {"step": 4, "tokens": 1074, "usd": 0.00015739999999999998},
+  "r1-3": {"step": 5, "tokens": 1158, "usd": 0.00019259999999999997},
+  "r2-4": {"step": 6, "tokens": 1508, "usd": 0.0002128},
+  "r2-1": {"step": 7, "tokens": 1657, "usd": 0.00030605},
+  "r2-3": {"step": 8, "tokens": 1668, "usd": 0.000319425},
+  "r2-2": {"step": 9, "tokens": 1752, "usd": 0.0003543},
+  "r2-0": {"step": 10, "tokens": 1740, "usd": 0.0003498},
+  "parsed-4": {"step": 1, "tokens": 2305, "usd": 5.3335e-05},
+  "parsed-3": {"step": 2, "tokens": 2512, "usd": 0.000402425},
+  "parsed-1": {"step": 3, "tokens": 2496, "usd": 0.000148835},
+  "parsed-0": {"step": 4, "tokens": 2656, "usd": 0.00022846},
+  "parsed-2": {"step": 5, "tokens": 2987, "usd": 0.000392085},
+  "schema": {"step": 1, "tokens": 2382, "usd": 0.0004960499999999999},
+  "answer": {"step": 1, "tokens": 3346, "usd": 0.00047705}
  },
- "totals": {
-  "tokens": 32400,
-  "usd": 0.004529715
- }
+ "totals": {"tokens": 32400, "usd": 0.004529715}
 };
 
   // Real r3trace.ask answers over SAMPLE's run folder.
@@ -1141,363 +543,61 @@
   "text": "Halloran Services Ltd maintains the Northgate and Riverside sites.",
   "provenance": {
    "relevant_trail": {
-    "cited": {
-     "summary_ids": [
-      "17f027",
-      "9e02b3",
-      "d9add2"
-     ],
-     "parse_ids": [
-      "17f027",
-      "9e02b3",
-      "d9add2"
-     ]
-    },
+    "cited": {"summary_ids": ["17f027", "9e02b3", "d9add2"], "parse_ids": ["17f027", "9e02b3", "d9add2"]},
     "rule": "through-summaries",
-    "nodes": [
-     "answer",
-     "summary:2:17f027",
-     "summary:2:9e02b3",
-     "summary:2:d9add2",
-     "parse:17f027",
-     "parse:9e02b3",
-     "parse:d9add2",
-     "summary:1:9e02b3",
-     "summary:1:d9add2",
-     "document:17f027",
-     "document:9e02b3",
-     "summary:1:17f027",
-     "summary:1:964bc2",
-     "document:d9add2",
-     "document:964bc2"
-    ],
+    "nodes": ["answer", "summary:2:17f027", "summary:2:9e02b3", "summary:2:d9add2", "parse:17f027", "parse:9e02b3", "parse:d9add2", "summary:1:9e02b3", "summary:1:d9add2", "document:17f027", "document:9e02b3", "summary:1:17f027", "summary:1:964bc2", "document:d9add2", "document:964bc2"],
     "edges": [
-     [
-      "answer",
-      "summary:2:17f027",
-      "cites"
-     ],
-     [
-      "answer",
-      "summary:2:9e02b3",
-      "cites"
-     ],
-     [
-      "answer",
-      "summary:2:d9add2",
-      "cites"
-     ],
-     [
-      "answer",
-      "parse:17f027",
-      "cites"
-     ],
-     [
-      "answer",
-      "parse:9e02b3",
-      "cites"
-     ],
-     [
-      "answer",
-      "parse:d9add2",
-      "cites"
-     ],
-     [
-      "summary:2:17f027",
-      "summary:1:9e02b3",
-      "cites"
-     ],
-     [
-      "summary:2:17f027",
-      "summary:1:d9add2",
-      "cites"
-     ],
-     [
-      "summary:2:17f027",
-      "document:17f027",
-      "summarizes"
-     ],
-     [
-      "summary:2:9e02b3",
-      "summary:1:d9add2",
-      "cites"
-     ],
-     [
-      "summary:2:9e02b3",
-      "document:9e02b3",
-      "summarizes"
-     ],
-     [
-      "summary:2:d9add2",
-      "summary:1:17f027",
-      "cites"
-     ],
-     [
-      "summary:2:d9add2",
-      "summary:1:964bc2",
-      "cites"
-     ],
-     [
-      "summary:2:d9add2",
-      "summary:1:9e02b3",
-      "cites"
-     ],
-     [
-      "summary:2:d9add2",
-      "document:d9add2",
-      "summarizes"
-     ],
-     [
-      "summary:1:9e02b3",
-      "document:9e02b3",
-      "summarizes"
-     ],
-     [
-      "summary:1:d9add2",
-      "document:d9add2",
-      "summarizes"
-     ],
-     [
-      "summary:1:17f027",
-      "document:17f027",
-      "summarizes"
-     ],
-     [
-      "summary:1:964bc2",
-      "document:964bc2",
-      "summarizes"
-     ]
+     ["answer", "summary:2:17f027", "cites"],
+     ["answer", "summary:2:9e02b3", "cites"],
+     ["answer", "summary:2:d9add2", "cites"],
+     ["answer", "parse:17f027", "cites"],
+     ["answer", "parse:9e02b3", "cites"],
+     ["answer", "parse:d9add2", "cites"],
+     ["summary:2:17f027", "summary:1:9e02b3", "cites"],
+     ["summary:2:17f027", "summary:1:d9add2", "cites"],
+     ["summary:2:17f027", "document:17f027", "summarizes"],
+     ["summary:2:9e02b3", "summary:1:d9add2", "cites"],
+     ["summary:2:9e02b3", "document:9e02b3", "summarizes"],
+     ["summary:2:d9add2", "summary:1:17f027", "cites"],
+     ["summary:2:d9add2", "summary:1:964bc2", "cites"],
+     ["summary:2:d9add2", "summary:1:9e02b3", "cites"],
+     ["summary:2:d9add2", "document:d9add2", "summarizes"],
+     ["summary:1:9e02b3", "document:9e02b3", "summarizes"],
+     ["summary:1:d9add2", "document:d9add2", "summarizes"],
+     ["summary:1:17f027", "document:17f027", "summarizes"],
+     ["summary:1:964bc2", "document:964bc2", "summarizes"]
     ],
-    "documents": [
-     {
-      "document": "17f027",
-      "name": "0"
-     },
-     {
-      "document": "964bc2",
-      "name": "1"
-     },
-     {
-      "document": "9e02b3",
-      "name": "2"
-     },
-     {
-      "document": "d9add2",
-      "name": "3"
-     }
-    ],
+    "documents": [{"document": "17f027", "name": "0"}, {"document": "964bc2", "name": "1"}, {"document": "9e02b3", "name": "2"}, {"document": "d9add2", "name": "3"}],
     "quotes": [
-     {
-      "document": "17f027",
-      "name": "0",
-      "start": 45,
-      "end": 88,
-      "text": "Equipment incidents logged this quarter: 5.",
-      "document_text": "Equipment incidents logged this quarter: 5.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "17f027",
-      "name": "0",
-      "start": 141,
-      "end": 218,
-      "text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "964bc2",
-      "name": "1",
-      "start": 45,
-      "end": 88,
-      "text": "Equipment incidents logged this quarter: 9.",
-      "document_text": "Equipment incidents logged this quarter: 9.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "964bc2",
-      "name": "1",
-      "start": 136,
-      "end": 213,
-      "text": "Planned maintenance at this site is carried out under contractor code CT-204.",
-      "document_text": "Planned maintenance at this site is carried out under contractor code CT-204.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "9e02b3",
-      "name": "2",
-      "start": 45,
-      "end": 88,
-      "text": "Equipment incidents logged this quarter: 6.",
-      "document_text": "Equipment incidents logged this quarter: 6.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "9e02b3",
-      "name": "2",
-      "start": 164,
-      "end": 241,
-      "text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "d9add2",
-      "name": "3",
-      "start": 54,
-      "end": 127,
-      "text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance",
-      "document_text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "d9add2",
-      "name": "3",
-      "start": 128,
-      "end": 189,
-      "text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air",
-      "document_text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "d9add2",
-      "name": "3",
-      "start": 248,
-      "end": 328,
-      "text": "Codes are used in site paperwork; the registry is the authority for the mapping.",
-      "document_text": "Codes are used in site paperwork; the registry is the authority for the mapping.",
-      "match": "exact",
-      "score": null
-     }
+     {"document": "17f027", "name": "0", "start": 45, "end": 88, "text": "Equipment incidents logged this quarter: 5.", "document_text": "Equipment incidents logged this quarter: 5.", "match": "exact", "score": null},
+     {"document": "17f027", "name": "0", "start": 141, "end": 218, "text": "Planned maintenance at this site is carried out under contractor code CT-118.", "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.", "match": "exact", "score": null},
+     {"document": "964bc2", "name": "1", "start": 45, "end": 88, "text": "Equipment incidents logged this quarter: 9.", "document_text": "Equipment incidents logged this quarter: 9.", "match": "exact", "score": null},
+     {"document": "964bc2", "name": "1", "start": 136, "end": 213, "text": "Planned maintenance at this site is carried out under contractor code CT-204.", "document_text": "Planned maintenance at this site is carried out under contractor code CT-204.", "match": "exact", "score": null},
+     {"document": "9e02b3", "name": "2", "start": 45, "end": 88, "text": "Equipment incidents logged this quarter: 6.", "document_text": "Equipment incidents logged this quarter: 6.", "match": "exact", "score": null},
+     {"document": "9e02b3", "name": "2", "start": 164, "end": 241, "text": "Planned maintenance at this site is carried out under contractor code CT-118.", "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.", "match": "exact", "score": null},
+     {"document": "d9add2", "name": "3", "start": 54, "end": 127, "text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance", "document_text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance", "match": "exact", "score": null},
+     {"document": "d9add2", "name": "3", "start": 128, "end": 189, "text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air", "document_text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air", "match": "exact", "score": null},
+     {"document": "d9add2", "name": "3", "start": 248, "end": 328, "text": "Codes are used in site paperwork; the registry is the authority for the mapping.", "document_text": "Codes are used in site paperwork; the registry is the authority for the mapping.", "match": "exact", "score": null}
     ]
    },
    "claims": [],
    "evidence_trail": {
     "from": "trail",
-    "documents": [
-     {
-      "document": "17f027",
-      "name": "0"
-     },
-     {
-      "document": "964bc2",
-      "name": "1"
-     },
-     {
-      "document": "9e02b3",
-      "name": "2"
-     },
-     {
-      "document": "d9add2",
-      "name": "3"
-     }
-    ],
+    "documents": [{"document": "17f027", "name": "0"}, {"document": "964bc2", "name": "1"}, {"document": "9e02b3", "name": "2"}, {"document": "d9add2", "name": "3"}],
     "quotes": [
-     {
-      "document": "17f027",
-      "name": "0",
-      "start": 45,
-      "end": 88,
-      "text": "Equipment incidents logged this quarter: 5.",
-      "document_text": "Equipment incidents logged this quarter: 5.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "17f027",
-      "name": "0",
-      "start": 141,
-      "end": 218,
-      "text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "964bc2",
-      "name": "1",
-      "start": 45,
-      "end": 88,
-      "text": "Equipment incidents logged this quarter: 9.",
-      "document_text": "Equipment incidents logged this quarter: 9.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "964bc2",
-      "name": "1",
-      "start": 136,
-      "end": 213,
-      "text": "Planned maintenance at this site is carried out under contractor code CT-204.",
-      "document_text": "Planned maintenance at this site is carried out under contractor code CT-204.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "9e02b3",
-      "name": "2",
-      "start": 45,
-      "end": 88,
-      "text": "Equipment incidents logged this quarter: 6.",
-      "document_text": "Equipment incidents logged this quarter: 6.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "9e02b3",
-      "name": "2",
-      "start": 164,
-      "end": 241,
-      "text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "d9add2",
-      "name": "3",
-      "start": 54,
-      "end": 127,
-      "text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance",
-      "document_text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "d9add2",
-      "name": "3",
-      "start": 128,
-      "end": 189,
-      "text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air",
-      "document_text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "d9add2",
-      "name": "3",
-      "start": 248,
-      "end": 328,
-      "text": "Codes are used in site paperwork; the registry is the authority for the mapping.",
-      "document_text": "Codes are used in site paperwork; the registry is the authority for the mapping.",
-      "match": "exact",
-      "score": null
-     }
+     {"document": "17f027", "name": "0", "start": 45, "end": 88, "text": "Equipment incidents logged this quarter: 5.", "document_text": "Equipment incidents logged this quarter: 5.", "match": "exact", "score": null},
+     {"document": "17f027", "name": "0", "start": 141, "end": 218, "text": "Planned maintenance at this site is carried out under contractor code CT-118.", "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.", "match": "exact", "score": null},
+     {"document": "964bc2", "name": "1", "start": 45, "end": 88, "text": "Equipment incidents logged this quarter: 9.", "document_text": "Equipment incidents logged this quarter: 9.", "match": "exact", "score": null},
+     {"document": "964bc2", "name": "1", "start": 136, "end": 213, "text": "Planned maintenance at this site is carried out under contractor code CT-204.", "document_text": "Planned maintenance at this site is carried out under contractor code CT-204.", "match": "exact", "score": null},
+     {"document": "9e02b3", "name": "2", "start": 45, "end": 88, "text": "Equipment incidents logged this quarter: 6.", "document_text": "Equipment incidents logged this quarter: 6.", "match": "exact", "score": null},
+     {"document": "9e02b3", "name": "2", "start": 164, "end": 241, "text": "Planned maintenance at this site is carried out under contractor code CT-118.", "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.", "match": "exact", "score": null},
+     {"document": "d9add2", "name": "3", "start": 54, "end": 127, "text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance", "document_text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance", "match": "exact", "score": null},
+     {"document": "d9add2", "name": "3", "start": 128, "end": 189, "text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air", "document_text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air", "match": "exact", "score": null},
+     {"document": "d9add2", "name": "3", "start": 248, "end": 328, "text": "Codes are used in site paperwork; the registry is the authority for the mapping.", "document_text": "Codes are used in site paperwork; the registry is the authority for the mapping.", "match": "exact", "score": null}
     ]
    }
   },
-  "totals": {
-   "tokens": 3313,
-   "usd": 0.00010234
-  }
+  "totals": {"tokens": 3313, "usd": 0.00010234}
  },
  {
   "question": "Which sites does Halloran Services maintain?",
@@ -1507,363 +607,61 @@
   "text": "Halloran Services Ltd maintains the Northgate and Riverside sites.",
   "provenance": {
    "relevant_trail": {
-    "cited": {
-     "summary_ids": [
-      "17f027",
-      "9e02b3",
-      "d9add2"
-     ],
-     "parse_ids": [
-      "17f027",
-      "9e02b3",
-      "d9add2"
-     ]
-    },
+    "cited": {"summary_ids": ["17f027", "9e02b3", "d9add2"], "parse_ids": ["17f027", "9e02b3", "d9add2"]},
     "rule": "through-summaries",
-    "nodes": [
-     "answer",
-     "summary:2:17f027",
-     "summary:2:9e02b3",
-     "summary:2:d9add2",
-     "parse:17f027",
-     "parse:9e02b3",
-     "parse:d9add2",
-     "summary:1:9e02b3",
-     "summary:1:d9add2",
-     "document:17f027",
-     "document:9e02b3",
-     "summary:1:17f027",
-     "summary:1:964bc2",
-     "document:d9add2",
-     "document:964bc2"
-    ],
+    "nodes": ["answer", "summary:2:17f027", "summary:2:9e02b3", "summary:2:d9add2", "parse:17f027", "parse:9e02b3", "parse:d9add2", "summary:1:9e02b3", "summary:1:d9add2", "document:17f027", "document:9e02b3", "summary:1:17f027", "summary:1:964bc2", "document:d9add2", "document:964bc2"],
     "edges": [
-     [
-      "answer",
-      "summary:2:17f027",
-      "cites"
-     ],
-     [
-      "answer",
-      "summary:2:9e02b3",
-      "cites"
-     ],
-     [
-      "answer",
-      "summary:2:d9add2",
-      "cites"
-     ],
-     [
-      "answer",
-      "parse:17f027",
-      "cites"
-     ],
-     [
-      "answer",
-      "parse:9e02b3",
-      "cites"
-     ],
-     [
-      "answer",
-      "parse:d9add2",
-      "cites"
-     ],
-     [
-      "summary:2:17f027",
-      "summary:1:9e02b3",
-      "cites"
-     ],
-     [
-      "summary:2:17f027",
-      "summary:1:d9add2",
-      "cites"
-     ],
-     [
-      "summary:2:17f027",
-      "document:17f027",
-      "summarizes"
-     ],
-     [
-      "summary:2:9e02b3",
-      "summary:1:d9add2",
-      "cites"
-     ],
-     [
-      "summary:2:9e02b3",
-      "document:9e02b3",
-      "summarizes"
-     ],
-     [
-      "summary:2:d9add2",
-      "summary:1:17f027",
-      "cites"
-     ],
-     [
-      "summary:2:d9add2",
-      "summary:1:964bc2",
-      "cites"
-     ],
-     [
-      "summary:2:d9add2",
-      "summary:1:9e02b3",
-      "cites"
-     ],
-     [
-      "summary:2:d9add2",
-      "document:d9add2",
-      "summarizes"
-     ],
-     [
-      "summary:1:9e02b3",
-      "document:9e02b3",
-      "summarizes"
-     ],
-     [
-      "summary:1:d9add2",
-      "document:d9add2",
-      "summarizes"
-     ],
-     [
-      "summary:1:17f027",
-      "document:17f027",
-      "summarizes"
-     ],
-     [
-      "summary:1:964bc2",
-      "document:964bc2",
-      "summarizes"
-     ]
+     ["answer", "summary:2:17f027", "cites"],
+     ["answer", "summary:2:9e02b3", "cites"],
+     ["answer", "summary:2:d9add2", "cites"],
+     ["answer", "parse:17f027", "cites"],
+     ["answer", "parse:9e02b3", "cites"],
+     ["answer", "parse:d9add2", "cites"],
+     ["summary:2:17f027", "summary:1:9e02b3", "cites"],
+     ["summary:2:17f027", "summary:1:d9add2", "cites"],
+     ["summary:2:17f027", "document:17f027", "summarizes"],
+     ["summary:2:9e02b3", "summary:1:d9add2", "cites"],
+     ["summary:2:9e02b3", "document:9e02b3", "summarizes"],
+     ["summary:2:d9add2", "summary:1:17f027", "cites"],
+     ["summary:2:d9add2", "summary:1:964bc2", "cites"],
+     ["summary:2:d9add2", "summary:1:9e02b3", "cites"],
+     ["summary:2:d9add2", "document:d9add2", "summarizes"],
+     ["summary:1:9e02b3", "document:9e02b3", "summarizes"],
+     ["summary:1:d9add2", "document:d9add2", "summarizes"],
+     ["summary:1:17f027", "document:17f027", "summarizes"],
+     ["summary:1:964bc2", "document:964bc2", "summarizes"]
     ],
-    "documents": [
-     {
-      "document": "17f027",
-      "name": "0"
-     },
-     {
-      "document": "964bc2",
-      "name": "1"
-     },
-     {
-      "document": "9e02b3",
-      "name": "2"
-     },
-     {
-      "document": "d9add2",
-      "name": "3"
-     }
-    ],
+    "documents": [{"document": "17f027", "name": "0"}, {"document": "964bc2", "name": "1"}, {"document": "9e02b3", "name": "2"}, {"document": "d9add2", "name": "3"}],
     "quotes": [
-     {
-      "document": "17f027",
-      "name": "0",
-      "start": 45,
-      "end": 88,
-      "text": "Equipment incidents logged this quarter: 5.",
-      "document_text": "Equipment incidents logged this quarter: 5.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "17f027",
-      "name": "0",
-      "start": 141,
-      "end": 218,
-      "text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "964bc2",
-      "name": "1",
-      "start": 45,
-      "end": 88,
-      "text": "Equipment incidents logged this quarter: 9.",
-      "document_text": "Equipment incidents logged this quarter: 9.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "964bc2",
-      "name": "1",
-      "start": 136,
-      "end": 213,
-      "text": "Planned maintenance at this site is carried out under contractor code CT-204.",
-      "document_text": "Planned maintenance at this site is carried out under contractor code CT-204.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "9e02b3",
-      "name": "2",
-      "start": 45,
-      "end": 88,
-      "text": "Equipment incidents logged this quarter: 6.",
-      "document_text": "Equipment incidents logged this quarter: 6.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "9e02b3",
-      "name": "2",
-      "start": 164,
-      "end": 241,
-      "text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "d9add2",
-      "name": "3",
-      "start": 54,
-      "end": 127,
-      "text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance",
-      "document_text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "d9add2",
-      "name": "3",
-      "start": 128,
-      "end": 189,
-      "text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air",
-      "document_text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "d9add2",
-      "name": "3",
-      "start": 248,
-      "end": 328,
-      "text": "Codes are used in site paperwork; the registry is the authority for the mapping.",
-      "document_text": "Codes are used in site paperwork; the registry is the authority for the mapping.",
-      "match": "exact",
-      "score": null
-     }
+     {"document": "17f027", "name": "0", "start": 45, "end": 88, "text": "Equipment incidents logged this quarter: 5.", "document_text": "Equipment incidents logged this quarter: 5.", "match": "exact", "score": null},
+     {"document": "17f027", "name": "0", "start": 141, "end": 218, "text": "Planned maintenance at this site is carried out under contractor code CT-118.", "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.", "match": "exact", "score": null},
+     {"document": "964bc2", "name": "1", "start": 45, "end": 88, "text": "Equipment incidents logged this quarter: 9.", "document_text": "Equipment incidents logged this quarter: 9.", "match": "exact", "score": null},
+     {"document": "964bc2", "name": "1", "start": 136, "end": 213, "text": "Planned maintenance at this site is carried out under contractor code CT-204.", "document_text": "Planned maintenance at this site is carried out under contractor code CT-204.", "match": "exact", "score": null},
+     {"document": "9e02b3", "name": "2", "start": 45, "end": 88, "text": "Equipment incidents logged this quarter: 6.", "document_text": "Equipment incidents logged this quarter: 6.", "match": "exact", "score": null},
+     {"document": "9e02b3", "name": "2", "start": 164, "end": 241, "text": "Planned maintenance at this site is carried out under contractor code CT-118.", "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.", "match": "exact", "score": null},
+     {"document": "d9add2", "name": "3", "start": 54, "end": 127, "text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance", "document_text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance", "match": "exact", "score": null},
+     {"document": "d9add2", "name": "3", "start": 128, "end": 189, "text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air", "document_text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air", "match": "exact", "score": null},
+     {"document": "d9add2", "name": "3", "start": 248, "end": 328, "text": "Codes are used in site paperwork; the registry is the authority for the mapping.", "document_text": "Codes are used in site paperwork; the registry is the authority for the mapping.", "match": "exact", "score": null}
     ]
    },
    "claims": [],
    "evidence_trail": {
     "from": "trail",
-    "documents": [
-     {
-      "document": "17f027",
-      "name": "0"
-     },
-     {
-      "document": "964bc2",
-      "name": "1"
-     },
-     {
-      "document": "9e02b3",
-      "name": "2"
-     },
-     {
-      "document": "d9add2",
-      "name": "3"
-     }
-    ],
+    "documents": [{"document": "17f027", "name": "0"}, {"document": "964bc2", "name": "1"}, {"document": "9e02b3", "name": "2"}, {"document": "d9add2", "name": "3"}],
     "quotes": [
-     {
-      "document": "17f027",
-      "name": "0",
-      "start": 45,
-      "end": 88,
-      "text": "Equipment incidents logged this quarter: 5.",
-      "document_text": "Equipment incidents logged this quarter: 5.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "17f027",
-      "name": "0",
-      "start": 141,
-      "end": 218,
-      "text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "964bc2",
-      "name": "1",
-      "start": 45,
-      "end": 88,
-      "text": "Equipment incidents logged this quarter: 9.",
-      "document_text": "Equipment incidents logged this quarter: 9.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "964bc2",
-      "name": "1",
-      "start": 136,
-      "end": 213,
-      "text": "Planned maintenance at this site is carried out under contractor code CT-204.",
-      "document_text": "Planned maintenance at this site is carried out under contractor code CT-204.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "9e02b3",
-      "name": "2",
-      "start": 45,
-      "end": 88,
-      "text": "Equipment incidents logged this quarter: 6.",
-      "document_text": "Equipment incidents logged this quarter: 6.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "9e02b3",
-      "name": "2",
-      "start": 164,
-      "end": 241,
-      "text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "d9add2",
-      "name": "3",
-      "start": 54,
-      "end": 127,
-      "text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance",
-      "document_text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "d9add2",
-      "name": "3",
-      "start": 128,
-      "end": 189,
-      "text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air",
-      "document_text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "d9add2",
-      "name": "3",
-      "start": 248,
-      "end": 328,
-      "text": "Codes are used in site paperwork; the registry is the authority for the mapping.",
-      "document_text": "Codes are used in site paperwork; the registry is the authority for the mapping.",
-      "match": "exact",
-      "score": null
-     }
+     {"document": "17f027", "name": "0", "start": 45, "end": 88, "text": "Equipment incidents logged this quarter: 5.", "document_text": "Equipment incidents logged this quarter: 5.", "match": "exact", "score": null},
+     {"document": "17f027", "name": "0", "start": 141, "end": 218, "text": "Planned maintenance at this site is carried out under contractor code CT-118.", "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.", "match": "exact", "score": null},
+     {"document": "964bc2", "name": "1", "start": 45, "end": 88, "text": "Equipment incidents logged this quarter: 9.", "document_text": "Equipment incidents logged this quarter: 9.", "match": "exact", "score": null},
+     {"document": "964bc2", "name": "1", "start": 136, "end": 213, "text": "Planned maintenance at this site is carried out under contractor code CT-204.", "document_text": "Planned maintenance at this site is carried out under contractor code CT-204.", "match": "exact", "score": null},
+     {"document": "9e02b3", "name": "2", "start": 45, "end": 88, "text": "Equipment incidents logged this quarter: 6.", "document_text": "Equipment incidents logged this quarter: 6.", "match": "exact", "score": null},
+     {"document": "9e02b3", "name": "2", "start": 164, "end": 241, "text": "Planned maintenance at this site is carried out under contractor code CT-118.", "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.", "match": "exact", "score": null},
+     {"document": "d9add2", "name": "3", "start": 54, "end": 127, "text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance", "document_text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance", "match": "exact", "score": null},
+     {"document": "d9add2", "name": "3", "start": 128, "end": 189, "text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air", "document_text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air", "match": "exact", "score": null},
+     {"document": "d9add2", "name": "3", "start": 248, "end": 328, "text": "Codes are used in site paperwork; the registry is the authority for the mapping.", "document_text": "Codes are used in site paperwork; the registry is the authority for the mapping.", "match": "exact", "score": null}
     ]
    }
   },
-  "totals": {
-   "tokens": 3288,
-   "usd": 0.004525500000000001
-  }
+  "totals": {"tokens": 3288, "usd": 0.004525500000000001}
  },
  {
   "question": "How many incidents did Merrow Facilities Group's sites log?",
@@ -1873,334 +671,56 @@
   "text": "Merrow Facilities Group's site(s) logged 9 equipment incidents in Q3.",
   "provenance": {
    "relevant_trail": {
-    "cited": {
-     "summary_ids": [
-      "964bc2",
-      "d9add2"
-     ],
-     "parse_ids": [
-      "964bc2",
-      "d9add2"
-     ]
-    },
+    "cited": {"summary_ids": ["964bc2", "d9add2"], "parse_ids": ["964bc2", "d9add2"]},
     "rule": "through-summaries",
-    "nodes": [
-     "answer",
-     "summary:2:964bc2",
-     "summary:2:d9add2",
-     "parse:964bc2",
-     "parse:d9add2",
-     "summary:1:d9add2",
-     "document:964bc2",
-     "summary:1:17f027",
-     "summary:1:964bc2",
-     "summary:1:9e02b3",
-     "document:d9add2",
-     "document:17f027",
-     "document:9e02b3"
-    ],
+    "nodes": ["answer", "summary:2:964bc2", "summary:2:d9add2", "parse:964bc2", "parse:d9add2", "summary:1:d9add2", "document:964bc2", "summary:1:17f027", "summary:1:964bc2", "summary:1:9e02b3", "document:d9add2", "document:17f027", "document:9e02b3"],
     "edges": [
-     [
-      "answer",
-      "summary:2:964bc2",
-      "cites"
-     ],
-     [
-      "answer",
-      "summary:2:d9add2",
-      "cites"
-     ],
-     [
-      "answer",
-      "parse:964bc2",
-      "cites"
-     ],
-     [
-      "answer",
-      "parse:d9add2",
-      "cites"
-     ],
-     [
-      "summary:2:964bc2",
-      "summary:1:d9add2",
-      "cites"
-     ],
-     [
-      "summary:2:964bc2",
-      "document:964bc2",
-      "summarizes"
-     ],
-     [
-      "summary:2:d9add2",
-      "summary:1:17f027",
-      "cites"
-     ],
-     [
-      "summary:2:d9add2",
-      "summary:1:964bc2",
-      "cites"
-     ],
-     [
-      "summary:2:d9add2",
-      "summary:1:9e02b3",
-      "cites"
-     ],
-     [
-      "summary:2:d9add2",
-      "document:d9add2",
-      "summarizes"
-     ],
-     [
-      "summary:1:d9add2",
-      "document:d9add2",
-      "summarizes"
-     ],
-     [
-      "summary:1:17f027",
-      "document:17f027",
-      "summarizes"
-     ],
-     [
-      "summary:1:964bc2",
-      "document:964bc2",
-      "summarizes"
-     ],
-     [
-      "summary:1:9e02b3",
-      "document:9e02b3",
-      "summarizes"
-     ]
+     ["answer", "summary:2:964bc2", "cites"],
+     ["answer", "summary:2:d9add2", "cites"],
+     ["answer", "parse:964bc2", "cites"],
+     ["answer", "parse:d9add2", "cites"],
+     ["summary:2:964bc2", "summary:1:d9add2", "cites"],
+     ["summary:2:964bc2", "document:964bc2", "summarizes"],
+     ["summary:2:d9add2", "summary:1:17f027", "cites"],
+     ["summary:2:d9add2", "summary:1:964bc2", "cites"],
+     ["summary:2:d9add2", "summary:1:9e02b3", "cites"],
+     ["summary:2:d9add2", "document:d9add2", "summarizes"],
+     ["summary:1:d9add2", "document:d9add2", "summarizes"],
+     ["summary:1:17f027", "document:17f027", "summarizes"],
+     ["summary:1:964bc2", "document:964bc2", "summarizes"],
+     ["summary:1:9e02b3", "document:9e02b3", "summarizes"]
     ],
-    "documents": [
-     {
-      "document": "17f027",
-      "name": "0"
-     },
-     {
-      "document": "964bc2",
-      "name": "1"
-     },
-     {
-      "document": "9e02b3",
-      "name": "2"
-     },
-     {
-      "document": "d9add2",
-      "name": "3"
-     }
-    ],
+    "documents": [{"document": "17f027", "name": "0"}, {"document": "964bc2", "name": "1"}, {"document": "9e02b3", "name": "2"}, {"document": "d9add2", "name": "3"}],
     "quotes": [
-     {
-      "document": "17f027",
-      "name": "0",
-      "start": 45,
-      "end": 88,
-      "text": "Equipment incidents logged this quarter: 5.",
-      "document_text": "Equipment incidents logged this quarter: 5.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "17f027",
-      "name": "0",
-      "start": 141,
-      "end": 218,
-      "text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "964bc2",
-      "name": "1",
-      "start": 45,
-      "end": 88,
-      "text": "Equipment incidents logged this quarter: 9.",
-      "document_text": "Equipment incidents logged this quarter: 9.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "964bc2",
-      "name": "1",
-      "start": 136,
-      "end": 213,
-      "text": "Planned maintenance at this site is carried out under contractor code CT-204.",
-      "document_text": "Planned maintenance at this site is carried out under contractor code CT-204.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "9e02b3",
-      "name": "2",
-      "start": 45,
-      "end": 88,
-      "text": "Equipment incidents logged this quarter: 6.",
-      "document_text": "Equipment incidents logged this quarter: 6.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "9e02b3",
-      "name": "2",
-      "start": 164,
-      "end": 241,
-      "text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "d9add2",
-      "name": "3",
-      "start": 54,
-      "end": 127,
-      "text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance",
-      "document_text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "d9add2",
-      "name": "3",
-      "start": 128,
-      "end": 189,
-      "text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air",
-      "document_text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "d9add2",
-      "name": "3",
-      "start": 248,
-      "end": 328,
-      "text": "Codes are used in site paperwork; the registry is the authority for the mapping.",
-      "document_text": "Codes are used in site paperwork; the registry is the authority for the mapping.",
-      "match": "exact",
-      "score": null
-     }
+     {"document": "17f027", "name": "0", "start": 45, "end": 88, "text": "Equipment incidents logged this quarter: 5.", "document_text": "Equipment incidents logged this quarter: 5.", "match": "exact", "score": null},
+     {"document": "17f027", "name": "0", "start": 141, "end": 218, "text": "Planned maintenance at this site is carried out under contractor code CT-118.", "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.", "match": "exact", "score": null},
+     {"document": "964bc2", "name": "1", "start": 45, "end": 88, "text": "Equipment incidents logged this quarter: 9.", "document_text": "Equipment incidents logged this quarter: 9.", "match": "exact", "score": null},
+     {"document": "964bc2", "name": "1", "start": 136, "end": 213, "text": "Planned maintenance at this site is carried out under contractor code CT-204.", "document_text": "Planned maintenance at this site is carried out under contractor code CT-204.", "match": "exact", "score": null},
+     {"document": "9e02b3", "name": "2", "start": 45, "end": 88, "text": "Equipment incidents logged this quarter: 6.", "document_text": "Equipment incidents logged this quarter: 6.", "match": "exact", "score": null},
+     {"document": "9e02b3", "name": "2", "start": 164, "end": 241, "text": "Planned maintenance at this site is carried out under contractor code CT-118.", "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.", "match": "exact", "score": null},
+     {"document": "d9add2", "name": "3", "start": 54, "end": 127, "text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance", "document_text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance", "match": "exact", "score": null},
+     {"document": "d9add2", "name": "3", "start": 128, "end": 189, "text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air", "document_text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air", "match": "exact", "score": null},
+     {"document": "d9add2", "name": "3", "start": 248, "end": 328, "text": "Codes are used in site paperwork; the registry is the authority for the mapping.", "document_text": "Codes are used in site paperwork; the registry is the authority for the mapping.", "match": "exact", "score": null}
     ]
    },
    "claims": [],
    "evidence_trail": {
     "from": "trail",
-    "documents": [
-     {
-      "document": "17f027",
-      "name": "0"
-     },
-     {
-      "document": "964bc2",
-      "name": "1"
-     },
-     {
-      "document": "9e02b3",
-      "name": "2"
-     },
-     {
-      "document": "d9add2",
-      "name": "3"
-     }
-    ],
+    "documents": [{"document": "17f027", "name": "0"}, {"document": "964bc2", "name": "1"}, {"document": "9e02b3", "name": "2"}, {"document": "d9add2", "name": "3"}],
     "quotes": [
-     {
-      "document": "17f027",
-      "name": "0",
-      "start": 45,
-      "end": 88,
-      "text": "Equipment incidents logged this quarter: 5.",
-      "document_text": "Equipment incidents logged this quarter: 5.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "17f027",
-      "name": "0",
-      "start": 141,
-      "end": 218,
-      "text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "964bc2",
-      "name": "1",
-      "start": 45,
-      "end": 88,
-      "text": "Equipment incidents logged this quarter: 9.",
-      "document_text": "Equipment incidents logged this quarter: 9.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "964bc2",
-      "name": "1",
-      "start": 136,
-      "end": 213,
-      "text": "Planned maintenance at this site is carried out under contractor code CT-204.",
-      "document_text": "Planned maintenance at this site is carried out under contractor code CT-204.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "9e02b3",
-      "name": "2",
-      "start": 45,
-      "end": 88,
-      "text": "Equipment incidents logged this quarter: 6.",
-      "document_text": "Equipment incidents logged this quarter: 6.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "9e02b3",
-      "name": "2",
-      "start": 164,
-      "end": 241,
-      "text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "d9add2",
-      "name": "3",
-      "start": 54,
-      "end": 127,
-      "text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance",
-      "document_text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "d9add2",
-      "name": "3",
-      "start": 128,
-      "end": 189,
-      "text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air",
-      "document_text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air",
-      "match": "exact",
-      "score": null
-     },
-     {
-      "document": "d9add2",
-      "name": "3",
-      "start": 248,
-      "end": 328,
-      "text": "Codes are used in site paperwork; the registry is the authority for the mapping.",
-      "document_text": "Codes are used in site paperwork; the registry is the authority for the mapping.",
-      "match": "exact",
-      "score": null
-     }
+     {"document": "17f027", "name": "0", "start": 45, "end": 88, "text": "Equipment incidents logged this quarter: 5.", "document_text": "Equipment incidents logged this quarter: 5.", "match": "exact", "score": null},
+     {"document": "17f027", "name": "0", "start": 141, "end": 218, "text": "Planned maintenance at this site is carried out under contractor code CT-118.", "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.", "match": "exact", "score": null},
+     {"document": "964bc2", "name": "1", "start": 45, "end": 88, "text": "Equipment incidents logged this quarter: 9.", "document_text": "Equipment incidents logged this quarter: 9.", "match": "exact", "score": null},
+     {"document": "964bc2", "name": "1", "start": 136, "end": 213, "text": "Planned maintenance at this site is carried out under contractor code CT-204.", "document_text": "Planned maintenance at this site is carried out under contractor code CT-204.", "match": "exact", "score": null},
+     {"document": "9e02b3", "name": "2", "start": 45, "end": 88, "text": "Equipment incidents logged this quarter: 6.", "document_text": "Equipment incidents logged this quarter: 6.", "match": "exact", "score": null},
+     {"document": "9e02b3", "name": "2", "start": 164, "end": 241, "text": "Planned maintenance at this site is carried out under contractor code CT-118.", "document_text": "Planned maintenance at this site is carried out under contractor code CT-118.", "match": "exact", "score": null},
+     {"document": "d9add2", "name": "3", "start": 54, "end": 127, "text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance", "document_text": "CT-118 .... Halloran Services Ltd — mechanical and electrical maintenance", "match": "exact", "score": null},
+     {"document": "d9add2", "name": "3", "start": 128, "end": 189, "text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air", "document_text": "CT-204 .... Merrow Facilities Group — HVAC and compressed air", "match": "exact", "score": null},
+     {"document": "d9add2", "name": "3", "start": 248, "end": 328, "text": "Codes are used in site paperwork; the registry is the authority for the mapping.", "document_text": "Codes are used in site paperwork; the registry is the authority for the mapping.", "match": "exact", "score": null}
     ]
    }
   },
-  "totals": {
-   "tokens": 3353,
-   "usd": 0.00012084
-  }
+  "totals": {"tokens": 3353, "usd": 0.00012084}
  }
 ];
 
@@ -2448,17 +968,21 @@
   const NOT_TEXT = 'R3Trace reads text, PDF, Word (.docx) and HTML files: save as one of those, then add again.';
   const OLD_WORD = "R3Trace reads Word's .docx, not the older .doc: save as .docx, PDF or text, then add again.";
   const ASK_WHEN_DONE = 'this tab is still answering; ask once it has finished';
-  // The note over the chat of a tab opened to run a question another tab's run couldn't answer.
-  const RERUN_NOTE = 'The new question is re-running the pipeline as the information is not available!';
+  const SERVER_UNAVAILABLE = 'Server unavailable. Add it again in settings or pick another model.';
+  // A failed check tells us nothing about what the documents cover.
+  /** @param {Run} run */
+  const rerunNote = (run) => run.checkFailed
+    ? 'The answerability check failed. R3Trace is running the question again over all the documents.'
+    : 'The new question is re-running the pipeline as the information is not available!';
   // The line that question's turn ends on in the tab it was asked in; NEW_TAB_LINK in it links to the tab opened.
   const RUNS_IN_NEW_TAB = 'The information is not available here, so the question runs in a new tab.';
+  const CHECK_FAILED = 'The answerability check failed, so the question runs in a new tab.';
   const NEW_TAB_LINK = 'new tab';
   // The prototype can't ask a model whether its run can answer: it judges a question answerable when a word of it, of
   // four letters or more, is in a summary or a record the check would be shown.
   const CHECKED_WORD = /[\p{L}\p{N}]{4,}/gu;
   /** @param {Tab} tab */
   const tabStillGoing = (tab) => `tab ${tabNumber(tab)} is still going; close it once it has finished`;
-  const ENDINGS = new Set(['run_finished', 'run_failed', 'ask_finished', 'ask_failed']);
   const STOPPING = 'stopping · the call in flight finishes first';
   const CONTINUE = 'continue';
   const CONTINUE_NOTE = ' · from where it left off';
@@ -2718,8 +1242,7 @@
     // recorded run needs.
     tabs: [],
     shown: newTab(live || savedBlock ? [] : SAMPLE_FILES),
-    // The streams open on r3trace app, a run's events or an ask's: each `{ kind, tab, job, stopping }`, with
-    // the run or ask as `job`, dropped once closed.
+    // A run's or an ask's event stream stays here until it closes.
     streams: new Set(),
     selected: null,
     hovered: null,
@@ -3014,18 +1537,22 @@
     }
   }
 
-  // Hands each of a run's or an ask's events to `onEvent`, and returns the last; a stream that stops before its last
-  // event lost the server.
-  /** @param {string} path @param {(event: ServerEvent) => void} onEvent */
-  async function follow(path, onEvent) {
-    const response = await api(path);
+  // Start the job, then follow its events through its own terminal event. A stop pressed before the
+  // job's id comes back is sent as soon as it does.
+  /** @param {Stream} stream @param {string} path @param {object} body @param {(event: ServerEvent) => void} onEvent */
+  async function follow(stream, path, body, onEvent) {
+    const { kind, job } = stream;
+    const started = await api(path, { method: 'POST', body });
+    job.id = (await started.json())[`${kind}_id`];
+    if (stream.stopping) sendCancel(stream);
+    const response = await api(`/api/${kind}s/${job.id}/events`);
     /** @type {ServerEvent | null} */
     let last = null;
     for await (const event of serverEvents(/** @type {ReadableStream<BufferSource>} */ (response.body))) {
       last = event;
       onEvent(event);
     }
-    if (!last || !ENDINGS.has(last.type)) throw lostConnection();
+    if (!last || (last.type !== `${kind}_finished` && last.type !== `${kind}_failed`)) throw lostConnection();
     return last;
   }
 
@@ -3036,7 +1563,7 @@
 
   /** @param {Stream['kind']} kind @param {Tab} tab @param {Stream['job']} job @returns {Stream} */
   function openStream(kind, tab, job) {
-    const stream = { kind, tab, job, stopping: false };
+    const stream = { kind, tab, job, stopping: false, rerunVetoed: false };
     state.streams.add(stream);
     return stream;
   }
@@ -3053,18 +1580,13 @@
   /** @param {Tab} tab */
   const toStop = (tab) => streamsOf(tab).filter((stream) => !stream.stopping);
 
-  // A stop pressed before the job's id has come back is sent as soon as it does.
   /** @param {Stream} stream */
   function stopJob(stream) {
+    // Even a refused cancel must not start a second job on the user's behalf.
+    if (stream.kind === 'ask') stream.rerunVetoed = true;
     stream.stopping = true;
     showStatus(stream.tab);
     if (stream.job.id) sendCancel(stream);
-  }
-
-  /** @param {Stream} stream @param {string} id */
-  function jobStarted(stream, id) {
-    stream.job.id = id;
-    if (stream.stopping) sendCancel(stream);
   }
 
   // From the 202 on, r3trace sends no new model call, and the stream ends with the job's last event.
@@ -4233,15 +2755,16 @@
     return el;
   }
 
-  // A tab's trail parts still in the page; the rest go, so that closed popups' parts don't pile up.
+  // Release the old view's documents and callbacks as soon as the view changes, even if the trail never changes again.
+  /** @param {Element} view @param {...Child} children */
+  function fillTrailView(view, ...children) {
+    fill(view, ...children);
+    for (const el of trailParts.keys()) if (!el.isConnected) trailParts.delete(el);
+  }
+
   /** @param {Tab} tab */
-  function trailPartsOf(tab) {
-    const parts = [];
-    for (const [el, part] of trailParts) {
-      if (!el.isConnected) trailParts.delete(el);
-      else if (part.tab === tab) parts.push({ el, ...part });
-    }
-    return parts;
+  function* trailPartsOf(tab) {
+    for (const [el, part] of trailParts) if (part.tab === tab) yield { el, ...part };
   }
 
   /** @param {Tab} tab */
@@ -5399,7 +3922,7 @@
     inspector.setAttribute('aria-label', nodeName(state.shown, id));
     inspector.classList.toggle('wide', kind === 'schema' || kind === 'parsed');
     const title = [h('span', { class: kind === 'answer' ? 'g accent' : 'g' }, '● '), nodeName(state.shown, id)];
-    fill(inspector, popupHead(title, () => closeInspector(true)), inspectorBody(id, at));
+    fillTrailView(inspector, popupHead(title, () => closeInspector(true)), inspectorBody(id, at));
     positionInspector();
     /** @type {HTMLElement | null} */
     const flashed = inspector.querySelector('.flash');
@@ -5426,6 +3949,7 @@
     const had = inspector.contains(document.activeElement);
     const node = state.shown.nodes.get(/** @type {string} */ (state.selected));
     inspector.hidden = true;
+    fillTrailView(inspector);
     state.selected = null;
     setClaim('inspected', null);
     refreshHighlight();
@@ -5713,6 +4237,7 @@
   function readyStatus() {
     if (state.shown.run) return;
     if (connectionProblem) return errorStatus(connectionProblem);
+    if (live && missingServer(pickedEndpoint())) return setStatus(SERVER_UNAVAILABLE);
     if (!state.shown.files.length) return setStatus(readingOr(state.shown, NO_FILES));
     setStatus(`${fileCount()} ready · ${mode.nextRun(questionEl.value.trim())}`);
   }
@@ -5777,6 +4302,7 @@
   // A tab takes one ask at a time: another waits for the one it is checking or answering, and a refused question stays
   // in the box.
   function refusal() {
+    if (live && missingServer(pickedEndpoint())) return SERVER_UNAVAILABLE;
     if (!finished(state.shown)) return state.shown.files.length ? mode.refuseFiles(state.shown.files) : null;
     return streaming('ask', state.shown) ? ASK_WHEN_DONE : null;
   }
@@ -5917,6 +4443,11 @@
   function settle(tab, narr, id) {
     const { run } = tab;
     const [kind] = /** @type {[StageKind, number | null]} */ (splitId(id));
+    // A continue can replay a completed call without its start.
+    if (!tab.nodes.has(shownAs(tab, id))) {
+      beginStage(tab, narr, kind);
+      appear(tab, id);
+    }
     settleNode(tab, id, { empty: isVoid(run, id) });
     showCites(tab, id);
     narr.logAs(id, 'sub', settledLine(run, id), { node: id });
@@ -6361,17 +4892,9 @@
         settle(tab, narr, `parsed-${doc(event.doc_id)}`);
         break;
       case 'reasoning_finished':
-        Object.assign(run.answers[0], { text: event.answer, provenance: provenanceOf(run, event.provenance) });
-        showAnswer(tab, narr);
-        lightRun(tab);
-        break;
       case 'claims_started':
-        startLinking(tab, RUN_ANSWER);
-        tabStatus(tab, `running · ${LINKING_STEP}`);
-        break;
       case 'claims_finished':
-        run.answers[0].claims = event.claims;
-        showLinks(tab, RUN_ANSWER);
+        drawAnswerEvent(tab, narr, RUN_ANSWER, event);
         break;
       case 'run_finished':
         run.totals = withChecked(totalsOf(event), run.checked);
@@ -6380,6 +4903,24 @@
       case 'run_failed':
         failRun(tab, narr, endingOf(stopping(tab), event));
         break;
+    }
+  }
+
+  // A run and each ask over it land and link their answers the same way.
+  /** @param {RunTab} tab @param {Narrator} narr @param {string} id @param {ServerEvent} event */
+  function drawAnswerEvent(tab, narr, id, event) {
+    const answer = answerAt(tab.run, id);
+    if (event.type === 'reasoning_finished') {
+      Object.assign(answer, { text: event.answer, provenance: provenanceOf(tab.run, event.provenance) });
+      showAnswer(tab, narr, id);
+      if (id === RUN_ANSWER) lightRun(tab);
+      else lightLanded(tab, id);
+    } else if (event.type === 'claims_started') {
+      startLinking(tab, id);
+      if (id === RUN_ANSWER) tabStatus(tab, `running · ${LINKING_STEP}`);
+    } else if (event.type === 'claims_finished') {
+      answer.claims = event.claims;
+      showLinks(tab, id);
     }
   }
 
@@ -6465,9 +5006,7 @@
     /** @type {string | undefined} */
     let code;
     try {
-      const started = await api(path, { method: 'POST', body });
-      jobStarted(stream, (await started.json()).run_id);
-      const last = await follow(`/api/runs/${run.id}/events`, (event) => {
+      const last = await follow(stream, path, body, (event) => {
         if (event.type === 'run_failed' && event.code) refuse(event.error);
         else drawEvent(tab, narr, event);
       });
@@ -6527,6 +5066,7 @@
     // Its node, once the check has found the run can answer it.
     let id = '';
     let unanswerable = false;
+    let checkFailed = false;
     let toNewTab = false;
     // An ask leaves the status alone, but its stop was asked for there: once that has ended, the status
     // says so until it next changes, and the tab keeps its run's own line.
@@ -6539,23 +5079,14 @@
     };
     /** @param {ServerEvent} event */
     const onEvent = (event) => {
-      if (event.type === 'answerable_finished') unanswerable = !event.answerable;
-      if (event.type === 'answerable_finished' && event.answerable && !stream.stopping) {
-        id = addAsk(tab, ask);
-        narr.log('main', `asking · ${model}`);
-      }
-      // A stop pressed before the check came back adds no node, so nothing lands on one.
-      if (event.type === 'reasoning_finished' && id) {
-        Object.assign(ask, { text: event.answer, provenance: provenanceOf(run, event.provenance) });
-        showAnswer(tab, narr, id);
-        lightLanded(tab, id);
-      }
-      if (event.type === 'claims_started' && id) startLinking(tab, id);
-      if (event.type === 'claims_finished' && id) {
-        ask.claims = event.claims;
-        showLinks(tab, id);
-      }
-      if (event.type === 'ask_finished') {
+      if (event.type === 'answerable_finished') {
+        unanswerable = !event.answerable;
+        checkFailed = event.unusable != null;
+        if (event.answerable && !stream.stopping) {
+          id = addAsk(tab, ask);
+          narr.log('main', `asking · ${model}`);
+        }
+      } else if (event.type === 'ask_finished') {
         ask.totals = totalsOf(event);
         if (unanswerable) {
           toNewTab = true;
@@ -6566,32 +5097,31 @@
           failed({ outcome: 'stopped', error: '' });
           stopped = 'ask stopped';
         }
-      }
-      if (event.type === 'ask_failed') {
-        unanswerable = false;
+      } else if (event.type === 'ask_failed') {
         const ending = endingOf(stream.stopping, event);
         failed(ending);
         if (stream.stopping) stopped = `ask ${ending.outcome}`;
+      } else if (id) {
+        // A stop pressed before the check came back adds no node, so nothing lands on one.
+        drawAnswerEvent(tab, narr, id, event);
       }
     };
     try {
-      const asked = await api(`/api/runs/${run.id}/asks`, { method: 'POST', body: { question, model, endpoint, ...capped(cap) } });
-      jobStarted(stream, (await asked.json()).ask_id);
-      await follow(`/api/asks/${ask.id}/events`, onEvent);
+      await follow(stream, `/api/runs/${run.id}/asks`, { question, model, endpoint, ...capped(cap) }, onEvent);
     } catch (error) {
       toNewTab = false;
       failed({ outcome: 'failed', error: explain(error, /** @type {Error} */ (error).message, 'the ask stopped') });
     } finally {
       closeStream(stream);
       if (id) stopLinking(tab, id);
-      if (toNewTab && stream.stopping) {
+      if (toNewTab && stream.rerunVetoed) {
         toNewTab = false;
         failed({ outcome: 'stopped', error: '' });
         stopped = 'ask stopped';
       }
       if (stopped && tab === state.shown && !stopping(tab)) errorStatus(stopped);
     }
-    if (toNewTab) runInNewTab(tab, narr, question, picked, ask.totals ?? undefined);
+    if (toNewTab) runInNewTab(tab, narr, question, picked, { checked: ask.totals ?? undefined, checkFailed });
   }
 
   /** @param {Tab} tab */
@@ -6640,14 +5170,14 @@
 
   // The user follows only if still on the asking tab with no box open over it, and what is typed in the question box
   // goes along unsaved, as a draft left behind would split a sentence being typed.
-  /** @param {RunTab} from @param {Narrator} narr @param {string} question @param {Picks} picked @param {Totals} [checked] */
-  function runInNewTab(from, narr, question, picked, checked) {
+  /** @param {RunTab} from @param {Narrator} narr @param {string} question @param {Picks} picked @param {Pick<Run, 'checked' | 'checkFailed'>} [check] */
+  function runInNewTab(from, narr, question, picked, check = {}) {
     const at = docPositions(from);
     const follows = from === state.shown && !boxOpen();
     const focused = document.activeElement;
     const shownAt = state.shown.button.getBoundingClientRect().left;
     const opened = openFrom(from);
-    const run = { ...mode.newRun(question, opened.files, picked), lit: null, rerun: true, checked };
+    const run = { ...mode.newRun(question, opened.files, picked), lit: null, rerun: true, ...check };
     const tab = Object.assign(opened, { run, turn: addTurn(opened, question) });
     narr.finish(newTabLine(tab, narr.askedId));
     scrollChat(from);
@@ -6656,7 +5186,7 @@
       showTab('chat');
     }
     // The chat's first line, as in a saved tab; where the user follows, it is told once the chat is shown, to be read out.
-    tab.chat.prepend(line('main', RERUN_NOTE, { dim: true }));
+    tab.chat.prepend(line('main', rerunNote(run), { dim: true }));
     playRun(tab, at);
     if (follows) {
       revealTab(tab);
@@ -6670,7 +5200,7 @@
 
   /** @param {Tab} tab @param {string} askedId its question's line in the chat it was asked in */
   function newTabLine(tab, askedId) {
-    const [before, after] = RUNS_IN_NEW_TAB.split(NEW_TAB_LINK);
+    const [before, after] = (tab.run?.checkFailed ? CHECK_FAILED : RUNS_IN_NEW_TAB).split(NEW_TAB_LINK);
     const id = `to-tab-${tab.id}`;
     const show = () => {
       switchTab(tab);
@@ -6885,6 +5415,11 @@
     cancelTimers(tab);
     const i = state.tabs.indexOf(tab);
     state.tabs.splice(i, 1);
+    for (const other of state.tabs) if (other.openedFrom === tab) other.openedFrom = null;
+    // A removed sentence needn't send pointerout or focusout.
+    for (const which of /** @type {const} */ (['hovered', 'focused', 'open', 'inspected'])) {
+      if (litClaims[which]?.tab === tab) litClaims[which] = null;
+    }
     tab.button.remove();
     tab.close.remove();
     tab.chat.remove();
@@ -6977,7 +5512,7 @@
     showTab('files');
     // A folded document is shown by its fold until it is shown in the panel.
     const shown = state.shown.nodes.has(shownAs(state.shown, docId(file)));
-    fill(
+    fillTrailView(
       $('file-view'),
       h('button', { class: 'btn back', type: 'button', id: 'file-back', onclick: closeFile }, '‹ all files'),
       h('div', { class: 'insp-title' }, h('span', { class: 'g' }, '● '), file.name),
@@ -6991,6 +5526,7 @@
 
   function closeFile() {
     $('file-view').hidden = true;
+    fillTrailView($('file-view'));
     $('file-list-view').hidden = false;
   }
 
@@ -7243,16 +5779,23 @@
       const taken = inFolder ? folderTakes(parts, entry.isFile) : 'read';
       if (taken === 'skipped') dropped.skipped += 1;
       if (taken !== 'read') return;
+      const name = inFolder ? parts.join('/') : entry.name;
       if (entry.isFile) {
         const file = await fileOf(/** @type {FileSystemFileEntry} */ (entry));
-        if (!file) dropped.failed.push(inFolder ? parts.join('/') : entry.name);
+        if (!file) dropped.failed.push(name);
         else dropped.files.push(inFolder ? named(file, entry.fullPath) : file);
         return;
       }
       const reader = /** @type {FileSystemDirectoryEntry} */ (entry).createReader();
       for (;;) {
         /** @type {FileSystemEntry[]} */
-        const batch = await new Promise((resolve) => reader.readEntries(resolve, () => resolve([])));
+        let batch;
+        try {
+          batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+        } catch {
+          dropped.failed.push(name);
+          return;
+        }
         if (!batch.length) return;
         for (const child of batch) await walk(child, true);
       }
@@ -7337,7 +5880,7 @@
     }
     renderServers(serversOf(status));
     renderModels();
-    readyStatus();
+    showStatus(state.shown);
   }
 
   // The model picked on a server removed gives way to the default model, not to its name on no server.
@@ -7418,6 +5961,9 @@
   let keysNow = {};
   let keysRead = false;
 
+  /** @param {string | null} endpoint */
+  const missingServer = (endpoint) => keysRead && endpoint !== null && !serversOf(keysNow).some((server) => server.endpoint === endpoint);
+
   // The settings' list and the picker show the saved models on no server or on one set; those on a server removed
   // are kept, to come back with it.
   function renderModels() {
@@ -7428,13 +5974,13 @@
     renderPicker(saved, servers, labels);
   }
 
-  // The remembered model stays listed without its key, as after a reload, but never on a server known to be gone.
+  // A live server lasts only until restart. Its model must never turn into the same name on a hosted provider.
   /** @param {SavedModel[]} saved @param {string[]} servers @param {Map<string, string>} labels */
   function renderPicker(saved, servers, labels) {
     const providers = keyedProviders(keysNow);
     const [rememberedModel, rememberedEndpoint] = parseModelId(readStored(MODEL_KEY) || DEFAULT_MODEL);
-    const gone = keysRead && !/** @type {(string | null)[]} */ (servers).includes(rememberedEndpoint);
-    const remembered = modelId(rememberedModel, gone ? null : rememberedEndpoint);
+    const gone = missingServer(rememberedEndpoint);
+    const remembered = modelId(rememberedModel, !live && gone ? null : rememberedEndpoint);
     /** @param {string} model @param {string | null} [endpoint] @returns {[string, string]} */
     const entry = (model, endpoint) => [modelId(model, endpoint), model];
     const groups = Object.entries(PROVIDERS)
@@ -7455,10 +6001,11 @@
     /** @param {[string, string]} option */
     const option = ([value, text]) => h('option', { value }, text);
     const where = rememberedEndpoint && labels.get(rememberedEndpoint);
-    const unlisted = listed.has(remembered) ? null : option([remembered, where ? `${rememberedModel} · ${where}` : rememberedModel]);
+    const name = live && gone ? `unavailable · ${rememberedModel} · ${rememberedEndpoint}` : where ? `${rememberedModel} · ${where}` : rememberedModel;
+    const unlisted = listed.has(remembered) ? null : option([remembered, name]);
     fill(modelPick, unlisted, allGroups.map(({ label, entries }) => h('optgroup', { label }, entries.map(option))));
     modelPick.value = pick;
-    $('model-hint').hidden = !live || providers.length > 0 || servers.length > 0;
+    $('model-hint').hidden = !live || gone || providers.length > 0 || servers.length > 0;
   }
 
   /** @param {string} model @param {string | null} [endpoint] */
@@ -7467,20 +6014,21 @@
   function onPick() {
     const model = pickedModel();
     if (model) rememberModel(model, pickedEndpoint());
-    readyStatus();
+    showStatus(state.shown);
   }
 
   // Where a model added in the settings runs follows its name, until one is picked for it; `placing` settles once it has.
   let placePicked = false;
   let placing = Promise.resolve();
+  let placement = 0;
 
   function placeModel() {
-    placing = followName(modelAdd.value.trim());
+    placing = followName(modelAdd.value.trim(), ++placement);
   }
 
-  // Answers come back in any order: only the one for the name still typed counts.
-  /** @param {string} model */
-  async function followName(model) {
+  // Answers come back in any order, even for two edits that leave the same name.
+  /** @param {string} model @param {number} generation */
+  async function followName(model, generation) {
     if (!model) placePicked = false;
     if (!model || modelWhere.hidden || placePicked) return;
     // If r3trace app can't answer, which the status then says, the place stays as it is.
@@ -7488,7 +6036,7 @@
       readyStatus();
       return null;
     });
-    if (onServer === null || placePicked || model !== modelAdd.value.trim()) return;
+    if (onServer === null || placePicked || generation !== placement || model !== modelAdd.value.trim()) return;
     const [first] = serversOf(keysNow);
     modelWhere.value = onServer && first ? first.endpoint : OWN_PROVIDER;
   }
@@ -7520,9 +6068,12 @@
   }
 
   async function addModel() {
-    await placing;
-    const model = modelAdd.value.trim();
+    const typed = modelAdd.value;
+    const generation = placement;
+    const model = typed.trim();
     if (!model) return;
+    await placing;
+    if (typed !== modelAdd.value || generation !== placement) return;
     const endpoint = modelWhere.value;
     const id = modelId(model, endpoint);
     const saved = readSavedModels();
@@ -7534,7 +6085,7 @@
   }
 
   // The picker falls back to the default model if `matches` holds for the model picked or the one remembered, which
-  // differ while one remembered on a server that is gone is picked on no server.
+  // can differ in the prototype when a remembered server is gone.
   /** @param {(id: string) => boolean} matches */
   function forgetPick(matches) {
     if ([modelPick.value, readStored(MODEL_KEY) ?? ''].some(matches)) removeStored(MODEL_KEY);
@@ -8124,7 +6675,12 @@
     $('chat-pane').addEventListener('focusout', onClaimFocus);
     // A quote or a document's name opens the document's popup, so the sentence's own popup closes first.
     claimNote.addEventListener('click', (e) => targetOf(e).closest('.quoted button, .quoted-name') && closeClaim(), true);
-    claimNote.addEventListener('toggle', (e) => /** @type {ToggleEvent} */ (e).newState === 'closed' && setClaim('open', null));
+    claimNote.addEventListener('toggle', (e) => {
+      if (/** @type {ToggleEvent} */ (e).newState !== 'closed') return;
+      setClaim('open', null);
+      // The evidence buttons hold the sentence and its tab.
+      claimNote.replaceChildren();
+    });
     $('chat-pane').addEventListener('scroll', placeClaimNote, { capture: true, passive: true });
     window.addEventListener('resize', placeClaimNote);
     $('theme-btn').addEventListener('click', toggleTheme);
@@ -8273,7 +6829,7 @@
       files: files.map(({ name, size, folder }) => ({ name, size, folder })),
       texts: await gzipped(JSON.stringify(files.map((f) => f.text))),
       folders: [...tab.folders],
-      run: { totals: run.totals, answers, rerun: run.rerun },
+      run: { totals: run.totals, answers, rerun: run.rerun, checkFailed: run.checkFailed },
       representation,
     };
   }
@@ -8302,8 +6858,9 @@
   /** @param {string} question */
   function savedName(question) {
     const words = question.toLowerCase().replace(/['’]/g, '').match(/[\p{L}\p{N}]+/gu) ?? [];
-    const stem = words.join('-').slice(0, SAVED_NAME_CHARS + 1);
-    const cut = stem.length > SAVED_NAME_CHARS ? stem.replace(/-?[^-]*$/, '') || stem.slice(0, SAVED_NAME_CHARS) : stem;
+    const chars = [...words.join('-')];
+    const stem = chars.slice(0, SAVED_NAME_CHARS + 1).join('');
+    const cut = chars.length > SAVED_NAME_CHARS ? stem.replace(/-?[^-]*$/, '') || chars.slice(0, SAVED_NAME_CHARS).join('') : stem;
     return `${cut || SAVED_NAME}.html`;
   }
 
@@ -8405,7 +6962,7 @@
     texts: 'string',
     folders: [(pair) => Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string' && typeof pair[1] === 'boolean'],
     // A file saved before the run was drawn from its representation also holds the run as drawn, which isn't read.
-    run: { [OTHER_KEYS]: anything, totals: orNull(TOTALS), answers: [answer], 'rerun?': 'boolean' },
+    run: { [OTHER_KEYS]: anything, totals: orNull(TOTALS), answers: [answer], 'rerun?': 'boolean', 'checkFailed?': 'boolean' },
     representation: {
       'manifest.json': isObject,
       'ids.json': recordOf(isCount),
@@ -8435,33 +6992,51 @@
   function consistent({ files, run, representation: r }) {
     const n = files.length;
     const ids = r['ids.json'];
-    const order = Object.values(ids).sort((a, b) => a - b);
+    const order = Object.values(ids);
     const named = Object.keys(r['names.json']).length === n && Object.keys(ids).every((id) => Object.hasOwn(r['names.json'], id));
     const { rounds } = r['relevance/result.json'];
-    const snippets = rounds.flatMap((round) => round.snippets).every((s) => Object.hasOwn(ids, s.id.split('.')[0]));
     const { parsed, source_docs: sources, provenance, skipped } = r['structuring/parsing/result.json'];
     const sourced = Object.entries(parsed).every(([field, records]) => Object.hasOwn(sources, field) && sources[field].length === records.length && sources[field].every((d) => d < n));
     const cited = run.answers.flatMap((a) => /** @type {Provenance} */ (a.provenance)).flatMap((p) => [...p.summary_ids, ...p.parse_ids]);
-    const perDocument = order.length === n && order.every((d, i) => d === i) && provenance.length === n && (skipped?.length ?? n) === n;
+    const perDocument = order.length === n && new Set(order).size === n && order.every((d) => d < n) && provenance.length === n && (skipped?.length ?? n) === n;
     const after = Object.entries(r['relevance/result.json'].pruned_after ?? {});
     const pruned = after.every(([id, round]) => Object.hasOwn(ids, id) && round >= Math.min(FIRST_PRUNING_ROUND, rounds.length) && round <= rounds.length);
-    const claimed = run.answers.every((a) => claimsFit(/** @type {string} */ (a.text), a.claims ?? [], ids));
-    return n > 0 && perDocument && named && snippets && sourced && pruned && claimed && rounds.length >= 1 && rounds.length <= MAX_ROUNDS && run.answers.length > 0 && cited.every((d) => d < n);
+    return n > 0 && perDocument && named && sourced && pruned && rounds.length >= 1 && rounds.length <= MAX_ROUNDS && run.answers.length > 0 && cited.every((d) => d < n);
   }
 
-  // Each claim is in its answer, after the one before it, and names only the run's documents, as r3trace gives them.
-  /** @param {string} text @param {Claim[]} claims @param {Record<string, number>} ids */
-  function claimsFit(text, claims, ids) {
-    const length = [...text].length;
-    const inOrder = claims.every((claim, k) => claim.start < claim.end && claim.end <= length && (k === 0 || claims[k - 1].end <= claim.start));
-    const quoted = claims.flatMap((claim) => claim.quotes).every((q) => q.start < q.end && Object.hasOwn(ids, q.document));
-    return inOrder && quoted && claims.flatMap((claim) => claim.documents).every((id) => Object.hasOwn(ids, id));
+  // r3trace counts code points, not UTF-16 units. Avoid expanding a whole document into an array.
+  /** @param {string} text */
+  function codePointLength(text) {
+    let length = 0;
+    for (const _ of text) length += 1;
+    return length;
+  }
+
+  // Check against the uncompressed texts before converting any offsets to units for display.
+  /** @param {SavedTab} saved @param {string[]} texts */
+  function rangesFit({ run, representation: r }, texts) {
+    const ids = r['ids.json'];
+    const lengths = texts.map(codePointLength);
+    const snippets = r['relevance/result.json'].rounds.every((round) => round.snippets.every(({ id, quotes }) => {
+      const doc = id.split('.')[0];
+      if (!Object.hasOwn(ids, doc)) return false;
+      const length = lengths[ids[doc]];
+      return quotes.every(({ start, end }) => start === null ? end === null : end !== null && start <= end && end <= length);
+    }));
+    // Each claim is in its answer, after the one before it, and quotes only the run's documents.
+    return snippets && run.answers.every(({ text, claims }) => {
+      if (!claims) return true;
+      const length = codePointLength(/** @type {string} */ (text));
+      return claims.every(({ start, end, documents, quotes }, k) =>
+        start < end && end <= length && (k === 0 || claims[k - 1].end <= start) &&
+        documents.every((id) => Object.hasOwn(ids, id)) &&
+        quotes.every((q) => Object.hasOwn(ids, q.document) && q.start < q.end && q.end <= lengths[ids[q.document]]));
+    });
   }
 
   // Drawn from its representation alone, as a live run is from its events, so that what shows is what an ask reads.
-  /** @param {Representation} r @param {LoadedFile[]} docs @param {Answer} own @param {Totals | null} totals @returns {Run} */
-  function runOf(r, docs, own, totals) {
-    const ids = Object.keys(r['ids.json']).sort((a, b) => r['ids.json'][a] - r['ids.json'][b]);
+  /** @param {Representation} r @param {LoadedFile[]} docs @param {string[]} ids @param {Answer} own @param {Totals | null} totals @returns {Run} */
+  function runOf(r, docs, ids, own, totals) {
     const indexed = withIds(ids);
     const relevance = r['relevance/result.json'];
     // consistent() checked that each pruned document is one of the run's.
@@ -8481,8 +7056,17 @@
     };
     // A run's folder written before r3trace skipped lists no skips.
     const { parsed, source_docs: sources, provenance, skipped } = r['structuring/parsing/result.json'];
-    /** @param {number} d */
-    const parseOf = (d) => Object.fromEntries(Object.entries(parsed).map(([field, records]) => [field, records.filter((_, i) => sources[field][i] === d)]));
+    // Keep empty fields on each parse and append records in their original order, once per field.
+    const fields = Object.keys(parsed);
+    /** @type {Parse[]} */
+    const parses = sparse(docs.length, (d) => isRead({ pruned }, 'parsed', d), (d) => ({
+      parse: Object.fromEntries(fields.map((field) => [field, []])),
+      provenance: provenance[d],
+      skipped: skipped?.[d] ?? [],
+    }));
+    for (const [field, records] of Object.entries(parsed)) {
+      records.forEach((record, i) => parses[sources[field][i]]?.parse[field].push(record));
+    }
     const schema = r['structuring/schema/result.json'];
     return {
       simulated: false,
@@ -8490,7 +7074,7 @@
       ...indexed,
       rounds: relevance.rounds.map(({ snippets }, k) => summaries(snippets, k + 1)),
       schema: { code: schema.schema_code, thought: schema.thought ?? '' },
-      parsed: sparse(docs.length, (d) => isRead({ pruned }, 'parsed', d), (d) => ({ parse: parseOf(d), provenance: provenance[d], skipped: skipped?.[d] ?? [] })),
+      parsed: parses,
       pruned,
       answers: [own],
       calls: null,
@@ -8521,15 +7105,17 @@
       .catch((error) => {
         throw error instanceof ServerError ? error : new ServerError(DAMAGED_SAVE);
       });
-    if (!fits(text, ['string']) || text.length !== files.length) throw new ServerError(DAMAGED_SAVE);
+    if (!fits(text, ['string']) || text.length !== files.length || !rangesFit(saved, text)) throw new ServerError(DAMAGED_SAVE);
     const names = representation['names.json'];
-    const ids = Object.keys(representation['ids.json']).sort((a, b) => representation['ids.json'][a] - representation['ids.json'][b]);
+    /** @type {string[]} */
+    const ids = [];
+    for (const [id, d] of Object.entries(representation['ids.json'])) ids[d] = id;
     const docs = files.map(({ size, folder }, d) => loaded({ name: names[ids[d]], size, folder, text: text[d], sample: false }));
     const [own, ...asks] = run.answers;
     return {
       files: docs,
       folders: new Map(folders),
-      run: { ...runOf(representation, docs, own, run.totals), rerun: run.rerun },
+      run: { ...runOf(representation, docs, ids, own, run.totals), rerun: run.rerun, checkFailed: run.checkFailed },
       asks: asks.map((ask) => ({ ...ask, source: 'live' })),
       representation,
     };
@@ -8538,7 +7124,7 @@
   /** @param {Tab} tab @param {OpenedTab} opened */
   function fillTab(tab, { files, folders, run, asks }) {
     Object.assign(tab, { files, folders });
-    if (run.rerun) tellChat(tab, RERUN_NOTE);
+    if (run.rerun) tellChat(tab, rerunNote(run));
     tellChat(tab, `Loaded ${fileCount(files)}.`);
     const filled = runTab(Object.assign(tab, { run, turn: addTurn(tab, run.answers[0].question) }));
     if (tab === state.shown) renderFiles();
