@@ -6,7 +6,8 @@ import re
 import socket
 import tempfile
 import threading
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, cast, get_args
 
@@ -21,6 +22,7 @@ from keyring.backend import KeyringBackend
 from keyring.backends import fail
 from keyring.errors import KeyringLocked, PasswordDeleteError, PasswordSetError
 from litellm.exceptions import RateLimitError
+from pytest_socket import SocketConnectBlockedError
 from starlette.testclient import TestClient
 from starlette.types import ASGIApp
 
@@ -52,14 +54,18 @@ from r3trace.app.server import (
     UNWRITABLE_SAVE,
     ZIP_ENCRYPTED_FLAG,
     ChooseSavePath,
+    Job,
+    Kind,
     ServerState,
+    _add,
+    _ended,
     _server,
     create_app,
     listen,
     serve,
 )
 from r3trace.documents import _EXTRACTORS, TEXT_SUFFIXES, _PdfNoText, read_documents
-from r3trace.masking import MASK
+from r3trace.masking import MASK, one_line
 from r3trace.runs import run_lock
 from r3trace.settings import CONFIGS_DIR
 from tests.documents import (
@@ -571,6 +577,24 @@ def first_event_then_the_rest(
     return json.loads(first.removeprefix("data: ")), rest
 
 
+@pytest.mark.allow_hosts(["127.0.0.1"])
+def test_the_apps_loopback_tests_never_override_the_host_restriction(
+    request: pytest.FixtureRequest,
+):
+    for item in request.session.items:
+        hosts = item.get_closest_marker("allow_hosts")
+        if item.path.parent == Path(__file__).parent and hosts:
+            assert hosts.args == (["127.0.0.1"],), item.nodeid
+            assert item.get_closest_marker("enable_socket") is None, item.nodeid
+    # Even another loopback address is blocked by pytest-socket before the OS sees it.
+    with (
+        socket.socket() as probe,
+        pytest.warns(UserWarning, match="127.0.0.2"),
+        pytest.raises(SocketConnectBlockedError),
+    ):
+        probe.connect(("127.0.0.2", 0))
+
+
 def test_the_page_is_served_without_the_token(client: TestClient):
     del client.headers["Authorization"]
     response = client.get("/")
@@ -1042,7 +1066,6 @@ def test_a_key_a_provider_quotes_in_its_error_is_masked_in_the_event_and_the_log
     assert logged == [f"run_failed: {last['error']}"]
 
 
-@pytest.mark.enable_socket
 @pytest.mark.allow_hosts(["127.0.0.1"])
 def test_a_saved_key_is_remembered_by_the_next_launch(
     logs_dir: Path, credential_store: FakeKeyring
@@ -1056,7 +1079,6 @@ def test_a_saved_key_is_remembered_by_the_next_launch(
     assert saved == loaded == REMEMBERED_OPENAI
 
 
-@pytest.mark.enable_socket
 @pytest.mark.allow_hosts(["127.0.0.1"])
 @pytest.mark.parametrize(
     ("saved_by", "loaded_by"),
@@ -1075,7 +1097,6 @@ def test_a_key_saved_by_one_program_is_not_loaded_by_the_other(
         assert http.get("/api/keys").json()["openai"] == REMEMBERED_OPENAI
 
 
-@pytest.mark.enable_socket
 @pytest.mark.allow_hosts(["127.0.0.1"])
 def test_a_launch_reads_a_key_from_the_store_as_a_post_would_store_it(
     logs_dir: Path, credential_store: FakeKeyring
@@ -1087,7 +1108,6 @@ def test_a_launch_reads_a_key_from_the_store_as_a_post_would_store_it(
     assert (status["openai"], status["gemini"]) == (REMEMBERED_OPENAI, None)
 
 
-@pytest.mark.enable_socket
 @pytest.mark.allow_hosts(["127.0.0.1"])
 def test_a_key_from_the_store_is_sent_and_masked_like_any_other(
     logs_dir: Path,
@@ -1175,7 +1195,6 @@ def test_without_a_working_store_a_key_lasts_until_the_app_closes_and_is_never_l
     assert all(OPENAI_KEY not in response.text for response in responses)
 
 
-@pytest.mark.enable_socket
 @pytest.mark.allow_hosts(["127.0.0.1"])
 @pytest.mark.parametrize(("store", "said"), LAUNCH_FAILURES)
 def test_a_launch_without_a_working_store_starts_with_no_saved_key_and_says_why(
@@ -1191,7 +1210,6 @@ def test_a_launch_without_a_working_store_starts_with_no_saved_key_and_says_why(
     assert [r.getMessage() for r in caplog.records if r.name == "r3trace.app"] == said
 
 
-@pytest.mark.enable_socket
 @pytest.mark.allow_hosts(["127.0.0.1"])
 def test_a_key_the_store_cannot_read_leaves_the_others_loaded(logs_dir: Path):
     store = LockedItemKeyring()
@@ -1219,6 +1237,40 @@ def test_a_run_streams_its_events_in_order_and_replays_them_to_a_late_reader(
     assert run_events(client, run_id) == events
     assert events[0]["run_dir"] == events[-1]["run_dir"]
     assert Path(events[-1]["run_dir"]).parent == logs_dir
+
+
+@pytest.mark.parametrize(("kind", "other"), [("run", "ask"), ("ask", "run")])
+@pytest.mark.parametrize("ending", ["finished", "failed"])
+def test_only_an_ending_of_the_jobs_own_kind_can_end_its_stream(
+    kind: Kind, other: Kind, ending: str
+):
+    wrong = {"type": f"{other}_{ending}"}
+    assert not _ended(Job(kind, events=[wrong]))
+    job = Job(kind)
+    _add(job, wrong)
+    assert not _ended(job)
+    _add(job, {"type": "reasoning_started"})
+    _add(job, {"type": f"{kind}_{ending}"})
+    _add(job, {"type": f"{kind}_failed"})
+    assert _ended(job)
+    assert job.events == [{"type": "reasoning_started"}, {"type": f"{kind}_{ending}"}]
+
+
+def test_a_finished_worker_leaves_its_events_but_not_a_worker_to_wait_for(
+    held_llm: FakeLLM, logs_dir: Path
+):
+    state = ServerState(logs_dir, held_llm)
+    app = create_app(token=TOKEN, port=PORT, state=state)
+    with TestClient(app, base_url=BASE_URL, headers=AUTH) as client:
+        run_id = start_run(client)
+        try:
+            assert held_llm.called.wait(GATE_TIMEOUT_SECONDS)
+            assert state.workers == [worker_of(run_id)]
+        finally:
+            held_llm.gate.set()
+        wait_for_worker(run_id)
+        assert state.workers == []
+        assert run_events(client, run_id)[-1]["type"] == "run_finished"
 
 
 def test_a_run_relays_each_rounds_pruning_with_its_round(
@@ -1718,7 +1770,10 @@ def test_a_run_folder_outside_the_logs_dir_is_not_continued_and_the_log_says_why
     assert refusal(response) == (409, refused("not_continuable"))
     assert llm.requests[sent:] == []
     assert the_runs_own_files(outside) == before
-    assert f"{run_dir} isn't a folder of {run_dir.parent}" in caplog.text
+    reason = f"{run_dir.name} resolves outside the logs directory {run_dir.parent}"
+    assert (
+        f"A continue is refused: {one_line(FileNotFoundError(reason))}" in caplog.text
+    )
 
 
 def test_an_imported_run_has_finished_so_is_never_continued(
@@ -1823,6 +1878,103 @@ def test_a_continue_while_a_job_on_its_folder_goes_is_going_before_any_read(
     llm.gate.set()
     assert run_events(client, first)[-1]["type"] == "run_finished"
     assert refusal(other) == (409, refused("going"))
+
+
+@pytest.mark.parametrize("first", ["continue", "asks"])
+def test_a_folder_is_reserved_while_the_body_arrives_and_released_on_refusal(
+    client: TestClient, llm: FakeLLM, first: str
+):
+    run_id, _ = failed_run(client, llm)
+    path = f"/api/runs/{run_id}"
+    other = f"/api/runs/{finished_run(client)}/representation"
+
+    async def overlap() -> None:
+        transport = httpx2.ASGITransport(app=client.app)
+        async with httpx2.AsyncClient(
+            transport=transport, base_url=BASE_URL, headers=AUTH
+        ) as http:
+
+            async def body() -> AsyncIterator[bytes]:
+                # The server is awaiting this body on the same event loop.
+                responses = [await http.post(f"{path}/continue", json={})]
+                if first == "continue":
+                    responses.append(await http.post(f"{path}/asks", json=ASK))
+                    responses.append(await http.get(f"{path}/representation"))
+                for response in responses:
+                    assert refusal(response) == (409, refused("going"))
+                assert (await http.get(other)).status_code == 200
+                yield b"{}"
+
+            response = await http.post(f"{path}/{first}", content=body())
+            assert response.status_code == 422
+
+    assert client.portal is not None
+    client.portal.call(overlap)
+    assert continued_events(client, run_id)[-1]["type"] == "run_finished"
+
+
+@pytest.mark.parametrize("first", ["continue", "representation"])
+def test_a_folder_stays_reserved_through_a_read_in_the_thread_pool(
+    client: TestClient, llm: FakeLLM, first: str, monkeypatch: pytest.MonkeyPatch
+):
+    llm.answers(reasoning=RuntimeError("the model is down"))
+    run_id = start_run(client)
+    events = run_events(client, run_id)
+    assert events[-1]["stage"] == "reasoning"
+    llm.answers(reasoning=ANSWER)
+    manifest = Path(events[0]["run_dir"]) / "manifest.json"
+    reading, release = threading.Event(), threading.Event()
+    read = Path.read_text
+
+    def held(path: Path, *args: Any, **kwargs: Any) -> str:
+        if path == manifest and not reading.is_set():
+            reading.set()
+            assert release.wait(GATE_TIMEOUT_SECONDS)
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", held)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        operation = continued_id if first == "continue" else representation_of
+        result = pool.submit(operation, client, run_id)
+        try:
+            assert reading.wait(GATE_TIMEOUT_SECONDS)
+            assert refusal(continue_run(client, run_id)) == (409, refused("going"))
+            if first == "continue":
+                path = f"/api/runs/{run_id}"
+                assert refusal(client.post(f"{path}/asks", json=ASK)) == (
+                    409,
+                    refused("going"),
+                )
+                assert refusal(client.get(f"{path}/representation")) == (
+                    409,
+                    refused("going"),
+                )
+        finally:
+            release.set()
+        response = result.result()
+    continued = response if isinstance(response, str) else continued_id(client, run_id)
+    assert run_events(client, continued)[-1]["type"] == "run_finished"
+
+
+def test_a_continue_cannot_race_the_ask_worker_reading_its_failed_run(
+    client: TestClient, llm: FakeLLM
+):
+    llm.answers(reasoning=RuntimeError("the model is down"))
+    run_id = start_run(client)
+    assert run_events(client, run_id)[-1]["stage"] == "reasoning"
+    llm.answers(reasoning=ANSWER)
+    llm.called.clear()
+    llm.gate.clear()
+    try:
+        ask = client.post(f"/api/runs/{run_id}/asks", json=ASK)
+        assert llm.called.wait(GATE_TIMEOUT_SECONDS)
+        assert refusal(continue_run(client, run_id)) == (409, refused("going"))
+        assert representation_of(client, run_id)
+    finally:
+        llm.gate.set()
+    events = events_of(client, f"/api/asks/{ask.json()['ask_id']}/events")
+    assert events[-1]["type"] == "ask_finished"
+    assert continued_events(client, run_id)[-1]["type"] == "run_finished"
 
 
 def test_a_continue_while_one_is_going_is_refused_as_still_going(
@@ -2346,7 +2498,6 @@ def test_a_server_with_no_save_dialog_refuses_a_save_for_its_page_to_download(
     assert (response.status_code, response.json()) == (404, {"error": NO_SAVE_DIALOG})
 
 
-@pytest.mark.enable_socket
 @pytest.mark.allow_hosts(["127.0.0.1"])
 @pytest.mark.parametrize("dialog", [None, FakeSaveDialog(None)])
 def test_the_servers_url_opens_its_page_with_its_token_alone(
@@ -2944,7 +3095,6 @@ def test_a_cancelled_ask_sends_no_further_call_and_its_stream_ends_with_ask_fail
     assert last["error"].startswith("Cancelled: ")
 
 
-@pytest.mark.enable_socket
 @pytest.mark.allow_hosts(["127.0.0.1"])
 def test_serve_streams_a_runs_events_as_they_happen_and_stops(
     held_llm: FakeLLM, logs_dir: Path
@@ -2961,7 +3111,6 @@ def test_serve_streams_a_runs_events_as_they_happen_and_stops(
         httpx2.get(url, trust_env=False)
 
 
-@pytest.mark.enable_socket
 @pytest.mark.allow_hosts(["127.0.0.1"])
 @pytest.mark.usefixtures("one_call_at_a_time")
 def test_stop_waits_for_a_run_on_a_held_call_and_returns_once_it_has_ended(
@@ -2982,7 +3131,6 @@ def test_stop_waits_for_a_run_on_a_held_call_and_returns_once_it_has_ended(
     assert "Cancelled" in error.read_text()
 
 
-@pytest.mark.enable_socket
 @pytest.mark.allow_hosts(["127.0.0.1"])
 @pytest.mark.usefixtures("one_call_at_a_time")
 def test_a_forced_exit_ends_the_wait_at_once_and_the_run_left_going_ends_cleanly(
@@ -3014,7 +3162,6 @@ def test_a_forced_exit_ends_the_wait_at_once_and_the_run_left_going_ends_cleanly
     assert not [r for r in caplog.records if "on_event raised" in r.getMessage()]
 
 
-@pytest.mark.enable_socket
 @pytest.mark.allow_hosts(["127.0.0.1"])
 def test_a_run_posted_once_the_server_is_stopping_is_refused_and_starts_nothing(
     llm: FakeLLM, logs_dir: Path
@@ -3043,7 +3190,6 @@ def test_a_run_posted_once_the_server_is_stopping_is_refused_and_starts_nothing(
     assert llm.requests == []
 
 
-@pytest.mark.enable_socket
 @pytest.mark.allow_hosts(["127.0.0.1"])
 def test_a_connection_the_server_accepts_sends_with_tcp_nodelay(logs_dir: Path):
     listener = listen(0)
@@ -3063,7 +3209,6 @@ def test_a_connection_the_server_accepts_sends_with_tcp_nodelay(logs_dir: Path):
     assert nodelay
 
 
-@pytest.mark.enable_socket
 @pytest.mark.allow_hosts(["127.0.0.1"])
 def test_a_connection_whose_socket_refuses_tcp_nodelay_is_served_all_the_same(
     logs_dir: Path, monkeypatch: pytest.MonkeyPatch
@@ -3085,7 +3230,6 @@ def test_a_connection_whose_socket_refuses_tcp_nodelay_is_served_all_the_same(
     assert asked == [(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)]
 
 
-@pytest.mark.enable_socket
 @pytest.mark.allow_hosts(["127.0.0.1"])
 def test_a_shutdown_with_a_stream_open_cancels_its_run_before_closing_the_stream(
     logs_dir: Path, monkeypatch: pytest.MonkeyPatch

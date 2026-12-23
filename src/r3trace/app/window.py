@@ -40,6 +40,7 @@ import json
 import ntpath
 import os
 import sys
+import threading
 from concurrent.futures import CancelledError, Future
 from contextlib import suppress
 from functools import cache, partial
@@ -110,22 +111,40 @@ BROWSER_CONTROLS_STAY = (
 logger = get_logger("app")
 
 
-def choose_save_path(open_dialogs: set[Future[Path | None]], name: str) -> Path | None:
-    """Where the user saves the file ``name`` suggests, in a Save dialog on the app's
-    window, or ``None`` if they cancel, or the app quits first, which cancels each of
-    ``open_dialogs``. The server asks on one of its own threads, and waits there for
-    the dialog, which opens on the thread of the app's loop."""
-    # Toga types both as maybe missing: both are there once the page can save.
-    app = cast("toga.App", toga.App.app)
-    window = cast("toga.Window", app.main_window)
-    dialog = asyncio.run_coroutine_threadsafe(_save_dialog(window, name), app.loop)
-    open_dialogs.add(dialog)
-    try:
-        return dialog.result()
-    except CancelledError:
-        return None
-    finally:
-        open_dialogs.discard(dialog)
+class SaveDialogs:
+    """The server's threads wait for dialogs on Toga's loop. Quitting must cancel
+    every pending wait, including one just being scheduled."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.closing = False
+        self.open_dialogs: set[Future[Path | None]] = set()
+
+    def choose_save_path(self, name: str) -> Path | None:
+        with self.lock:
+            if self.closing:
+                return None
+            # Toga types both as maybe missing: both are there once the page can save.
+            app = cast("toga.App", toga.App.app)
+            window = cast("toga.Window", app.main_window)
+            dialog = asyncio.run_coroutine_threadsafe(
+                _save_dialog(window, name), app.loop
+            )
+            self.open_dialogs.add(dialog)
+        try:
+            return dialog.result()
+        except CancelledError:
+            return None
+        finally:
+            with self.lock:
+                self.open_dialogs.discard(dialog)
+
+    def close(self) -> None:
+        with self.lock:
+            self.closing = True
+            pending = list(self.open_dialogs)
+        for dialog in pending:
+            dialog.cancel()
 
 
 async def _save_dialog(window: toga.Window, name: str) -> Path | None:
@@ -277,14 +296,17 @@ def _double_click(native: Any, action: Any) -> None:
 def open_already() -> bool:
     """Whether another copy of the app is open, on Windows, which starts a second copy
     of an app where macOS shows the first: the first to ask takes ``INSTANCE_MUTEX``,
-    and holds it until it ends."""
+    and holds it until it ends. Raises OSError if the mutex can't be created."""
     if sys.platform != "win32":
         return False
     import ctypes
+    from ctypes import wintypes
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
     # Held until the process ends, never closed.
-    kernel32.CreateMutexW(None, False, INSTANCE_MUTEX)
+    if not kernel32.CreateMutexW(None, False, INSTANCE_MUTEX):
+        raise OSError("Windows couldn't create the instance mutex")
     return ctypes.get_last_error() == ALREADY_EXISTS
 
 
@@ -427,18 +449,22 @@ def main() -> None:
     process. On Windows, a launch that finds the app open already only shows that
     one's window, and returns."""
     configure_logging()
-    if WINDOWS and open_already():
+    try:
+        already_open = WINDOWS and open_already()
+    except OSError as error:
+        logger.error("%s can't start: %s.", FORMAL_NAME, error)
+        return
+    if already_open:
         outcome = "its window is brought to the front"
         if not bring_to_front():
             outcome = "it has no window to bring to the front"
         logger.info("%s is open already: %s.", FORMAL_NAME, outcome)
         return
-    open_dialogs: set[Future[Path | None]] = set()
-    choose = partial(choose_save_path, open_dialogs)
+    dialogs = SaveDialogs()
     serving = partial(
         serve,
         key_service=MAC_APP_KEY_SERVICE,
-        choose_save_path=choose,
+        choose_save_path=dialogs.choose_save_path,
         stop_within=QUIT_SECONDS,
     )
     try:
@@ -457,9 +483,7 @@ def main() -> None:
     def hide(app: toga.App, **kwargs: Any) -> bool:
         # At once: the stop takes up to QUIT_SECONDS.
         hide_windows(app)
-        # Its save would wait for the dialog forever, and the server's stop for the save.
-        for dialog in [*open_dialogs]:
-            dialog.cancel()
+        dialogs.close()
         return True
 
     def end(app: toga.App, *args: Any, **kwargs: Any) -> NoReturn:
@@ -485,6 +509,7 @@ def main() -> None:
             app._impl.cocoa_applicationShouldTerminate = partial(end, app)
         app.main_loop()
     finally:
+        dialogs.close()
         stop()
     # Python's exit would join r3trace's document threads, so wait for their calls.
     os._exit(0)

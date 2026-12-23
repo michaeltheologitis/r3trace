@@ -357,7 +357,12 @@ CUSTOM_HEADERS_WOULD_REACH_SERVER = (
     f"would send the server the headers in {CUSTOM_HEADERS_VARIABLE}: unset that "
     "variable, or type the model as hosted_vllm/<its name>."
 )
-ENDINGS = frozenset({"run_finished", "run_failed", "ask_finished", "ask_failed"})
+ENDINGS: dict[str, Kind] = {
+    "run_finished": "run",
+    "run_failed": "run",
+    "ask_finished": "ask",
+    "ask_failed": "ask",
+}
 # What r3trace.ask reads of a run folder, by path there.
 REPRESENTATION_FILES = (
     "manifest.json",
@@ -441,17 +446,9 @@ def _server_url(endpoint: str) -> str:
     return stripped
 
 
-def _one_per_document(
-    names: list[str] | None, info: ValidationInfo
-) -> list[str] | None:
-    documents = info.data.get("documents")
-    if names is not None and documents is not None and len(names) != len(documents):
-        raise PydanticCustomError("names", ONE_NAME_PER_DOCUMENT)
-    return names
-
-
 Text = Annotated[str, AfterValidator(_not_blank)]
 TokenCap = Annotated[int, Field(ge=1, le=MAX_TOKEN_CAP, strict=True)]
+SummaryRounds = Annotated[int, Field(ge=1, le=MAX_SUMMARY_ROUNDS, strict=True)]
 Secret = Annotated[SecretStr, AfterValidator(_stripped_secret)]
 Endpoint = Annotated[
     str,
@@ -460,19 +457,12 @@ Endpoint = Annotated[
 ]
 
 
-class RunRequest(BaseModel):
+class AskRequest(BaseModel):
     model_config = FORBID_EXTRA
     question: Text
     model: Text
     endpoint: Endpoint | None = None
-    documents: list[Text] = Field(min_length=1)
-    names: list[Text] | None = None
-    summary_rounds: Annotated[int, Field(ge=1, le=MAX_SUMMARY_ROUNDS, strict=True)] = (
-        DEFAULT_SUMMARY_ROUNDS
-    )
-    evidence_level: EvidenceLevel | None = None
     max_tokens: TokenCap | None = None
-    _one_name_each = field_validator("names")(_one_per_document)
 
 
 class ContinueRequest(BaseModel):
@@ -482,7 +472,21 @@ class ContinueRequest(BaseModel):
     model_config = FORBID_EXTRA
     documents: list[Text] = Field(min_length=1)
     names: list[Text] | None = None
-    _one_name_each = field_validator("names")(_one_per_document)
+
+    @field_validator("names")
+    @classmethod
+    def _one_per_document(
+        cls, names: list[str] | None, info: ValidationInfo
+    ) -> list[str] | None:
+        documents = info.data.get("documents")
+        if names is not None and documents is not None and len(names) != len(documents):
+            raise PydanticCustomError("names", ONE_NAME_PER_DOCUMENT)
+        return names
+
+
+class RunRequest(ContinueRequest, AskRequest):
+    summary_rounds: SummaryRounds = DEFAULT_SUMMARY_ROUNDS
+    evidence_level: EvidenceLevel | None = None
 
 
 class DocumentQuery(BaseModel):
@@ -506,9 +510,7 @@ class ImportedConfig(RunConfig):
     ``UNIMPORTED``."""
 
     name: Annotated[str, StringConstraints(pattern=CONFIG_NAME)] = DEFAULT_CONFIG
-    summary_rounds: Annotated[int, Field(ge=1, le=MAX_SUMMARY_ROUNDS, strict=True)] = (
-        DEFAULT_SUMMARY_ROUNDS
-    )
+    summary_rounds: SummaryRounds = DEFAULT_SUMMARY_ROUNDS
     prompts: dict[
         PromptStage, Annotated[str, StringConstraints(pattern=PROMPT_VERSION)]
     ] = Field(default_factory=dict)
@@ -546,14 +548,6 @@ class ImportedRun(BaseModel):
         if not indices or self.names.keys() != self.ids.keys():
             raise PydanticCustomError("ids", NOT_ONE_INDEX_EACH)
         return self
-
-
-class AskRequest(BaseModel):
-    model_config = FORBID_EXTRA
-    question: Text
-    model: Text
-    endpoint: Endpoint | None = None
-    max_tokens: TokenCap | None = None
 
 
 class ProviderKey(BaseModel):
@@ -601,9 +595,10 @@ STORED_KEY: TypeAdapter[SecretStr] = TypeAdapter(Secret)
 class Job:
     """One run's or ask's events so far, and the event that cancels it. Only the event
     loop's thread touches ``events`` and ``wake``; its worker reads ``cancel``. A run's
-    folder, resolved, is set from its ``run_started``, a continue's as it starts, and
-    ``endpoint`` is the server a run or continue runs on, if any."""
+    folder, resolved, is set from its ``run_started``. A continue or ask already has
+    it when the job starts. ``endpoint`` is the server a run or continue runs on, if any."""
 
+    kind: Kind
     events: list[dict[str, Any]] = field(default_factory=list)
     wake: asyncio.Event = field(default_factory=asyncio.Event)
     cancel: threading.Event = field(default_factory=threading.Event)
@@ -626,11 +621,19 @@ class ServerState:
     jobs: dict[Kind, dict[str, Job]] = field(
         default_factory=lambda: {"run": {}, "ask": {}}
     )
-    workers: list[threading.Thread] = field(default_factory=list)
+    reserving: set[Path] = field(default_factory=set)
     stopping: bool = False
     # Set partway into the shutdown: every stream then ends, its job ended or not.
     streams_closed: bool = False
     choose_save_path: ChooseSavePath | None = None
+
+    @property
+    def workers(self) -> list[threading.Thread]:
+        return [
+            job.worker
+            for job in _every_job(self)
+            if job.worker and job.worker.is_alive()
+        ]
 
 
 def _state(request: Request) -> ServerState:
@@ -774,13 +777,14 @@ def _model_options(
 
 
 def _ended(job: Job) -> bool:
-    return bool(job.events) and job.events[-1]["type"] in ENDINGS
+    return bool(job.events) and ENDINGS.get(job.events[-1]["type"]) == job.kind
 
 
 def _add(job: Job, event: dict[str, Any]) -> None:
-    if _ended(job):
+    ending = ENDINGS.get(event["type"])
+    if _ended(job) or (ending is not None and ending != job.kind):
         return
-    if event["type"] == "run_started":
+    if event["type"] == "run_started" and job.kind == "run":
         job.run_dir = Path(event["run_dir"]).resolve()
     job.events.append(event)
     job.wake.set()
@@ -801,12 +805,12 @@ def _work(
     job: Job,
     loop: asyncio.AbstractEventLoop,
     call: Callable[..., Any],
-    failed: str,
 ) -> None:
     on_event = partial(_relay, loop, job)
     try:
         call(on_event=on_event, cancel=job.cancel)
     except Exception as error:  # noqa: BLE001 — logged below, as one masked line
+        failed = f"{job.kind}_failed"
         # No traceback: r3trace writes it to the failed stage's error.txt.
         line = one_line(error)
         # A cancel was asked for, by the user or by the server stopping: no error.
@@ -815,23 +819,17 @@ def _work(
         EventRecorder(on_event, None)(failed, stage=None, error=line)
 
 
-def _start(
-    state: ServerState,
-    kind: Kind,
-    call: Callable[..., Any],
-    job: Job | None = None,
-) -> str:
-    """Run ``call`` on a thread of its own, its events landing in ``job``, a new job of
-    ``kind`` by default; returns the job's id. Refused once the server is stopping."""
+def _start(state: ServerState, job: Job, call: Callable[..., Any]) -> str:
+    """Run ``call`` on a thread of its own, its events landing in ``job``. Returns the
+    job's id. Refused once the server is stopping."""
     if state.stopping:
         raise HTTPException(503, "The server is stopping.")
     job_id = secrets.token_hex(ID_BYTES)
-    state.jobs[kind][job_id] = job = job or Job()
-    args = (job, asyncio.get_running_loop(), call, f"{kind}_failed")
+    state.jobs[job.kind][job_id] = job
+    args = (job, asyncio.get_running_loop(), call)
     job.worker = threading.Thread(
         target=_work, args=args, name=f"r3trace-app-{job_id}", daemon=True
     )
-    state.workers.append(job.worker)
     job.worker.start()
     return job_id
 
@@ -998,7 +996,7 @@ async def document_zip(request: Request) -> Response:
     return JSONResponse(unzipped)
 
 
-def _named(body: RunRequest | ContinueRequest) -> dict[str, str] | list[str]:
+def _named(body: ContinueRequest) -> dict[str, str] | list[str]:
     """The run's documents, by the names the page gave them, if it did."""
     if body.names is None:
         return body.documents
@@ -1051,7 +1049,7 @@ async def start_run(request: Request) -> Response:
         logs_dir=state.logs_dir,
         **_model_options(state, body.model, body.endpoint),
     )
-    run_id = _start(state, "run", run, Job(endpoint=body.endpoint))
+    run_id = _start(state, Job("run", endpoint=body.endpoint), run)
     return JSONResponse({"run_id": run_id}, status_code=202)
 
 
@@ -1085,7 +1083,9 @@ def _resumable(
     with a code only for one of r3trace's refusals, or a folder no continue can read."""
     try:
         if run_dir.resolve().parent != logs_dir.resolve():
-            raise FileNotFoundError(f"{run_dir} isn't a folder of {logs_dir}")
+            raise FileNotFoundError(
+                f"{run_dir.name} resolves outside the logs directory {logs_dir}"
+            )
         folder = resumable_folder(run_dir)
     except (OSError, ValueError) as error:
         code = "not_continuable" if isinstance(error, FileNotFoundError) else None
@@ -1096,13 +1096,26 @@ def _resumable(
         raise _refused(error, _refusal_code(error)) from None
 
 
-def _refuse_going(state: ServerState, run_dir: Path) -> None:
-    if any(
-        job.run_dir == run_dir and job.worker and job.worker.is_alive()
-        for job in state.jobs["run"].values()
-        if not _ended(job)
+@contextlib.contextmanager
+def _reserve(
+    state: ServerState, run_dir: Path, *, continuing: bool = False
+) -> Iterator[None]:
+    """Hold the folder across awaits until the read ends or the worker takes over.
+    Only a continue writes the run itself, so it must also wait out an ask reading it."""
+    jobs = _every_job(state) if continuing else state.jobs["run"].values()
+    if run_dir in state.reserving or any(
+        job.run_dir == run_dir
+        and not _ended(job)
+        and job.worker
+        and job.worker.is_alive()
+        for job in jobs
     ):
         raise Refused("going")
+    state.reserving.add(run_dir)
+    try:
+        yield
+    finally:
+        state.reserving.remove(run_dir)
 
 
 def _exiting(state: ServerState, run_dir: Path) -> list[threading.Thread]:
@@ -1140,19 +1153,16 @@ async def continue_run(request: Request) -> Response:
     state = _state(request)
     job = _job(state.jobs["run"], request.path_params["run_id"], "run")
     run_dir = _folder_to_continue(job)
-    # Before reading the folder, which a job going there may be writing.
-    _refuse_going(state, run_dir)
-    body = await _read(request, ContinueRequest.model_validate_json)
-    # Reading the folder and every document's fingerprint: off the event loop.
-    resumable = await run_in_threadpool(
-        _resumable, state.logs_dir, run_dir, _named(body)
-    )
-    options = _model_options(state, resumable.config.model, job.endpoint)
-    # Again, with nothing awaited after it, so that no job on the folder starts meanwhile.
-    _refuse_going(state, run_dir)
-    resume = partial(_resume_after, _exiting(state, run_dir), resumable, **options)
-    continued = Job(run_dir=resumable.run_dir, endpoint=job.endpoint)
-    run_id = _start(state, "run", resume, continued)
+    with _reserve(state, run_dir, continuing=True):
+        body = await _read(request, ContinueRequest.model_validate_json)
+        # Reading the folder and every document's fingerprint: off the event loop.
+        resumable = await run_in_threadpool(
+            _resumable, state.logs_dir, run_dir, _named(body)
+        )
+        options = _model_options(state, resumable.config.model, job.endpoint)
+        resume = partial(_resume_after, _exiting(state, run_dir), resumable, **options)
+        continued = Job("run", run_dir=resumable.run_dir, endpoint=job.endpoint)
+        run_id = _start(state, continued, resume)
     return JSONResponse({"run_id": run_id}, status_code=202)
 
 
@@ -1161,13 +1171,9 @@ def _run_dir(state: ServerState, run_id: str) -> Path:
     run = _job(state.jobs["run"], run_id, "run")
     if not _ended(run):
         raise HTTPException(409, "This run is still running; ask once it has ended.")
-    started = run.events[0]
-    if started["type"] != "run_started":
+    if run.run_dir is None or run.events[0]["type"] != "run_started":
         raise HTTPException(409, "This run never started, so it has no folder to ask.")
-    run_dir = Path(started["run_dir"])
-    # A continue may be writing there.
-    _refuse_going(state, run_dir.resolve())
-    return run_dir
+    return run.run_dir
 
 
 def _imported(logs_dir: Path, run: ImportedRun) -> Path:
@@ -1207,23 +1213,25 @@ async def import_run(request: Request) -> Response:
     folder = await run_in_threadpool(_imported, state.logs_dir, body)
     run_id = secrets.token_hex(ID_BYTES)
     events = [{"type": "run_started", "run_dir": str(folder)}, {"type": "run_finished"}]
-    state.jobs["run"][run_id] = Job(events=events, run_dir=folder.resolve())
+    state.jobs["run"][run_id] = Job("run", events=events, run_dir=folder.resolve())
     return JSONResponse({"run_id": run_id}, status_code=201)
 
 
 async def start_ask(request: Request) -> Response:
     state = _state(request)
     run_dir = _run_dir(state, request.path_params["run_id"])
-    body = await _read(request, AskRequest.model_validate_json)
-    ask = partial(
-        _capped_ask,
-        run_dir,
-        body.question,
-        model=body.model,
-        max_tokens=body.max_tokens,
-        **_model_options(state, body.model, body.endpoint),
-    )
-    return JSONResponse({"ask_id": _start(state, "ask", ask)}, status_code=202)
+    with _reserve(state, run_dir):
+        body = await _read(request, AskRequest.model_validate_json)
+        ask = partial(
+            _capped_ask,
+            run_dir,
+            body.question,
+            model=body.model,
+            max_tokens=body.max_tokens,
+            **_model_options(state, body.model, body.endpoint),
+        )
+        ask_id = _start(state, Job("ask", run_dir=run_dir), ask)
+    return JSONResponse({"ask_id": ask_id}, status_code=202)
 
 
 def _representation(run_dir: Path) -> dict[str, Any]:
@@ -1245,8 +1253,10 @@ def _representation(run_dir: Path) -> dict[str, Any]:
 
 
 async def representation(request: Request) -> Response:
-    run_dir = _run_dir(_state(request), request.path_params["run_id"])
-    return JSONResponse(await run_in_threadpool(_representation, run_dir))
+    state = _state(request)
+    run_dir = _run_dir(state, request.path_params["run_id"])
+    with _reserve(state, run_dir):
+        return JSONResponse(await run_in_threadpool(_representation, run_dir))
 
 
 async def save_tab(request: Request) -> Response:
@@ -1430,7 +1440,7 @@ class _Server(uvicorn.Server):
         await super().shutdown(sockets)
         # Not after uvicorn's wait, which a second Ctrl-C can end before it is due.
         closing.cancel()
-        workers = [worker for worker in state.workers if worker.is_alive()]
+        workers = state.workers
         while (
             any(worker.is_alive() for worker in workers)
             and not self.force_exit
@@ -1538,7 +1548,7 @@ def launch(listener: socket.socket, *, logs_dir: Path, browser: bool) -> None:
     # uvicorn shuts down on Ctrl-C, then raises it again, as its own run() expects.
     with contextlib.suppress(KeyboardInterrupt):
         server.run(sockets=[listener])
-    going = [worker for worker in server.app_state.workers if worker.is_alive()]
+    going = server.app_state.workers
     if going:
         print(
             f"r3trace app: quitting, cutting off {len(going)} run(s) or ask(s) still "
