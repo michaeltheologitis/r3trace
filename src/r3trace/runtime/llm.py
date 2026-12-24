@@ -643,6 +643,17 @@ def _one_sign_in(model: str, request: Mapping[str, Any]) -> Iterator[None]:
         _sign_in_lock.release()
 
 
+def _router_types() -> tuple[type[Any], ...]:
+    """The classes whose bound ``.completion`` belongs to a ``litellm.Router``:
+    ``Router`` itself, plus ``RustCore`` on litellm builds that delegate
+    ``.completion`` to it."""
+    try:
+        from litellm.router_rust.core import RustCore
+    except ImportError:
+        return (Router,)
+    return (Router, RustCore)
+
+
 def register_credentials(
     params: Mapping[str, Any], completion: Callable[..., Any] | None = None
 ) -> None:
@@ -674,14 +685,18 @@ def register_credentials(
         if len(words) == _SCHEMED_WORDS and words[0].isalpha():
             register_key(words[1])
     router = getattr(completion, "__self__", None)
-    if isinstance(router, Router):
-        registry = getattr(router, "registry", None)
-        deployments = registry().all() if registry else router.model_list
+    if isinstance(router, _router_types()):
+        registry: Any = getattr(router, "registry", None)
+        deployments: Any = (
+            registry().all()
+            if registry is not None
+            else getattr(router, "model_list", ())
+        )
         for deployment in deployments:
             deployment_params = (
                 deployment.get("litellm_params")
                 if isinstance(deployment, Mapping)
-                else deployment.litellm_params
+                else getattr(deployment, "litellm_params", None)
             )
             register_credentials(plain(deployment_params) or {})
 
