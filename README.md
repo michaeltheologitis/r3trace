@@ -100,8 +100,8 @@ You can use any model supported by [LiteLLM](https://docs.litellm.ai/docs/provid
 for example:
 
 ```
-anthropic/claude-sonnet-5-5
-gemini/gemini-3.8-flash
+anthropic/claude-sonnet-5-6
+gemini/gemini-4-hydrogen
 hosted_vllm/Qwen/Qwen3.5-35B-A3B
 ```
 

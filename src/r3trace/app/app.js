@@ -918,12 +918,12 @@
   // Earlier prototypes kept a model and an endpoint here.
   const RETIRED_SETTINGS_KEY = 'r3con-proto-settings';
   const DEFAULT_MODEL = 'openai/gpt-6-luna';
-  // Models taken from LiteLLM's model list on 2026-10-29, and updated by hand.
+  // Models taken from LiteLLM's model list on 2026-12-23, and updated by hand.
   /** @type {Record<string, { label: string, models: string[] }>} */
   const PROVIDERS = {
-    openai: { label: 'OpenAI', models: ['openai/gpt-6.1-sol', 'openai/gpt-6.1-terra', 'openai/gpt-6-luna'] },
-    anthropic: { label: 'Anthropic', models: ['anthropic/claude-fable-5-1', 'anthropic/claude-opus-5-5', 'anthropic/claude-sonnet-5-5'] },
-    gemini: { label: 'Google', models: ['gemini/gemini-3.8-flash', 'gemini/gemini-3.1-pro-preview'] },
+    openai: { label: 'OpenAI', models: ['openai/gpt-6.3-astra', 'openai/gpt-6.2-sol', 'openai/gpt-6.1-terra', 'openai/gpt-6-luna'] },
+    anthropic: { label: 'Anthropic', models: ['anthropic/claude-fable-5-2', 'anthropic/claude-opus-5-6', 'anthropic/claude-sonnet-5-6', 'anthropic/claude-haiku-5-5'] },
+    gemini: { label: 'Google', models: ['gemini/gemini-4-carbon', 'gemini/gemini-4-neon', 'gemini/gemini-4-hydrogen', 'gemini/gemini-3.8-flash'] },
   };
   const MASK = '••••';
   // r3trace app's own hint rule, which the prototype follows: a key's last few characters, if they are a small part of it.

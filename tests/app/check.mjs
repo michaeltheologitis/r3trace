@@ -88,7 +88,7 @@ const MODEL_KEY = 'r3con-proto-model';
 const THEME_KEY = 'r3con-proto-theme';
 const SAVED_MODELS_KEY = 'r3con-proto-saved-models';
 const SAVED_MODEL = 'ollama_chat/llama3.3';
-const PROVIDER_MODEL = 'anthropic/claude-opus-5-5';
+const PROVIDER_MODEL = 'anthropic/claude-opus-5-6';
 // What the settings' select offers for a model to run on its own provider's service, not a server.
 const OWN_PROVIDER = 'its provider';
 // Enough Tab presses to reach a settings select from the server's key field, past the saved models.
@@ -7374,7 +7374,7 @@ async function liveServers(url) {
   };
   const onFirst = 'hosted_vllm/qwen3-32b';
   const onSecond = 'ollama_chat/llama3.3';
-  const onProvider = 'anthropic/claude-sonnet-5-5';
+  const onProvider = 'anthropic/claude-sonnet-5-6';
   const [first, second] = ['10.0.0.7:8000', 'localhost:11434'];
   const sent = () => bodies.map(({ model, endpoint }) => [model, endpoint ?? null]);
   await withPage('live', { url, sample: false, memos: true, before, expectedErrors: [ABORTED_LOG] }, async (page) => {
