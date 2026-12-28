@@ -7,6 +7,7 @@
 </h1>
 
 ![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue)
+[![arXiv](https://img.shields.io/badge/arXiv-2612.18709-b31b1b.svg)](https://arxiv.org/abs/2612.18709)
 [![License](https://img.shields.io/badge/license-MIT-green)](https://github.com/michaeltheologitis/r3trace/blob/main/LICENSE)
 
 **Inspectable long-context reasoning with evidence attribution.**
